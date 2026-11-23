@@ -2,34 +2,57 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-export const env = {
-  port: Number(process.env.PORT || 4000),
-  nodeEnv: process.env.NODE_ENV || 'development',
-  databaseUrl: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/kilifi_pos',
-  jwtSecret: process.env.JWT_SECRET || 'kilifi-dev-secret-change-in-production-2026',
-  jwtExpiresIn: process.env.JWT_EXPIRES_IN || '12h',
-  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
-  seedAdminUsername: process.env.SEED_ADMIN_USERNAME || 'admin',
-  seedAdminPassword: process.env.SEED_ADMIN_PASSWORD || 'KilifiAdmin@2026!',
-  seedAdminName: process.env.SEED_ADMIN_NAME || 'Kilifi Administrator',
-  daraja: {
-    env: process.env.DARAJA_ENV || 'sandbox',
-    consumerKey: process.env.DARAJA_CONSUMER_KEY || '',
-    consumerSecret: process.env.DARAJA_CONSUMER_SECRET || '',
-    shortcode: process.env.DARAJA_SHORTCODE || '',
-    paybillNumber: process.env.DARAJA_PAYBILL_NUMBER || process.env.DARAJA_SHORTCODE || '',
-    passkey: process.env.DARAJA_PASSKEY || '',
-    callbackUrl: process.env.DARAJA_CALLBACK_URL || '',
-    c2bConfirmationUrl: process.env.DARAJA_C2B_CONFIRMATION_URL || '',
-    c2bValidationUrl: process.env.DARAJA_C2B_VALIDATION_URL || '',
-    webhookToken: process.env.DARAJA_WEBHOOK_TOKEN || '',
-    sendMoneyPhone: process.env.MPESA_SEND_MONEY_PHONE || '',
-    sendMoneyName: process.env.MPESA_SEND_MONEY_NAME || 'Ice Cream Shop Kilifi',
-  },
-  card: {
-    providerName: process.env.CARD_PROVIDER_NAME || 'pesapal',
-    apiKey: process.env.CARD_PROVIDER_API_KEY || '',
-    apiSecret: process.env.CARD_PROVIDER_API_SECRET || '',
-    webhookSecret: process.env.CARD_PROVIDER_WEBHOOK_SECRET || '',
-  },
-};
+export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
+  const nodeEnv = source.NODE_ENV || 'development';
+  const isProd = nodeEnv === 'production';
+
+  const rawJwtSecret = source.JWT_SECRET?.trim() || '';
+  const rawAdminPassword = source.SEED_ADMIN_PASSWORD?.trim() || '';
+
+  if (isProd) {
+    if (!rawJwtSecret || rawJwtSecret.length < 64) {
+      throw new Error(
+        'Production configuration error: JWT_SECRET must be set and at least 64 characters long.'
+      );
+    }
+    if (!rawAdminPassword || rawAdminPassword.length < 16) {
+      throw new Error(
+        'Production configuration error: SEED_ADMIN_PASSWORD must be set and at least 16 characters long.'
+      );
+    }
+  }
+
+  return {
+    port: Number(source.PORT || 4000),
+    nodeEnv,
+    databaseUrl: source.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/kilifi_pos',
+    jwtSecret: rawJwtSecret || 'kilifi-dev-secret-change-in-production-2026',
+    jwtExpiresIn: source.JWT_EXPIRES_IN || '12h',
+    corsOrigin: source.CORS_ORIGIN || 'http://localhost:5173',
+    seedAdminUsername: source.SEED_ADMIN_USERNAME || 'admin',
+    seedAdminPassword: rawAdminPassword || 'KilifiAdmin@2026!',
+    seedAdminName: source.SEED_ADMIN_NAME || 'Kilifi Administrator',
+    daraja: {
+      env: source.DARAJA_ENV || 'sandbox',
+      consumerKey: source.DARAJA_CONSUMER_KEY || '',
+      consumerSecret: source.DARAJA_CONSUMER_SECRET || '',
+      shortcode: source.DARAJA_SHORTCODE || '',
+      paybillNumber: source.DARAJA_PAYBILL_NUMBER || source.DARAJA_SHORTCODE || '',
+      passkey: source.DARAJA_PASSKEY || '',
+      callbackUrl: source.DARAJA_CALLBACK_URL || '',
+      c2bConfirmationUrl: source.DARAJA_C2B_CONFIRMATION_URL || '',
+      c2bValidationUrl: source.DARAJA_C2B_VALIDATION_URL || '',
+      webhookToken: source.DARAJA_WEBHOOK_TOKEN || '',
+      sendMoneyPhone: source.MPESA_SEND_MONEY_PHONE || '',
+      sendMoneyName: source.MPESA_SEND_MONEY_NAME || 'Ice Cream Shop Kilifi',
+    },
+    card: {
+      providerName: source.CARD_PROVIDER_NAME || 'pesapal',
+      apiKey: source.CARD_PROVIDER_API_KEY || '',
+      apiSecret: source.CARD_PROVIDER_API_SECRET || '',
+      webhookSecret: source.CARD_PROVIDER_WEBHOOK_SECRET || '',
+    },
+  };
+}
+
+export const env = buildEnv();
