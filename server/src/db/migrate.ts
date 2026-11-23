@@ -1,0 +1,60 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DbPool, getDb } from './pool.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
+
+export async function runMigrations(db: DbPool = getDb()): Promise<string[]> {
+  const files = (await fs.readdir(MIGRATIONS_DIR))
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+
+  const applied: string[] = [];
+
+  // Ensure schema_migrations exists before querying it
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      filename VARCHAR(120) PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const existing = await db.query<{ filename: string }>('SELECT filename FROM schema_migrations');
+  const existingSet = new Set(existing.rows.map((r) => r.filename));
+  const skipSet = new Set(
+    (process.env.SKIP_MIGRATIONS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+
+  for (const file of files) {
+    if (existingSet.has(file) || skipSet.has(file)) continue;
+    const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf-8');
+    await db.transaction(async (tx) => {
+      if (tx.exec) {
+        await tx.exec(sql);
+      } else {
+        await tx.query(sql);
+      }
+      await tx.query('INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING', [file]);
+    });
+    applied.push(file);
+  }
+
+  return applied;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  runMigrations()
+    .then((applied) => {
+      console.log('Migrations complete:', applied.length ? applied : 'up to date');
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error('Migration failed:', err);
+      process.exit(1);
+    });
+}

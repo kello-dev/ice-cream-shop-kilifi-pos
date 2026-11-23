@@ -1,0 +1,261 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { getDb } from '../db/pool.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { processSale, ServiceError } from '../services/salesService.js';
+import { reverseRecipeIngredientsForSale } from '../services/inventoryService.js';
+import { recordAudit } from '../utils/audit.js';
+
+export const salesRouter = Router();
+
+salesRouter.use(requireAuth);
+
+const saleItemSchema = z.object({
+  productId: z.string().uuid(),
+  flavourId: z.string().uuid().nullable().optional(),
+  hasToppings: z.boolean().optional(),
+  quantity: z.number().int().min(1).max(500),
+});
+
+const paymentLegSchema = z.object({
+  method: z.enum(['CASH', 'MPESA', 'CARD']),
+  amount: z.number().positive(),
+  amountTendered: z.number().min(0).optional(),
+  transactionReference: z.string().trim().max(120).optional(),
+  mpesaPhone: z.string().trim().max(24).optional(),
+  mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
+});
+
+const createSaleSchema = z.object({
+  clientTxId: z.string().uuid().optional(),
+  receiptNumber: z.string().trim().max(64).optional(),
+  terminalId: z.string().trim().min(1).max(64).default('WEB-POS-1'),
+  items: z.array(saleItemSchema).min(1),
+  discountAmount: z.number().min(0).optional(),
+  discountReason: z.string().trim().max(240).optional(),
+  discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  payments: z.array(paymentLegSchema).min(1).optional(),
+  paymentMethod: z.enum(['CASH', 'MPESA', 'CARD']).optional(),
+  mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
+  amountTendered: z.number().min(0).optional(),
+  transactionReference: z.string().trim().max(120).optional(),
+  mpesaPhone: z.string().trim().max(24).optional(),
+});
+
+salesRouter.post('/', async (req, res, next) => {
+  try {
+    const parsed = createSaleSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid sale payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const result = await processSale(parsed.data, req.user!);
+    res.status(result.deduplicated ? 200 : 201).json(result);
+  } catch (err) {
+    if (err instanceof ServiceError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    next(err);
+  }
+});
+
+salesRouter.get('/', async (req, res, next) => {
+  try {
+    const isCashier = req.user!.role === 'CASHIER';
+    const conditions: string[] = [];
+    const params: any[] = [];
+
+    if (isCashier) {
+      params.push(req.user!.id);
+      conditions.push(`s.cashier_id = $${params.length}`);
+    } else if (typeof req.query.cashierId === 'string' && req.query.cashierId) {
+      params.push(req.query.cashierId);
+      conditions.push(`s.cashier_id = $${params.length}`);
+    }
+
+    if (typeof req.query.status === 'string' && req.query.status) {
+      params.push(req.query.status);
+      conditions.push(`s.status = $${params.length}`);
+    }
+
+    if (typeof req.query.from === 'string' && req.query.from) {
+      params.push(req.query.from);
+      conditions.push(`s.sold_at >= $${params.length}::timestamptz`);
+    }
+
+    if (typeof req.query.to === 'string' && req.query.to) {
+      params.push(req.query.to);
+      conditions.push(`s.sold_at <= $${params.length}::timestamptz`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = Math.min(Number(req.query.limit || 100), 500);
+
+    const salesRes = await getDb().query(
+      `SELECT s.*, u.full_name AS cashier_name, u.username AS cashier_username
+       FROM sales s
+       JOIN users u ON u.id = s.cashier_id
+       ${whereClause}
+       ORDER BY s.sold_at DESC
+       LIMIT ${limit}`,
+      params
+    );
+
+    const saleIds = salesRes.rows.map((r) => r.id);
+    const itemsBySale: Record<string, any[]> = {};
+    const paymentsBySale: Record<string, any[]> = {};
+    if (saleIds.length > 0) {
+      const [itemsRes, paymentsRes] = await Promise.all([
+        getDb().query(`SELECT * FROM sale_items WHERE sale_id = ANY($1::uuid[])`, [saleIds]),
+        getDb().query(`SELECT * FROM payments WHERE sale_id = ANY($1::uuid[]) ORDER BY created_at ASC`, [saleIds]),
+      ]);
+      for (const item of itemsRes.rows) {
+        if (!itemsBySale[item.sale_id]) itemsBySale[item.sale_id] = [];
+        itemsBySale[item.sale_id].push({
+          ...item,
+          unit_price: Number(item.unit_price),
+          line_total: Number(item.line_total),
+        });
+      }
+      for (const pay of paymentsRes.rows) {
+        if (!paymentsBySale[pay.sale_id]) paymentsBySale[pay.sale_id] = [];
+        paymentsBySale[pay.sale_id].push({
+          ...pay,
+          amount: Number(pay.amount),
+          amount_tendered: pay.amount_tendered !== null ? Number(pay.amount_tendered) : null,
+          change_given: pay.change_given !== null ? Number(pay.change_given) : null,
+        });
+      }
+    }
+
+    const sales = salesRes.rows.map((s) => {
+      const payList = paymentsBySale[s.id] || [];
+      const firstPay = payList[0];
+      const settledAmount = payList
+        .filter((p) => p.status === 'PAID')
+        .reduce((sum, p) => sum + p.amount, 0);
+      return {
+        ...s,
+        subtotal: Number(s.subtotal),
+        discount_amount: Number(s.discount_amount),
+        tax_rate: Number(s.tax_rate),
+        tax_amount: Number(s.tax_amount),
+        total_amount: Number(s.total_amount),
+        settled_amount: Number(settledAmount.toFixed(2)),
+        payment_id: firstPay?.id ?? null,
+        payment_method: payList.length > 1 ? payList.map((p) => p.method).join(' + ') : (firstPay?.method ?? null),
+        payment_status: firstPay?.status ?? null,
+        transaction_reference: firstPay?.transaction_reference ?? null,
+        amount_tendered: firstPay?.amount_tendered ?? null,
+        change_given: firstPay?.change_given ?? null,
+        payments: payList,
+        items: itemsBySale[s.id] || [],
+      };
+    });
+
+    res.json({ sales });
+  } catch (err) {
+    next(err);
+  }
+});
+
+salesRouter.get('/:id/payment-status', async (req, res, next) => {
+  try {
+    const saleId = String(req.params.id);
+    const saleRes = await getDb().query(
+      'SELECT id, receipt_number, total_amount, status, cashier_id FROM sales WHERE id = $1',
+      [saleId]
+    );
+    const sale = saleRes.rows[0];
+    if (!sale) {
+      res.status(404).json({ error: 'Sale not found' });
+      return;
+    }
+    if (req.user!.role === 'CASHIER' && sale.cashier_id !== req.user!.id) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
+    const payRes = await getDb().query(
+      `SELECT id, method, amount, status, mpesa_mode, account_reference, checkout_request_id,
+              mpesa_receipt_number, transaction_reference, payer_phone, mpesa_trans_time, result_code, result_desc, verified_at
+       FROM payments WHERE sale_id = $1 ORDER BY created_at ASC`,
+      [saleId]
+    );
+
+    const payments = payRes.rows.map((p) => ({ ...p, amount: Number(p.amount) }));
+    const settledAmount = payments
+      .filter((p) => p.status === 'PAID')
+      .reduce((s, p) => s + p.amount, 0);
+
+    res.json({
+      saleId: sale.id,
+      receiptNumber: sale.receipt_number,
+      saleStatus: sale.status,
+      totalAmount: Number(sale.total_amount),
+      settledAmount: Number(settledAmount.toFixed(2)),
+      payments,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const refundSchema = z.object({
+  reason: z.string().trim().min(3).max(240),
+});
+
+salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const parsed = refundSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A refund reason (at least 3 characters) is required' });
+      return;
+    }
+
+    const saleId = String(req.params.id);
+    const saleRes = await getDb().query('SELECT * FROM sales WHERE id = $1', [saleId]);
+    const sale = saleRes.rows[0];
+    if (!sale) {
+      res.status(404).json({ error: 'Sale not found' });
+      return;
+    }
+    if (sale.status === 'REFUNDED') {
+      res.status(400).json({ error: 'Sale is already refunded' });
+      return;
+    }
+
+    await getDb().transaction(async (tx) => {
+      await tx.query(
+        `UPDATE sales SET status = 'REFUNDED', refunded_by = $1, refund_reason = $2, refunded_at = NOW()
+         WHERE id = $3`,
+        [req.user!.id, parsed.data.reason, saleId]
+      );
+      await tx.query(`UPDATE payments SET status = 'REFUNDED' WHERE sale_id = $1`, [saleId]);
+      await reverseRecipeIngredientsForSale(
+        saleId,
+        parsed.data.reason,
+        req.user!.id,
+        req.terminalId ?? null,
+        tx
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SALE_REFUNDED',
+          entityType: 'sale',
+          entityId: saleId,
+          details: { reason: parsed.data.reason, total_amount: Number(sale.total_amount) },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+    });
+
+    res.json({ message: 'Sale refunded successfully' });
+  } catch (err) {
+    next(err);
+  }
+});

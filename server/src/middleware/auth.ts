@@ -1,0 +1,112 @@
+import { NextFunction, Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
+import { env } from '../config/env.js';
+import { getDb } from '../db/pool.js';
+
+export type UserRole = 'ADMIN' | 'MANAGER' | 'CASHIER';
+
+export interface AuthenticatedUser {
+  id: string;
+  username: string;
+  full_name: string;
+  email: string | null;
+  role: UserRole;
+  is_active: boolean;
+  can_manage_products: boolean;
+  can_manage_inventory: boolean;
+  can_authorize_discounts: boolean;
+  can_manage_recipes: boolean;
+  can_manage_suppliers_purchases: boolean;
+  can_manage_shifts: boolean;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthenticatedUser;
+      terminalId?: string;
+    }
+  }
+}
+
+export function signAuthToken(user: { id: string; role: UserRole }): string {
+  return jwt.sign({ sub: user.id, role: user.role }, env.jwtSecret, {
+    expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'],
+  });
+}
+
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const token = authHeader.slice(7).trim();
+    const payload = jwt.verify(token, env.jwtSecret) as { sub?: string };
+    if (!payload.sub) {
+      res.status(401).json({ error: 'Invalid authentication token' });
+      return;
+    }
+
+    const result = await getDb().query<AuthenticatedUser>(
+      `SELECT id, username, full_name, email, role, is_active,
+              can_manage_products, can_manage_inventory, can_authorize_discounts,
+              can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+       FROM users WHERE id = $1`,
+      [payload.sub]
+    );
+
+    const user = result.rows[0];
+    if (!user || !user.is_active) {
+      res.status(401).json({ error: 'Account is inactive or not found' });
+      return;
+    }
+
+    req.user = user;
+    const headerTerminal = req.headers['x-terminal-id'];
+    if (typeof headerTerminal === 'string' && headerTerminal.trim()) {
+      req.terminalId = headerTerminal.trim().slice(0, 64);
+    }
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired authentication token' });
+  }
+}
+
+export function requireRole(...roles: UserRole[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (!roles.includes(req.user.role)) {
+      res.status(403).json({ error: `Access denied. Required role: ${roles.join(' or ')}` });
+      return;
+    }
+    next();
+  };
+}
+
+export type PermissionKey =
+  | 'can_manage_products'
+  | 'can_manage_inventory'
+  | 'can_authorize_discounts'
+  | 'can_manage_recipes'
+  | 'can_manage_suppliers_purchases'
+  | 'can_manage_shifts';
+
+export function requirePermission(permission: PermissionKey) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.user.role === 'ADMIN' || req.user[permission]) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: `Missing required permission: ${permission}` });
+  };
+}

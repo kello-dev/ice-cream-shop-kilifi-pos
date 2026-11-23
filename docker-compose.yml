@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kilifi_pos
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: change-me-postgres-password
+    ports:
+      - '5432:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - postgres
+    ports:
+      - '4000:4000'
+    environment:
+      PORT: 4000
+      NODE_ENV: production
+      DATABASE_URL: postgresql://postgres:change-me-postgres-password@postgres:5432/kilifi_pos
+      JWT_SECRET: replace-with-64-char-random-secret
+      CORS_ORIGIN: '*'
+      SEED_ADMIN_USERNAME: admin
+      SEED_ADMIN_PASSWORD: KilifiAdmin@2026!
+      SEED_ADMIN_NAME: Kilifi Administrator
+
+volumes:
+  pgdata:

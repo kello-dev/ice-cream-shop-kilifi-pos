@@ -1,0 +1,1106 @@
+import { useEffect, useMemo, useState } from 'react';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  Banknote,
+  CheckCircle2,
+  Minus,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  ShoppingCart,
+  Smartphone,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { apiRequest, getTerminalId } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useSync } from '../context/SyncContext';
+import { enqueueOfflineSale } from '../db/indexedDb';
+import { CartItem, Flavour, Product, ReceiptData } from '../types';
+import { ReceiptModal } from '../components/ReceiptModal';
+
+export function PosPage() {
+  const { user } = useAuth();
+  const { isOnline, categories, flavours, products, settings, refreshPending } = useSync();
+
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
+  const [search, setSearch] = useState('');
+  const [cart, setCart] = useState<CartItem[]>([]);
+
+  // Milkshake / flavour picker modal state
+  const [flavourPickerProduct, setFlavourPickerProduct] = useState<Product | null>(null);
+
+  // Discount state (Admin or authorized Manager only)
+  const [discountAmount, setDiscountAmount] = useState<number>(0);
+  const [discountReason, setDiscountReason] = useState<string>('');
+  const [discountAuthorizedBy, setDiscountAuthorizedBy] = useState<string | null>(null);
+  const [showDiscountModal, setShowDiscountModal] = useState(false);
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [pendingDiscountVal, setPendingDiscountVal] = useState('');
+  const [pendingDiscountReason, setPendingDiscountReason] = useState('');
+
+  // Payment state
+  const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'PAYBILL' | 'SEND_MONEY' | 'SPLIT'>('CASH');
+  const [paybillMode, setPaybillMode] = useState<'PAYBILL_MANUAL' | 'PAYBILL_STK'>('PAYBILL_MANUAL');
+  const [mpesaConfig, setMpesaConfig] = useState<{
+    paybillNumber: string | null;
+    stkPushEnabled: boolean;
+    sendMoneyPhone: string | null;
+    sendMoneyName: string | null;
+  }>({
+    paybillNumber: null,
+    stkPushEnabled: false,
+    sendMoneyPhone: null,
+    sendMoneyName: null,
+  });
+  const [pendingMpesaSale, setPendingMpesaSale] = useState<{
+    saleId: string;
+    receiptNumber: string;
+    accountReference?: string | null;
+    mode: 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+    status: string;
+    resultDesc?: string | null;
+    mpesaReceipt?: string | null;
+  } | null>(null);
+  const [amountTendered, setAmountTendered] = useState<string>('');
+  const [mpesaPhone, setMpesaPhone] = useState<string>('');
+  const [splitCash, setSplitCash] = useState<string>('');
+  const [splitPaybill, setSplitPaybill] = useState<string>('');
+  const [splitSendMoney, setSplitSendMoney] = useState<string>('');
+  const [processing, setProcessing] = useState(false);
+  const [checkoutError, setCheckoutError] = useState('');
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+
+  useEffect(() => {
+    if (!isOnline) return;
+    apiRequest<{
+      paybillNumber: string | null;
+      stkPushEnabled: boolean;
+      sendMoneyPhone: string | null;
+      sendMoneyName: string | null;
+    }>('/payments/mpesa/config')
+      .then(setMpesaConfig)
+      .catch(() => {});
+  }, [isOnline]);
+
+  const refreshMpesaStatus = async (saleId: string) => {
+    try {
+      const res = await apiRequest<{
+        saleId: string;
+        receiptNumber: string;
+        saleStatus: string;
+        payments: Array<{
+          method: string;
+          status: string;
+          mpesa_mode?: string;
+          account_reference?: string | null;
+          mpesa_receipt_number?: string | null;
+          result_desc?: string | null;
+        }>;
+      }>(`/sales/${saleId}/payment-status`);
+      const mpesaLeg = res.payments.find((p) => p.method === 'MPESA');
+      if (mpesaLeg) {
+        setPendingMpesaSale((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: mpesaLeg.status,
+                accountReference: mpesaLeg.account_reference,
+                resultDesc: mpesaLeg.result_desc,
+                mpesaReceipt: mpesaLeg.mpesa_receipt_number,
+              }
+            : null
+        );
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingMpesaSale || pendingMpesaSale.status !== 'PENDING' || !isOnline) return;
+    const timer = setInterval(() => {
+      refreshMpesaStatus(pendingMpesaSale.saleId);
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [pendingMpesaSale, isOnline]);
+
+  const activeCategories = useMemo(
+    () => categories.filter((c) => c.is_active),
+    [categories]
+  );
+
+  const activeFlavours = useMemo(
+    () => flavours.filter((f) => f.is_active),
+    [flavours]
+  );
+
+  const filteredProducts = useMemo(() => {
+    return products.filter((p) => {
+      if (!p.is_active) return false;
+      if (selectedCategoryId !== 'ALL' && p.category_id !== selectedCategoryId) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.category_name.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [products, selectedCategoryId, search]);
+
+  const addToCart = (product: Product, hasToppings: boolean, chosenFlavour?: Flavour) => {
+    const flavourId = chosenFlavour?.id ?? product.flavour_id ?? null;
+    const flavourName = chosenFlavour?.name ?? product.flavour_name ?? null;
+    const unitPrice =
+      hasToppings && product.toppings_price !== null
+        ? product.toppings_price
+        : product.base_price;
+    const key = `${product.id}_${flavourId || 'none'}_${hasToppings ? 'top' : 'plain'}`;
+
+    setCart((prev) => {
+      const existing = prev.find((i) => i.key === key);
+      if (existing) {
+        return prev.map((i) => (i.key === key ? { ...i, quantity: i.quantity + 1 } : i));
+      }
+      return [
+        ...prev,
+        {
+          key,
+          productId: product.id,
+          productName: product.name,
+          categoryName: product.category_name,
+          flavourId,
+          flavourName,
+          hasToppings,
+          quantity: 1,
+          unitPrice,
+        },
+      ];
+    });
+  };
+
+  const handleProductClick = (product: Product, hasToppings: boolean) => {
+    if (product.requires_flavour && !product.flavour_id) {
+      setFlavourPickerProduct(product);
+      return;
+    }
+    addToCart(product, hasToppings);
+  };
+
+  const updateQty = (key: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((i) => (i.key === key ? { ...i, quantity: i.quantity + delta } : i))
+        .filter((i) => i.quantity > 0)
+    );
+  };
+
+  const subtotal = useMemo(
+    () => cart.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0),
+    [cart]
+  );
+
+  const netAfterDiscount = Math.max(0, subtotal - discountAmount);
+  const taxRate = settings.tax_config?.rate || 0;
+  const taxAmount =
+    taxRate > 0
+      ? settings.tax_config.inclusive
+        ? Number((netAfterDiscount - netAfterDiscount / (1 + taxRate / 100)).toFixed(2))
+        : Number(((netAfterDiscount * taxRate) / 100).toFixed(2))
+      : 0;
+  const totalAmount = settings.tax_config?.inclusive
+    ? netAfterDiscount
+    : Number((netAfterDiscount + taxAmount).toFixed(2));
+
+  const parsedTendered = amountTendered ? Number(amountTendered) : totalAmount;
+  const changeDue = paymentMethod === 'CASH' ? Math.max(0, parsedTendered - totalAmount) : 0;
+
+  const canDirectlyDiscount =
+    user?.role === 'ADMIN' || Boolean(user?.can_authorize_discounts);
+
+  const handleOpenDiscountModal = () => {
+    setAuthError('');
+    setPendingDiscountVal(discountAmount ? String(discountAmount) : '');
+    setPendingDiscountReason(discountReason);
+    setAuthUsername('');
+    setAuthPassword('');
+    setShowDiscountModal(true);
+  };
+
+  const handleApplyDiscount = async () => {
+    setAuthError('');
+    const val = Number(pendingDiscountVal || 0);
+    if (isNaN(val) || val < 0 || val > subtotal) {
+      setAuthError('Discount must be between 0 and subtotal.');
+      return;
+    }
+
+    if (val === 0) {
+      setDiscountAmount(0);
+      setDiscountReason('');
+      setDiscountAuthorizedBy(null);
+      setShowDiscountModal(false);
+      return;
+    }
+
+    if (canDirectlyDiscount) {
+      setDiscountAmount(val);
+      setDiscountReason(pendingDiscountReason || 'Authorized discount');
+      setDiscountAuthorizedBy(user!.id);
+      setShowDiscountModal(false);
+      return;
+    }
+
+    if (!isOnline) {
+      setAuthError('Online connection required to verify Admin/Manager discount authorization.');
+      return;
+    }
+
+    try {
+      const res = await apiRequest<{ authorizedBy: { id: string } }>('/auth/authorize-discount', {
+        method: 'POST',
+        body: JSON.stringify({ username: authUsername, password: authPassword }),
+      });
+      setDiscountAmount(val);
+      setDiscountReason(pendingDiscountReason || 'Manager/Admin authorized discount');
+      setDiscountAuthorizedBy(res.authorizedBy.id);
+      setShowDiscountModal(false);
+    } catch (err: any) {
+      setAuthError(err?.message || 'Authorization failed');
+    }
+  };
+
+  const handleCheckout = async () => {
+    if (cart.length === 0) return;
+    setCheckoutError('');
+
+    if (paymentMethod === 'CASH' && parsedTendered < totalAmount) {
+      setCheckoutError('Cash tendered cannot be less than total amount.');
+      return;
+    }
+    if (!isOnline && paymentMethod !== 'CASH') {
+      setCheckoutError('M-Pesa and Card payments require an online connection for verification. Use Cash offline.');
+      return;
+    }
+
+    if (paymentMethod === 'SPLIT') {
+      const legs: Array<{ method: 'CASH' | 'MPESA'; amount: number }> = [];
+      if (Number(splitCash) > 0) legs.push({ method: 'CASH', amount: Number(splitCash) });
+      if (Number(splitPaybill) > 0) legs.push({ method: 'MPESA', amount: Number(splitPaybill) });
+      if (Number(splitSendMoney) > 0) legs.push({ method: 'MPESA', amount: Number(splitSendMoney) });
+      const sum = legs.reduce((s, l) => s + l.amount, 0);
+      if (legs.length < 1 || sum < totalAmount) {
+        setCheckoutError(`Split payment total (KSh ${sum}) must be at least KSh ${totalAmount}.`);
+        return;
+      }
+      if (!isOnline && legs.some((l) => l.method !== 'CASH')) {
+        setCheckoutError('Split payments with M-Pesa require an online connection.');
+        return;
+      }
+    }
+
+    setProcessing(true);
+    const clientTxId = uuidv4();
+    const terminalId = getTerminalId();
+    const receiptNumber = `KLF-${terminalId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6)}-${Date.now()
+      .toString(36)
+      .toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    try {
+      if (isOnline) {
+        const splitLegs =
+          paymentMethod === 'SPLIT'
+            ? [
+                ...(Number(splitCash) > 0
+                  ? [{ method: 'CASH' as const, amount: Number(splitCash), amountTendered: Number(splitCash) }]
+                  : []),
+                ...(Number(splitPaybill) > 0
+                  ? [
+                      {
+                        method: 'MPESA' as const,
+                        amount: Number(splitPaybill),
+                        mpesaMode: paybillMode,
+                        mpesaPhone: mpesaPhone || undefined,
+                      },
+                    ]
+                  : []),
+                ...(Number(splitSendMoney) > 0
+                  ? [
+                      {
+                        method: 'MPESA' as const,
+                        amount: Number(splitSendMoney),
+                        mpesaMode: 'SEND_MONEY' as const,
+                        mpesaPhone: mpesaPhone || undefined,
+                      },
+                    ]
+                  : []),
+              ]
+            : undefined;
+
+        const singleMpesaMode =
+          paymentMethod === 'PAYBILL'
+            ? paybillMode
+            : paymentMethod === 'SEND_MONEY'
+            ? 'SEND_MONEY'
+            : undefined;
+
+        const res = await apiRequest<{
+          sale: any;
+          items: any[];
+          payments: any[];
+        }>('/sales', {
+          method: 'POST',
+          body: JSON.stringify({
+            clientTxId,
+            receiptNumber,
+            terminalId,
+            items: cart.map((i) => ({
+              productId: i.productId,
+              flavourId: i.flavourId,
+              hasToppings: i.hasToppings,
+              quantity: i.quantity,
+            })),
+            discountAmount,
+            discountReason: discountReason || undefined,
+            discountAuthorizedBy,
+            ...(splitLegs
+              ? { payments: splitLegs }
+              : {
+                  paymentMethod: paymentMethod === 'CASH' ? 'CASH' : 'MPESA',
+                  mpesaMode: singleMpesaMode,
+                  amountTendered: paymentMethod === 'CASH' ? parsedTendered : undefined,
+                  mpesaPhone: paymentMethod !== 'CASH' && mpesaPhone ? mpesaPhone : undefined,
+                }),
+          }),
+        });
+
+        const pay = res.payments[0];
+        const mpesaLeg = res.payments.find((p) => p.method === 'MPESA');
+        if (mpesaLeg) {
+          setPendingMpesaSale({
+            saleId: res.sale.id,
+            receiptNumber: res.sale.receipt_number,
+            accountReference: mpesaLeg.account_reference,
+            mode: mpesaLeg.mpesa_mode || singleMpesaMode || 'PAYBILL_MANUAL',
+            status: mpesaLeg.status,
+            resultDesc: mpesaLeg.result_desc,
+            mpesaReceipt: mpesaLeg.mpesa_receipt_number,
+          });
+        }
+        const allPaid = res.payments.every((p) => p.status === 'PAID');
+        setReceipt({
+          receiptNumber: res.sale.receipt_number,
+          soldAt: res.sale.sold_at,
+          terminalId: res.sale.terminal_id,
+          cashierName: user!.full_name,
+          items: res.items.map((it) => ({
+            productName: it.product_name_snapshot,
+            flavourName: it.flavour_name_snapshot,
+            hasToppings: it.has_toppings,
+            quantity: it.quantity,
+            unitPrice: Number(it.unit_price),
+            lineTotal: Number(it.line_total),
+          })),
+          subtotal: Number(res.sale.subtotal),
+          discountAmount: Number(res.sale.discount_amount),
+          taxRate: Number(res.sale.tax_rate),
+          taxAmount: Number(res.sale.tax_amount),
+          totalAmount: Number(res.sale.total_amount),
+          paymentMethod: res.payments.length > 1 ? res.payments.map((p) => p.method).join(' + ') : pay.method,
+          paymentStatus: allPaid ? 'PAID' : 'PENDING',
+          payments: res.payments.map((p) => ({
+            method: p.method,
+            amount: Number(p.amount),
+            status: p.status,
+            transaction_reference: p.transaction_reference,
+          })),
+          transactionReference: pay.transaction_reference,
+          amountTendered: pay.amount_tendered !== null ? Number(pay.amount_tendered) : null,
+          changeGiven: pay.change_given !== null ? Number(pay.change_given) : null,
+        });
+      } else {
+        // Offline Cash Sale -> IndexedDB
+        const soldAt = new Date().toISOString();
+        const offlineItems = cart.map((i) => ({
+          productId: i.productId,
+          productName: i.productName,
+          categoryName: i.categoryName,
+          flavourId: i.flavourId,
+          flavourName: i.flavourName,
+          hasToppings: i.hasToppings,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          lineTotal: i.unitPrice * i.quantity,
+        }));
+
+        await enqueueOfflineSale({
+          clientTxId,
+          receiptNumber,
+          terminalId,
+          cashierId: user!.id,
+          cashierName: user!.full_name,
+          items: offlineItems,
+          subtotal,
+          discountAmount,
+          discountReason: discountReason || undefined,
+          discountAuthorizedBy,
+          taxRate,
+          taxAmount,
+          totalAmount,
+          paymentMethod: 'CASH',
+          amountTendered: parsedTendered,
+          changeGiven: changeDue,
+          soldAt,
+          syncStatus: 'PENDING',
+        });
+
+        await refreshPending();
+
+        setReceipt({
+          receiptNumber,
+          soldAt,
+          terminalId,
+          cashierName: user!.full_name,
+          items: offlineItems,
+          subtotal,
+          discountAmount,
+          taxRate,
+          taxAmount,
+          totalAmount,
+          paymentMethod: 'CASH',
+          paymentStatus: 'PAID',
+          amountTendered: parsedTendered,
+          changeGiven: changeDue,
+          createdOffline: true,
+        });
+      }
+
+      // Reset cart
+      setCart([]);
+      setDiscountAmount(0);
+      setDiscountReason('');
+      setDiscountAuthorizedBy(null);
+      setAmountTendered('');
+      setMpesaPhone('');
+      setSplitCash('');
+      setSplitPaybill('');
+      setSplitSendMoney('');
+    } catch (err: any) {
+      setCheckoutError(err?.message || 'Checkout failed');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {/* Left: Menu & Flavour Selection */}
+      <div className="lg:col-span-8 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setSelectedCategoryId('ALL')}
+              className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
+                selectedCategoryId === 'ALL'
+                  ? 'bg-kilifi-pink text-white shadow-sm'
+                  : 'bg-white border border-kilifi-cream-border text-kilifi-chocolate hover:bg-kilifi-pink-light/50'
+              }`}
+            >
+              All Menu
+            </button>
+            {activeCategories.map((cat) => (
+              <button
+                key={cat.id}
+                onClick={() => setSelectedCategoryId(cat.id)}
+                className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
+                  selectedCategoryId === cat.id
+                    ? 'bg-kilifi-pink text-white shadow-sm'
+                    : 'bg-white border border-kilifi-cream-border text-kilifi-chocolate hover:bg-kilifi-pink-light/50'
+                }`}
+              >
+                {cat.name}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search flavour or item..."
+              className="w-full rounded-xl border border-kilifi-cream-border bg-white pl-9 pr-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
+          {filteredProducts.map((product) => (
+            <div
+              key={product.id}
+              className="flex flex-col justify-between rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm hover:border-kilifi-pink/50 transition"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <span className="inline-block rounded-full bg-kilifi-pink-light px-2.5 py-0.5 text-[11px] font-semibold text-kilifi-pink">
+                    {product.category_name}
+                  </span>
+                  <span className="text-[11px] text-kilifi-chocolate-soft">
+                    Stock: {product.stock_units}
+                  </span>
+                </div>
+                <h3 className="mt-2 font-semibold text-base text-kilifi-chocolate">
+                  {product.name}
+                </h3>
+                {product.requires_flavour && !product.flavour_id && (
+                  <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+                    Choose from {activeFlavours.length} menu flavours
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {product.has_toppings_option && product.toppings_price !== null ? (
+                  <>
+                    <button
+                      onClick={() => handleProductClick(product, false)}
+                      className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition"
+                    >
+                      Plain • KSh {product.base_price}
+                    </button>
+                    <button
+                      onClick={() => handleProductClick(product, true)}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Toppings • KSh {product.toppings_price}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => handleProductClick(product, false)}
+                    className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition"
+                  >
+                    Add • KSh {product.base_price.toLocaleString()}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Right: Cart & Checkout */}
+      <div className="lg:col-span-4">
+        <div className="sticky top-20 rounded-3xl border border-kilifi-cream-border bg-white p-5 shadow-md space-y-4">
+          <div className="flex items-center justify-between border-b border-kilifi-cream-border pb-3">
+            <div className="flex items-center gap-2">
+              <ShoppingCart className="h-5 w-5 text-kilifi-pink" />
+              <h2 className="font-bold text-lg text-kilifi-chocolate">Current Order</h2>
+            </div>
+            {cart.length > 0 && (
+              <button
+                onClick={() => setCart([])}
+                className="text-xs font-medium text-red-600 hover:underline"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {cart.length === 0 ? (
+            <div className="py-10 text-center text-sm text-kilifi-chocolate-soft">
+              Select scoops, sundaes, sorbets, or milkshakes to begin checkout.
+            </div>
+          ) : (
+            <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
+              {cart.map((item) => (
+                <div
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-kilifi-cream-warm p-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-sm text-kilifi-chocolate truncate">
+                      {item.productName}
+                      {item.flavourName && item.flavourName !== item.productName
+                        ? ` (${item.flavourName})`
+                        : ''}
+                    </div>
+                    <div className="text-xs text-kilifi-chocolate-soft">
+                      KSh {item.unitPrice.toLocaleString()}
+                      {item.hasToppings ? ' • With Toppings' : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => updateQty(item.key, -1)}
+                      className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="w-6 text-center text-sm font-bold">{item.quantity}</span>
+                    <button
+                      onClick={() => updateQty(item.key, 1)}
+                      className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={() => updateQty(item.key, -item.quantity)}
+                      className="ml-1 text-kilifi-chocolate-soft hover:text-red-600"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Totals & Discount */}
+          <div className="border-t border-kilifi-cream-border pt-3 space-y-1.5 text-sm">
+            <div className="flex justify-between">
+              <span className="text-kilifi-chocolate-soft">Subtotal</span>
+              <span className="font-semibold">KSh {subtotal.toLocaleString()}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={handleOpenDiscountModal}
+                disabled={cart.length === 0}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-kilifi-pink hover:underline disabled:opacity-40"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {discountAmount > 0 ? 'Edit Discount' : 'Apply Admin Discount'}
+              </button>
+              <span className="font-semibold text-kilifi-pink">
+                - KSh {discountAmount.toLocaleString()}
+              </span>
+            </div>
+            {taxAmount > 0 && (
+              <div className="flex justify-between text-xs text-kilifi-chocolate-soft">
+                <span>
+                  {settings.tax_config.label} ({taxRate}%{settings.tax_config.inclusive ? ' incl.' : ''})
+                </span>
+                <span>KSh {taxAmount.toLocaleString()}</span>
+              </div>
+            )}
+            <div className="flex justify-between text-lg font-bold text-kilifi-chocolate pt-2 border-t border-kilifi-cream-border">
+              <span>Total</span>
+              <span>KSh {totalAmount.toLocaleString()}</span>
+            </div>
+          </div>
+
+          {/* Payment Method */}
+          <div className="space-y-3">
+            <div className="grid grid-cols-4 gap-1.5">
+              {[
+                { id: 'CASH' as const, label: 'Cash', icon: Banknote },
+                { id: 'PAYBILL' as const, label: 'Paybill', icon: Smartphone },
+                { id: 'SEND_MONEY' as const, label: 'Send Money', icon: Send },
+                { id: 'SPLIT' as const, label: 'Split', icon: Sparkles },
+              ].map((m) => {
+                const Icon = m.icon;
+                const disabledOffline = !isOnline && m.id !== 'CASH';
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={disabledOffline}
+                    onClick={() => setPaymentMethod(m.id)}
+                    className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-semibold transition ${
+                      paymentMethod === m.id
+                        ? 'border-kilifi-pink bg-kilifi-pink-light text-kilifi-pink'
+                        : 'border-kilifi-cream-border bg-kilifi-cream text-kilifi-chocolate hover:bg-kilifi-cream-warm'
+                    } disabled:opacity-40`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {paymentMethod === 'SPLIT' && (
+              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                <div className="font-semibold text-kilifi-chocolate">
+                  Split Payment Allocation (Total Due: KSh {totalAmount.toLocaleString()})
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[11px] mb-0.5">Cash</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={splitCash}
+                      onChange={(e) => setSplitCash(e.target.value)}
+                      placeholder="0"
+                      className="w-full rounded-lg border bg-white px-2 py-1.5"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] mb-0.5">Paybill</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={splitPaybill}
+                      onChange={(e) => setSplitPaybill(e.target.value)}
+                      placeholder="0"
+                      className="w-full rounded-lg border bg-white px-2 py-1.5"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] mb-0.5">Send Money</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={splitSendMoney}
+                      onChange={(e) => setSplitSendMoney(e.target.value)}
+                      placeholder="0"
+                      className="w-full rounded-lg border bg-white px-2 py-1.5"
+                    />
+                  </div>
+                </div>
+                {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
+                  <input
+                    type="tel"
+                    value={mpesaPhone}
+                    onChange={(e) => setMpesaPhone(e.target.value)}
+                    placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
+                    className="w-full rounded-lg border bg-white px-2 py-1.5"
+                  />
+                )}
+              </div>
+            )}
+
+            {paymentMethod === 'CASH' && (
+              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3">
+                <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
+                  Cash Tendered (KSh)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={amountTendered}
+                  onChange={(e) => setAmountTendered(e.target.value)}
+                  placeholder={String(totalAmount)}
+                  className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-semibold focus:border-kilifi-pink focus:outline-none"
+                />
+                <div className="flex justify-between text-xs font-semibold">
+                  <span>Change Due:</span>
+                  <span className="text-emerald-700">KSh {changeDue.toLocaleString()}</span>
+                </div>
+              </div>
+            )}
+
+            {paymentMethod === 'PAYBILL' && (
+              <div className="space-y-3 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                <div className="font-semibold text-kilifi-chocolate">M-Pesa Paybill</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPaybillMode('PAYBILL_MANUAL')}
+                    className={`rounded-lg py-2 px-2 font-semibold border transition ${
+                      paybillMode === 'PAYBILL_MANUAL'
+                        ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                        : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
+                    }`}
+                  >
+                    Manual Paybill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaybillMode('PAYBILL_STK')}
+                    className={`rounded-lg py-2 px-2 font-semibold border transition ${
+                      paybillMode === 'PAYBILL_STK'
+                        ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                        : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
+                    }`}
+                  >
+                    Paybill STK Push
+                  </button>
+                </div>
+
+                {paybillMode === 'PAYBILL_MANUAL' ? (
+                  <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-kilifi-chocolate-soft">Paybill Number:</span>
+                      <span className="font-bold text-sm text-kilifi-pink">
+                        {mpesaConfig.paybillNumber || 'Not Configured'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
+                      <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
+                    </div>
+                    <input
+                      type="tel"
+                      value={mpesaPhone}
+                      onChange={(e) => setMpesaPhone(e.target.value)}
+                      placeholder="Customer Phone (Optional, aids matching)"
+                      className="w-full rounded-lg border border-kilifi-cream-border px-2.5 py-1.5 text-xs"
+                    />
+                    <p className="text-[11px] text-amber-800">
+                      Lipa na M-Pesa → Paybill. Account Reference will be generated on checkout. Status stays <strong>PENDING</strong> until verified.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <label className="block font-semibold text-kilifi-chocolate-soft">
+                      Customer M-Pesa Phone (07XXXXXXXX / 2547XXXXXXXX)
+                    </label>
+                    <input
+                      type="tel"
+                      value={mpesaPhone}
+                      onChange={(e) => setMpesaPhone(e.target.value)}
+                      placeholder="0712345678"
+                      className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
+                    />
+                    {!mpesaConfig.stkPushEnabled && (
+                      <p className="text-[11px] text-amber-800">
+                        Daraja STK credentials not yet configured on server — sale will remain PENDING.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {paymentMethod === 'SEND_MONEY' && (
+              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                <div className="font-semibold text-kilifi-chocolate">Direct M-Pesa Send Money</div>
+                <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-kilifi-chocolate-soft">Receiving Phone:</span>
+                    <span className="font-bold text-sm text-kilifi-pink">
+                      {mpesaConfig.sendMoneyPhone || 'Not Configured'}
+                    </span>
+                  </div>
+                  {mpesaConfig.sendMoneyName && (
+                    <div className="flex justify-between">
+                      <span className="text-kilifi-chocolate-soft">Recipient:</span>
+                      <span className="font-semibold">{mpesaConfig.sendMoneyName}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
+                    <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
+                  </div>
+                </div>
+                <input
+                  type="tel"
+                  value={mpesaPhone}
+                  onChange={(e) => setMpesaPhone(e.target.value)}
+                  placeholder="Sender Phone (Optional)"
+                  className="w-full rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                />
+                <p className="text-[11px] text-amber-800">
+                  Remains <strong>PENDING</strong> until an Admin or Manager verifies the M-Pesa transaction code in Transactions.
+                </p>
+              </div>
+            )}
+
+            {pendingMpesaSale && (
+              <div className="rounded-xl border border-kilifi-cream-border bg-white p-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between font-bold">
+                  <span>
+                    {pendingMpesaSale.mode === 'PAYBILL_STK'
+                      ? 'Paybill STK'
+                      : pendingMpesaSale.mode === 'SEND_MONEY'
+                      ? 'Send Money'
+                      : 'Manual Paybill'}{' '}
+                    ({pendingMpesaSale.receiptNumber})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => refreshMpesaStatus(pendingMpesaSale.saleId)}
+                    className="inline-flex items-center gap-1 text-kilifi-pink hover:underline"
+                  >
+                    <RefreshCw className="h-3 w-3" /> Refresh
+                  </button>
+                </div>
+                {pendingMpesaSale.accountReference && (
+                  <div className="flex justify-between">
+                    <span>Account Ref:</span>
+                    <span className="font-mono font-bold text-kilifi-pink">
+                      {pendingMpesaSale.accountReference}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between">
+                  <span>Status:</span>
+                  <span
+                    className={`font-bold ${
+                      pendingMpesaSale.status === 'PAID'
+                        ? 'text-emerald-700'
+                        : pendingMpesaSale.status === 'PENDING'
+                        ? 'text-amber-700'
+                        : 'text-red-700'
+                    }`}
+                  >
+                    {pendingMpesaSale.status === 'PENDING'
+                      ? pendingMpesaSale.mode === 'PAYBILL_STK'
+                        ? 'AWAITING_CUSTOMER'
+                        : 'PENDING'
+                      : pendingMpesaSale.status === 'PAID'
+                      ? `PAID (${pendingMpesaSale.mpesaReceipt || 'Verified'})`
+                      : pendingMpesaSale.status}
+                  </span>
+                </div>
+                {pendingMpesaSale.resultDesc && (
+                  <div className="text-[11px] text-kilifi-chocolate-soft">{pendingMpesaSale.resultDesc}</div>
+                )}
+              </div>
+            )}
+
+            {checkoutError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {checkoutError}
+              </div>
+            )}
+
+            <button
+              onClick={handleCheckout}
+              disabled={cart.length === 0 || processing}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-kilifi-pink py-3.5 text-sm font-bold text-white shadow-md hover:bg-kilifi-pink-dark transition disabled:opacity-50"
+            >
+              <CheckCircle2 className="h-5 w-5" />
+              {processing
+                ? 'Processing...'
+                : isOnline
+                ? `Complete Sale • KSh ${totalAmount.toLocaleString()}`
+                : `Save Offline Cash Sale • KSh ${totalAmount.toLocaleString()}`}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Milkshake Flavour Picker Modal */}
+      {flavourPickerProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-2xl border border-kilifi-cream-border">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="font-bold text-lg text-kilifi-chocolate">
+                  Select Flavour for {flavourPickerProduct.name}
+                </h3>
+                <p className="text-xs text-kilifi-chocolate-soft">
+                  KSh {flavourPickerProduct.base_price.toLocaleString()}
+                </p>
+              </div>
+              <button
+                onClick={() => setFlavourPickerProduct(null)}
+                className="text-sm font-semibold text-kilifi-chocolate-soft hover:text-kilifi-chocolate"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-80 overflow-y-auto">
+              {activeFlavours.map((flavour) => (
+                <button
+                  key={flavour.id}
+                  onClick={() => {
+                    addToCart(flavourPickerProduct, false, flavour);
+                    setFlavourPickerProduct(null);
+                  }}
+                  className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2.5 text-sm font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition text-left"
+                >
+                  {flavour.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Discount Authorization Modal */}
+      {showDiscountModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl border border-kilifi-cream-border space-y-4">
+            <h3 className="font-bold text-lg text-kilifi-chocolate">
+              Authorize Discount
+            </h3>
+            {authError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {authError}
+              </div>
+            )}
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-kilifi-chocolate-soft mb-1">
+                  Discount Amount (KSh)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={subtotal}
+                  value={pendingDiscountVal}
+                  onChange={(e) => setPendingDiscountVal(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-kilifi-chocolate-soft mb-1">
+                  Reason
+                </label>
+                <input
+                  type="text"
+                  value={pendingDiscountReason}
+                  onChange={(e) => setPendingDiscountReason(e.target.value)}
+                  placeholder="e.g. Loyalty / Promo"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+                />
+              </div>
+
+              {!canDirectlyDiscount && (
+                <div className="rounded-xl bg-kilifi-cream-warm p-3 space-y-2.5 border border-kilifi-cream-border">
+                  <p className="text-xs font-semibold text-kilifi-pink">
+                    Admin or Authorized Manager approval required
+                  </p>
+                  <input
+                    type="text"
+                    value={authUsername}
+                    onChange={(e) => setAuthUsername(e.target.value)}
+                    placeholder="Authorizer Username"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="Authorizer Password"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowDiscountModal(false)}
+                className="rounded-xl px-4 py-2 text-sm font-medium text-kilifi-chocolate-soft hover:bg-kilifi-cream-warm"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleApplyDiscount}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
+              >
+                Apply Discount
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ReceiptModal receipt={receipt} onClose={() => setReceipt(null)} />
+    </div>
+  );
+}

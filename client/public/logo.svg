@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <circle cx="60" cy="60" r="56" fill="#FFFDF7" stroke="#D81B60" stroke-width="4"/>
+  <circle cx="60" cy="60" r="50" fill="#FCE4EC" opacity="0.55"/>
+  <!-- Waffle Cone -->
+  <path d="M41 58 L79 58 L60 105 Z" fill="#D7A16B" stroke="#3E2723" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M47 68 L73 68 M51 79 L69 79 M55 90 L65 90" stroke="#3E2723" stroke-width="1.5" opacity="0.45"/>
+  <!-- Bottom Scoops -->
+  <circle cx="48" cy="52" r="14" fill="#FFFDF7" stroke="#3E2723" stroke-width="2.5"/>
+  <circle cx="72" cy="52" r="14" fill="#5D4037" stroke="#3E2723" stroke-width="2.5"/>
+  <!-- Top Pink/Magenta Scoop -->
+  <circle cx="60" cy="36" r="16" fill="#D81B60" stroke="#3E2723" stroke-width="2.5"/>
+  <!-- Highlight & Cherry -->
+  <path d="M52 31 C53 27 57 25 60 25" stroke="#FFFDF7" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="60" cy="18" r="4.5" fill="#AD1457" stroke="#3E2723" stroke-width="2"/>
+  <path d="M62 14 Q67 9 71 12" stroke="#3E2723" stroke-width="2" stroke-linecap="round"/>
+</svg>

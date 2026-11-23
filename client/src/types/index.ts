@@ -1,0 +1,145 @@
+export type UserRole = 'ADMIN' | 'MANAGER' | 'CASHIER';
+
+export interface User {
+  id: string;
+  username: string;
+  full_name: string;
+  email: string | null;
+  role: UserRole;
+  is_active: boolean;
+  can_manage_products: boolean;
+  can_manage_inventory: boolean;
+  can_authorize_discounts: boolean;
+  can_manage_recipes: boolean;
+  can_manage_suppliers_purchases: boolean;
+  can_manage_shifts: boolean;
+}
+
+export interface Category {
+  id: string;
+  name: string;
+  description: string | null;
+  has_toppings_option: boolean;
+  requires_flavour: boolean;
+  sort_order: number;
+  is_active: boolean;
+}
+
+export interface Flavour {
+  id: string;
+  name: string;
+  stock_units: number;
+  low_stock_threshold: number;
+  is_active: boolean;
+}
+
+export interface Product {
+  id: string;
+  category_id: string;
+  category_name: string;
+  flavour_id: string | null;
+  flavour_name: string | null;
+  name: string;
+  description?: string | null;
+  image_url?: string | null;
+  base_price: number;
+  toppings_price: number | null;
+  has_toppings_option: boolean;
+  requires_flavour: boolean;
+  has_recipe?: boolean;
+  recipe_cost_per_serving?: number | null;
+  stock_units: number;
+  low_stock_threshold: number;
+  is_active: boolean;
+}
+
+export interface ShopSettings {
+  shop_info: {
+    name: string;
+    tagline: string;
+    currency: string;
+    address?: string;
+    phone?: string;
+  };
+  tax_config: {
+    rate: number;
+    inclusive: boolean;
+    label: string;
+  };
+}
+
+export interface CartItem {
+  key: string;
+  productId: string;
+  productName: string;
+  categoryName: string;
+  flavourId: string | null;
+  flavourName: string | null;
+  hasToppings: boolean;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface PendingOfflineSale {
+  clientTxId: string;
+  receiptNumber: string;
+  terminalId: string;
+  cashierId: string;
+  cashierName: string;
+  items: Array<{
+    productId: string;
+    productName: string;
+    categoryName: string;
+    flavourId: string | null;
+    flavourName: string | null;
+    hasToppings: boolean;
+    quantity: number;
+    unitPrice: number;
+    lineTotal: number;
+  }>;
+  subtotal: number;
+  discountAmount: number;
+  discountReason?: string;
+  discountAuthorizedBy?: string | null;
+  taxRate: number;
+  taxAmount: number;
+  totalAmount: number;
+  paymentMethod: 'CASH';
+  amountTendered: number;
+  changeGiven: number;
+  soldAt: string;
+  syncStatus: 'PENDING' | 'ERROR';
+  lastError?: string;
+}
+
+export interface ReceiptData {
+  receiptNumber: string;
+  soldAt: string;
+  terminalId: string;
+  cashierName: string;
+  items: Array<{
+    productName: string;
+    flavourName?: string | null;
+    hasToppings?: boolean;
+    quantity: number;
+    unitPrice: number;
+    lineTotal: number;
+  }>;
+  subtotal: number;
+  discountAmount: number;
+  taxRate: number;
+  taxAmount: number;
+  totalAmount: number;
+  paymentMethod: 'CASH' | 'MPESA' | 'CARD' | string;
+  paymentStatus: 'PAID' | 'PENDING' | 'FAILED' | 'CANCELLED' | 'TIMED_OUT' | 'REFUNDED';
+  payments?: Array<{
+    method: string;
+    amount: number;
+    status: string;
+    transaction_reference?: string | null;
+  }>;
+  transactionReference?: string | null;
+  amountTendered?: number | null;
+  changeGiven?: number | null;
+  createdOffline?: boolean;
+}

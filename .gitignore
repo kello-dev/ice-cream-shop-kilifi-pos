@@ -1,0 +1,42 @@
+# Environment files (keep example templates)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+
+# Local database and persistent development data
+server/.pglite-data/
+server/data/
+/backups/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql.gz
+*.bak
+pgdata/
+
+# Dependencies
+node_modules/
+server/node_modules/
+client/node_modules/
+
+# Build outputs & caches
+dist/
+server/dist/
+client/dist/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

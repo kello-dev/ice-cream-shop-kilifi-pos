@@ -1,0 +1,560 @@
+import { v4 as uuidv4 } from 'uuid';
+import { DbPool, getDb } from '../db/pool.js';
+import { AuthenticatedUser } from '../middleware/auth.js';
+import { recordAudit } from '../utils/audit.js';
+import { normalizeKenyanPhone } from '../utils/phone.js';
+import { deductRecipeIngredientsForSale } from './inventoryService.js';
+import { initiateDarajaStkPush } from './payments/daraja.js';
+import { initiateCardPayment } from './payments/card.js';
+
+export interface SaleItemInput {
+  productId: string;
+  flavourId?: string | null;
+  hasToppings?: boolean;
+  quantity: number;
+  unitPrice?: number;
+}
+
+export type MpesaMode = 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+
+export interface PaymentLegInput {
+  method: 'CASH' | 'MPESA' | 'CARD';
+  amount: number;
+  amountTendered?: number;
+  transactionReference?: string;
+  mpesaPhone?: string;
+  mpesaMode?: MpesaMode;
+}
+
+export interface CreateSaleInput {
+  clientTxId?: string;
+  receiptNumber?: string;
+  terminalId: string;
+  items: SaleItemInput[];
+  discountAmount?: number;
+  discountReason?: string;
+  discountAuthorizedBy?: string | null;
+  // Support either split payments array OR legacy single paymentMethod
+  payments?: PaymentLegInput[];
+  paymentMethod?: 'CASH' | 'MPESA' | 'CARD';
+  mpesaMode?: MpesaMode;
+  amountTendered?: number;
+  transactionReference?: string;
+  mpesaPhone?: string;
+  createdOffline?: boolean;
+  soldAt?: string;
+}
+
+export class ServiceError extends Error {
+  constructor(
+    public statusCode: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export async function processSale(
+  input: CreateSaleInput,
+  actor: AuthenticatedUser,
+  db: DbPool = getDb(),
+  darajaFetchFn?: typeof fetch
+) {
+  const clientTxId = input.clientTxId || uuidv4();
+
+  // 1. Idempotency check
+  const existingSaleRes = await db.query('SELECT * FROM sales WHERE client_tx_id = $1', [clientTxId]);
+  if (existingSaleRes.rows[0]) {
+    const existingSale = existingSaleRes.rows[0];
+    const [itemsRes, paymentsRes] = await Promise.all([
+      db.query('SELECT * FROM sale_items WHERE sale_id = $1', [existingSale.id]),
+      db.query('SELECT * FROM payments WHERE sale_id = $1', [existingSale.id]),
+    ]);
+    return {
+      sale: existingSale,
+      items: itemsRes.rows,
+      payments: paymentsRes.rows,
+      deduplicated: true,
+    };
+  }
+
+  const paymentLegs: PaymentLegInput[] =
+    input.payments && input.payments.length > 0
+      ? input.payments
+      : input.paymentMethod
+      ? [
+          {
+            method: input.paymentMethod,
+            amount: 0, // filled with totalAmount below
+            amountTendered: input.amountTendered,
+            transactionReference: input.transactionReference,
+            mpesaPhone: input.mpesaPhone,
+            mpesaMode: input.mpesaMode,
+          },
+        ]
+      : [];
+
+  if (paymentLegs.length === 0) {
+    throw new ServiceError(400, 'At least one payment method is required');
+  }
+
+  if (input.createdOffline && paymentLegs.some((p) => p.method !== 'CASH')) {
+    throw new ServiceError(400, 'Offline sales only support CASH payments');
+  }
+
+  // Validate & normalize Kenyan phone numbers before opening DB transaction
+  for (const leg of paymentLegs) {
+    if (leg.method === 'MPESA') {
+      const mode: MpesaMode = leg.mpesaMode ?? (leg.mpesaPhone ? 'PAYBILL_STK' : 'PAYBILL_MANUAL');
+      leg.mpesaMode = mode;
+      if (mode === 'PAYBILL_STK') {
+        if (!leg.mpesaPhone) {
+          throw new ServiceError(400, 'Customer M-Pesa phone number is required for Paybill STK Push');
+        }
+        try {
+          leg.mpesaPhone = normalizeKenyanPhone(leg.mpesaPhone);
+        } catch (err: any) {
+          throw new ServiceError(400, err.message);
+        }
+      } else if (leg.mpesaPhone) {
+        try {
+          leg.mpesaPhone = normalizeKenyanPhone(leg.mpesaPhone);
+        } catch (err: any) {
+          throw new ServiceError(400, err.message);
+        }
+      }
+    }
+  }
+
+  // 2. Validate discount authorization
+  const discountAmount = Number(input.discountAmount || 0);
+  let discountAuthorizerId: string | null = null;
+  if (discountAmount > 0) {
+    const candidateId = input.discountAuthorizedBy || actor.id;
+    const authUserRes = await db.query<{
+      id: string;
+      role: string;
+      is_active: boolean;
+      can_authorize_discounts: boolean;
+    }>(
+      `SELECT id, role, is_active, can_authorize_discounts FROM users WHERE id = $1`,
+      [candidateId]
+    );
+    const authUser = authUserRes.rows[0];
+    if (!authUser || !authUser.is_active) {
+      throw new ServiceError(403, 'Discount authorizer account is invalid or inactive');
+    }
+    if (authUser.role !== 'ADMIN' && !authUser.can_authorize_discounts) {
+      throw new ServiceError(403, 'Only Administrators or authorized Managers can approve discounts');
+    }
+    discountAuthorizerId = authUser.id;
+  }
+
+  // 3. Load tax config
+  const taxSettingRes = await db.query<{ value: { rate: number; inclusive: boolean } }>(
+    `SELECT value FROM settings WHERE key = 'tax_config'`
+  );
+  const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
+  const taxRate = Number(taxConfig.rate || 0);
+
+  // 4. Execute transactional sale creation
+  const result = await db.transaction(async (tx) => {
+    let subtotal = 0;
+    const syncNotes: string[] = [];
+    const resolvedItems: Array<{
+      productId: string;
+      productName: string;
+      categoryName: string;
+      flavourId: string | null;
+      flavourName: string | null;
+      hasToppings: boolean;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      recipeVersionId: string | null;
+      recipeCostPerServing: number | null;
+    }> = [];
+
+    for (const item of input.items) {
+      const prodRes = await tx.query<{
+        id: string;
+        name: string;
+        base_price: string;
+        toppings_price: string | null;
+        category_name: string;
+        has_toppings_option: boolean;
+        requires_flavour: boolean;
+        flavour_id: string | null;
+        flavour_name: string | null;
+        stock_units: number;
+      }>(
+        `SELECT p.id, p.name, p.base_price, p.toppings_price, p.flavour_id, p.stock_units,
+                c.name AS category_name, c.has_toppings_option, c.requires_flavour,
+                f.name AS flavour_name
+         FROM products p
+         JOIN categories c ON c.id = p.category_id
+         LEFT JOIN flavours f ON f.id = p.flavour_id
+         WHERE p.id = $1`,
+        [item.productId]
+      );
+
+      const prod = prodRes.rows[0];
+      if (!prod) {
+        throw new ServiceError(400, `Product not found: ${item.productId}`);
+      }
+
+      const hasToppings = Boolean(item.hasToppings && prod.has_toppings_option && prod.toppings_price !== null);
+      const catalogUnitPrice = hasToppings ? Number(prod.toppings_price) : Number(prod.base_price);
+
+      let unitPrice = catalogUnitPrice;
+      if (input.createdOffline && item.unitPrice !== undefined && Number(item.unitPrice) !== catalogUnitPrice) {
+        unitPrice = Number(item.unitPrice);
+        syncNotes.push(
+          `Price drift on ${prod.name}: offline KSh ${unitPrice} vs catalog KSh ${catalogUnitPrice}`
+        );
+      }
+
+      let flavourId = item.flavourId ?? prod.flavour_id ?? null;
+      let flavourName = prod.flavour_name ?? null;
+
+      if (item.flavourId && item.flavourId !== prod.flavour_id) {
+        const flavRes = await tx.query<{ id: string; name: string }>(
+          'SELECT id, name FROM flavours WHERE id = $1',
+          [item.flavourId]
+        );
+        if (!flavRes.rows[0]) {
+          throw new ServiceError(400, `Flavour not found: ${item.flavourId}`);
+        }
+        flavourId = flavRes.rows[0].id;
+        flavourName = flavRes.rows[0].name;
+      }
+
+      if (prod.requires_flavour && !flavourId) {
+        throw new ServiceError(400, `Flavour selection is required for ${prod.name}`);
+      }
+
+      // Snapshot active recipe version & cost at time of sale
+      const recipeRes = await tx.query<{
+        active_version_id: string | null;
+        cost_per_serving: string | null;
+      }>(
+        `SELECT r.active_version_id, rv.cost_per_serving
+         FROM recipes r
+         LEFT JOIN recipe_versions rv ON rv.id = r.active_version_id
+         WHERE r.product_id = $1 AND r.is_active = TRUE
+         LIMIT 1`,
+        [prod.id]
+      );
+      const recipeVersionId = recipeRes.rows[0]?.active_version_id ?? null;
+      const recipeCostPerServing =
+        recipeRes.rows[0]?.cost_per_serving !== null && recipeRes.rows[0]?.cost_per_serving !== undefined
+          ? Number(recipeRes.rows[0].cost_per_serving)
+          : null;
+
+      const lineTotal = Number((unitPrice * item.quantity).toFixed(2));
+      subtotal += lineTotal;
+
+      resolvedItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        categoryName: prod.category_name,
+        flavourId,
+        flavourName,
+        hasToppings,
+        quantity: item.quantity,
+        unitPrice,
+        lineTotal,
+        recipeVersionId,
+        recipeCostPerServing,
+      });
+
+      if (prod.stock_units < item.quantity && input.createdOffline) {
+        syncNotes.push(`Low/negative stock reconciliation on ${prod.name}`);
+      }
+      await tx.query(
+        'UPDATE products SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2',
+        [item.quantity, prod.id]
+      );
+      if (flavourId) {
+        await tx.query(
+          'UPDATE flavours SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2',
+          [item.quantity, flavourId]
+        );
+      }
+    }
+
+    if (discountAmount > subtotal) {
+      throw new ServiceError(400, 'Discount cannot exceed subtotal');
+    }
+
+    const netAfterDiscount = Number((subtotal - discountAmount).toFixed(2));
+    const taxAmount =
+      taxRate > 0
+        ? taxConfig.inclusive
+          ? Number((netAfterDiscount - netAfterDiscount / (1 + taxRate / 100)).toFixed(2))
+          : Number(((netAfterDiscount * taxRate) / 100).toFixed(2))
+        : 0;
+    const totalAmount = taxConfig.inclusive
+      ? netAfterDiscount
+      : Number((netAfterDiscount + taxAmount).toFixed(2));
+
+    // Normalize single legacy payment amount
+    if (!input.payments && paymentLegs.length === 1) {
+      paymentLegs[0].amount = totalAmount;
+    }
+
+    const totalAllocated = Number(
+      paymentLegs.reduce((sum, leg) => sum + Number(leg.amount), 0).toFixed(2)
+    );
+    if (totalAllocated < totalAmount) {
+      throw new ServiceError(
+        400,
+        `Payment allocation (KSh ${totalAllocated}) is less than total due (KSh ${totalAmount})`
+      );
+    }
+
+    // Attach open shift if cashier has one open
+    const shiftRes = await tx.query<{ id: string }>(
+      `SELECT id FROM shifts WHERE cashier_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1`,
+      [actor.id]
+    );
+    const activeShiftId = shiftRes.rows[0]?.id ?? null;
+
+    const receiptNumber =
+      input.receiptNumber ||
+      `KLF-${input.terminalId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase() || 'POS'}-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    const settledCash = Number(
+      paymentLegs
+        .filter((p) => p.method === 'CASH')
+        .reduce((s, p) => s + Number(p.amount), 0)
+        .toFixed(2)
+    );
+    const saleStatus = settledCash >= totalAmount ? 'COMPLETED' : 'PENDING_PAYMENT';
+    const syncStatus = syncNotes.length > 0 ? 'CONFLICT' : 'SYNCED';
+
+    for (const leg of paymentLegs) {
+      if (leg.method === 'CASH' && leg.amountTendered !== undefined && leg.amountTendered < leg.amount) {
+        throw new ServiceError(400, 'Cash tendered is less than cash payment amount');
+      }
+    }
+
+    const saleInsert = await tx.query(
+      `INSERT INTO sales (
+        client_tx_id, receipt_number, terminal_id, cashier_id, shift_id,
+        subtotal, discount_amount, discount_reason, discount_authorized_by,
+        tax_rate, tax_amount, total_amount, status, sync_status, sync_notes,
+        created_offline, sold_at, synced_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
+      RETURNING *`,
+      [
+        clientTxId,
+        receiptNumber,
+        input.terminalId,
+        actor.id,
+        activeShiftId,
+        subtotal,
+        discountAmount,
+        input.discountReason ?? null,
+        discountAuthorizerId,
+        taxRate,
+        taxAmount,
+        totalAmount,
+        saleStatus,
+        syncStatus,
+        syncNotes.length > 0 ? syncNotes.join('; ') : null,
+        Boolean(input.createdOffline),
+        input.soldAt ? new Date(input.soldAt) : new Date(),
+      ]
+    );
+
+    const sale = saleInsert.rows[0];
+    const insertedItems = [];
+
+    for (const item of resolvedItems) {
+      const itemRes = await tx.query(
+        `INSERT INTO sale_items (
+          sale_id, product_id, product_name_snapshot, category_name_snapshot,
+          flavour_id, flavour_name_snapshot, has_toppings, quantity, unit_price, line_total,
+          recipe_version_id, recipe_cost_per_serving_snapshot
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING *`,
+        [
+          sale.id,
+          item.productId,
+          item.productName,
+          item.categoryName,
+          item.flavourId,
+          item.flavourName,
+          item.hasToppings,
+          item.quantity,
+          item.unitPrice,
+          item.lineTotal,
+          item.recipeVersionId,
+          item.recipeCostPerServing,
+        ]
+      );
+      insertedItems.push(itemRes.rows[0]);
+    }
+
+    const insertedPayments = [];
+    const pendingExternalCalls: Array<{
+      paymentId: string;
+      method: 'MPESA' | 'CARD';
+      amount: number;
+      mpesaMode?: MpesaMode;
+      mpesaPhone?: string;
+      accountReference?: string;
+    }> = [];
+
+    const paybillAccountRef = `KLF${receiptNumber.replace(/[^A-Z0-9]/gi, '').slice(-8).toUpperCase()}`;
+
+    for (const leg of paymentLegs) {
+      const isCash = leg.method === 'CASH';
+      const amountTendered = isCash ? (leg.amountTendered ?? leg.amount) : null;
+      const changeGiven =
+        isCash && amountTendered !== null ? Number((amountTendered - leg.amount).toFixed(2)) : null;
+
+      const isPaybill = leg.method === 'MPESA' && (leg.mpesaMode === 'PAYBILL_MANUAL' || leg.mpesaMode === 'PAYBILL_STK');
+      const accountRef = isPaybill ? paybillAccountRef : null;
+
+      const paymentStatus = isCash ? 'PAID' : 'PENDING';
+      const paymentRes = await tx.query(
+        `INSERT INTO payments (
+          sale_id, method, amount, status, transaction_reference,
+          amount_tendered, change_given, mpesa_mode, account_reference, payer_phone, verified_by, verified_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING *`,
+        [
+          sale.id,
+          leg.method,
+          leg.amount,
+          paymentStatus,
+          leg.transactionReference ?? null,
+          amountTendered,
+          changeGiven,
+          leg.method === 'MPESA' ? (leg.mpesaMode ?? 'PAYBILL_MANUAL') : null,
+          accountRef,
+          leg.mpesaPhone ?? null,
+          isCash ? actor.id : null,
+          isCash ? new Date() : null,
+        ]
+      );
+      const insertedPay = paymentRes.rows[0];
+      insertedPayments.push(insertedPay);
+
+      if (leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_STK' && leg.mpesaPhone) {
+        pendingExternalCalls.push({
+          paymentId: insertedPay.id,
+          method: 'MPESA',
+          amount: leg.amount,
+          mpesaMode: 'PAYBILL_STK',
+          mpesaPhone: leg.mpesaPhone,
+          accountReference: accountRef || receiptNumber,
+        });
+      } else if (leg.method === 'CARD') {
+        pendingExternalCalls.push({
+          paymentId: insertedPay.id,
+          method: 'CARD',
+          amount: leg.amount,
+        });
+      }
+    }
+
+    // Deduct recipe ingredients only when sale is COMPLETED
+    if (saleStatus === 'COMPLETED') {
+      await deductRecipeIngredientsForSale(sale.id, actor.id, input.terminalId, tx);
+    }
+
+    await recordAudit(
+      {
+        actorId: actor.id,
+        action: input.createdOffline ? 'OFFLINE_SALE_SYNCED' : 'SALE_CREATED',
+        entityType: 'sale',
+        entityId: sale.id,
+        details: {
+          receipt_number: receiptNumber,
+          total_amount: totalAmount,
+          payments: paymentLegs.map((p) => ({ method: p.method, amount: p.amount, mpesaMode: p.mpesaMode })),
+          sale_status: saleStatus,
+          sync_status: syncStatus,
+        },
+        terminalId: input.terminalId,
+      },
+      tx
+    );
+
+    return {
+      sale,
+      items: insertedItems,
+      payments: insertedPayments,
+      pendingExternalCalls,
+      deduplicated: false,
+    };
+  });
+
+  // 5. Execute external Daraja / Card network calls OUTSIDE database transaction
+  for (let i = 0; i < result.pendingExternalCalls.length; i++) {
+    const ext = result.pendingExternalCalls[i];
+    if (ext.method === 'MPESA' && ext.mpesaMode === 'PAYBILL_STK' && ext.mpesaPhone) {
+      try {
+        const stkRes = await initiateDarajaStkPush(
+          {
+            phoneNumber: ext.mpesaPhone,
+            amount: ext.amount,
+            accountReference: ext.accountReference || result.sale.receipt_number,
+            transactionDesc: 'IceCreamKilifi',
+          },
+          darajaFetchFn
+        );
+
+        const nextStatus = stkRes.status === 'FAILED' ? 'FAILED' : 'PENDING';
+        const updatedPayRes = await db.query(
+          `UPDATE payments SET
+            status = $1,
+            checkout_request_id = $2,
+            merchant_request_id = $3,
+            transaction_reference = COALESCE($2, transaction_reference),
+            result_desc = $4,
+            provider_payload = $5::jsonb
+           WHERE id = $6 RETURNING *`,
+          [
+            nextStatus,
+            stkRes.checkoutRequestId ?? null,
+            stkRes.merchantRequestId ?? null,
+            stkRes.error || stkRes.customerMessage || null,
+            JSON.stringify(stkRes),
+            ext.paymentId,
+          ]
+        );
+        const idx = result.payments.findIndex((p) => p.id === ext.paymentId);
+        if (idx >= 0 && updatedPayRes.rows[0]) {
+          result.payments[idx] = updatedPayRes.rows[0];
+        }
+      } catch (err: any) {
+        const updatedPayRes = await db.query(
+          `UPDATE payments SET status = 'FAILED', result_desc = $1 WHERE id = $2 RETURNING *`,
+          [err?.message || 'STK Push request failed', ext.paymentId]
+        );
+        const idx = result.payments.findIndex((p) => p.id === ext.paymentId);
+        if (idx >= 0 && updatedPayRes.rows[0]) {
+          result.payments[idx] = updatedPayRes.rows[0];
+        }
+      }
+    } else if (ext.method === 'CARD') {
+      const cardRes = await initiateCardPayment({
+        amount: ext.amount,
+        currency: 'KES',
+        reference: result.sale.receipt_number,
+        description: 'Ice Cream Shop Kilifi POS',
+      });
+      await db.query(
+        `UPDATE payments SET provider_payload = $1::jsonb WHERE id = $2`,
+        [JSON.stringify(cardRes), ext.paymentId]
+      );
+    }
+  }
+
+  const { pendingExternalCalls: _, ...publicResult } = result;
+  return publicResult;
+}

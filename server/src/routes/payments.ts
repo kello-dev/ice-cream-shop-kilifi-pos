@@ -1,0 +1,642 @@
+import { Request, Router } from 'express';
+import { z } from 'zod';
+import { env } from '../config/env.js';
+import { DbExecutor, getDb } from '../db/pool.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { deductRecipeIngredientsForSale } from '../services/inventoryService.js';
+import { isDarajaConfigured } from '../services/payments/daraja.js';
+import { recordAudit } from '../utils/audit.js';
+import { normalizeKenyanPhone } from '../utils/phone.js';
+
+export const paymentsRouter = Router();
+
+function verifyWebhookToken(req: Request): boolean {
+  if (!env.daraja.webhookToken) return true;
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+  const headerToken = typeof req.headers['x-daraja-token'] === 'string' ? req.headers['x-daraja-token'] : '';
+  return queryToken === env.daraja.webhookToken || headerToken === env.daraja.webhookToken;
+}
+
+async function settleSaleIfFullyPaid(
+  saleId: string,
+  actorId: string | null,
+  terminalId: string | null,
+  tx: DbExecutor
+): Promise<boolean> {
+  // Lock sale row to prevent concurrent split-payment settlement races
+  const saleRes = await tx.query<{ total_amount: string; status: string }>(
+    'SELECT total_amount, status FROM sales WHERE id = $1 FOR UPDATE',
+    [saleId]
+  );
+  const sale = saleRes.rows[0];
+  if (!sale) return false;
+
+  const paidRes = await tx.query<{ paid_sum: string }>(
+    `SELECT COALESCE(SUM(amount), 0) AS paid_sum FROM payments WHERE sale_id = $1 AND status = 'PAID'`,
+    [saleId]
+  );
+  const paidSum = Number(paidRes.rows[0]?.paid_sum || 0);
+  if (paidSum >= Number(sale.total_amount)) {
+    await tx.query(`UPDATE sales SET status = 'COMPLETED' WHERE id = $1`, [saleId]);
+    await deductRecipeIngredientsForSale(saleId, actorId, terminalId, tx);
+    return true;
+  }
+  return false;
+}
+
+// 1. Safaricom Daraja STK Push Callback Webhook
+paymentsRouter.post('/webhooks/daraja', async (req, res, next) => {
+  try {
+    if (!verifyWebhookToken(req)) {
+      res.status(401).json({ error: 'Unauthorized callback token' });
+      return;
+    }
+
+    const callback = req.body?.Body?.stkCallback;
+    if (!callback?.CheckoutRequestID || callback.ResultCode === undefined) {
+      res.status(400).json({ error: 'Invalid Daraja STK callback payload' });
+      return;
+    }
+
+    const checkoutId = String(callback.CheckoutRequestID);
+    const resultCode = Number(callback.ResultCode);
+    const resultDesc = callback.ResultDesc ? String(callback.ResultDesc) : null;
+
+    await getDb().transaction(async (tx) => {
+      // Lock payment row first (consistent lock order: payments -> sales)
+      const paymentRes = await tx.query(
+        `SELECT id, sale_id, amount, status, mpesa_receipt_number
+         FROM payments
+         WHERE (checkout_request_id = $1 OR transaction_reference = $1) AND method = 'MPESA'
+         FOR UPDATE`,
+        [checkoutId]
+      );
+      const payment = paymentRes.rows[0];
+      if (!payment || payment.status === 'PAID') {
+        return; // Not found or already settled (idempotent)
+      }
+
+      if (resultCode === 0) {
+        const metaItems: Array<{ Name: string; Value?: unknown }> = callback.CallbackMetadata?.Item || [];
+        const receiptItem = metaItems.find((i) => i.Name === 'MpesaReceiptNumber');
+        const amountItem = metaItems.find((i) => i.Name === 'Amount');
+        const phoneItem = metaItems.find((i) => i.Name === 'PhoneNumber');
+
+        const mpesaReceipt = receiptItem?.Value ? String(receiptItem.Value) : null;
+        const callbackAmount = amountItem?.Value !== undefined ? Number(amountItem.Value) : null;
+        const payerPhone = phoneItem?.Value ? String(phoneItem.Value) : null;
+
+        if (!mpesaReceipt) {
+          await tx.query(
+            `UPDATE payments SET status = 'FAILED', result_code = $1, result_desc = $2, provider_payload = $3::jsonb WHERE id = $4`,
+            [resultCode, 'Missing MpesaReceiptNumber in callback', JSON.stringify(callback), payment.id]
+          );
+          return;
+        }
+
+        // Duplicate receipt protection
+        const dupRes = await tx.query(
+          'SELECT id FROM payments WHERE mpesa_receipt_number = $1 AND id != $2',
+          [mpesaReceipt, payment.id]
+        );
+        if (dupRes.rows[0]) {
+          return;
+        }
+
+        // Amount verification
+        if (callbackAmount !== null && Math.abs(callbackAmount - Number(payment.amount)) > 0.01) {
+          await tx.query(
+            `UPDATE payments SET status = 'FAILED', result_code = $1,
+             result_desc = $2, provider_payload = $3::jsonb WHERE id = $4`,
+            [
+              resultCode,
+              `Amount mismatch: expected ${payment.amount}, received ${callbackAmount}`,
+              JSON.stringify(callback),
+              payment.id,
+            ]
+          );
+          await recordAudit(
+            {
+              action: 'MPESA_AMOUNT_MISMATCH',
+              entityType: 'payment',
+              entityId: payment.id,
+              details: {
+                expected: Number(payment.amount),
+                received: callbackAmount,
+                mpesaReceipt,
+                checkoutId,
+              },
+            },
+            tx
+          );
+          return;
+        }
+
+        await tx.query(
+          `UPDATE payments SET
+            status = 'PAID',
+            mpesa_receipt_number = $1,
+            transaction_reference = $1,
+            payer_phone = COALESCE($2, payer_phone),
+            result_code = 0,
+            result_desc = $3,
+            provider_payload = $4::jsonb,
+            verified_at = NOW()
+           WHERE id = $5`,
+          [mpesaReceipt, payerPhone, resultDesc, JSON.stringify(callback), payment.id]
+        );
+        await settleSaleIfFullyPaid(payment.sale_id, null, null, tx);
+        await recordAudit(
+          {
+            action: 'MPESA_STK_PAID',
+            entityType: 'payment',
+            entityId: payment.id,
+            details: { mpesaReceipt, checkoutId, amount: Number(payment.amount) },
+          },
+          tx
+        );
+      } else {
+        const nextStatus =
+          resultCode === 1032 ? 'CANCELLED' : resultCode === 1037 ? 'TIMED_OUT' : 'FAILED';
+        await tx.query(
+          `UPDATE payments SET status = $1, result_code = $2, result_desc = $3, provider_payload = $4::jsonb
+           WHERE id = $5`,
+          [nextStatus, resultCode, resultDesc, JSON.stringify(callback), payment.id]
+        );
+        await recordAudit(
+          {
+            action: `MPESA_STK_${nextStatus}`,
+            entityType: 'payment',
+            entityId: payment.id,
+            details: { checkoutId, resultCode, resultDesc },
+          },
+          tx
+        );
+      }
+    });
+
+    res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 2. Safaricom Daraja C2B Validation Webhook
+paymentsRouter.post('/webhooks/c2b/validation', async (req, res) => {
+  if (!verifyWebhookToken(req)) {
+    res.status(401).json({ ResultCode: 'C2B00016', ResultDesc: 'Unauthorized' });
+    return;
+  }
+
+  const transId = req.body?.TransID ? String(req.body.TransID).trim() : '';
+  const rawAmt = req.body?.TransAmount !== undefined ? String(req.body.TransAmount).trim() : '';
+  const transAmount = Number(rawAmt);
+
+  if (!transId || !/^\d+(\.\d{1,2})?$/.test(rawAmt) || !Number.isFinite(transAmount) || transAmount <= 0) {
+    res.json({ ResultCode: 'C2B00011', ResultDesc: 'Invalid Amount or Transaction ID' });
+    return;
+  }
+
+  res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+});
+
+// 3. Safaricom Daraja C2B Buy Goods Confirmation Webhook
+paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
+  try {
+    if (!verifyWebhookToken(req)) {
+      res.status(401).json({ error: 'Unauthorized callback token' });
+      return;
+    }
+
+    const body = req.body || {};
+    const transId = body.TransID ? String(body.TransID).trim() : '';
+    const rawAmt = body.TransAmount !== undefined ? String(body.TransAmount).trim() : '';
+    const transAmount = Number(rawAmt);
+
+    if (
+      !transId ||
+      !/^\d+(\.\d{1,2})?$/.test(rawAmt) ||
+      !Number.isFinite(transAmount) ||
+      transAmount <= 0
+    ) {
+      res.status(400).json({ error: 'Invalid C2B confirmation payload' });
+      return;
+    }
+
+    const rawMsisdn = body.MSISDN ? String(body.MSISDN).trim() : '';
+    let normalizedMsisdn: string | null = null;
+    if (rawMsisdn && /^\+?(254|0)(7|1)\d{8}$/.test(rawMsisdn)) {
+      try {
+        normalizedMsisdn = normalizeKenyanPhone(rawMsisdn);
+      } catch {
+        normalizedMsisdn = null;
+      }
+    }
+
+    const billRef = body.BillRefNumber ? String(body.BillRefNumber).trim() : '';
+    const incomingShortcode = body.BusinessShortCode ? String(body.BusinessShortCode).trim() : '';
+    const expectedPaybill = env.daraja.paybillNumber ? env.daraja.paybillNumber.trim() : '';
+    const shortcodeMatches = !expectedPaybill || incomingShortcode === expectedPaybill;
+
+    await getDb().transaction(async (tx) => {
+      // Duplicate callback protection inside transaction
+      const [existingPay, existingUnmatched] = await Promise.all([
+        tx.query('SELECT id FROM payments WHERE mpesa_receipt_number = $1', [transId]),
+        tx.query('SELECT id FROM unmatched_mpesa_payments WHERE trans_id = $1', [transId]),
+      ]);
+      if (existingPay.rows[0] || existingUnmatched.rows[0]) {
+        return;
+      }
+
+      let matchedCandidate: {
+        payment_id: string;
+        sale_id: string;
+        receipt_number: string;
+      } | null = null;
+
+      if (shortcodeMatches && billRef.length > 0) {
+        // Multi-factor matching:
+        // 1. Correct BusinessShortCode
+        // 2. Exact, non-empty BillRefNumber matching pending payment's account_reference
+        // 3. Exact payment amount
+        // 4. Optional payer phone consistency check (if both present, must not conflict; NEVER substitutes for BillRefNumber)
+        // 5. Exactly one eligible pending payment
+        const candidatesRes = await tx.query<{
+          payment_id: string;
+          sale_id: string;
+          receipt_number: string;
+          account_reference: string | null;
+          payer_phone: string | null;
+        }>(
+          `SELECT p.id AS payment_id, p.sale_id, s.receipt_number, p.account_reference, p.payer_phone
+           FROM payments p
+           JOIN sales s ON s.id = p.sale_id
+           WHERE p.method = 'MPESA'
+             AND p.status = 'PENDING'
+             AND (p.mpesa_mode = 'PAYBILL_MANUAL' OR p.mpesa_mode IS NULL)
+             AND p.amount = $1::numeric(10,2)
+             AND p.created_at >= NOW() - INTERVAL '2 hours'`,
+          [rawAmt]
+        );
+
+        const confidentMatches = candidatesRes.rows.filter((c) => {
+          if (!c.account_reference) return false;
+          if (c.account_reference.trim().toLowerCase() !== billRef.toLowerCase()) return false;
+          if (c.payer_phone && normalizedMsisdn && c.payer_phone !== normalizedMsisdn) return false;
+          return true;
+        });
+
+        if (confidentMatches.length === 1) {
+          matchedCandidate = confidentMatches[0];
+        }
+      }
+
+      if (matchedCandidate) {
+        // Lock payment row first (consistent lock order: payments -> sales)
+        const lockedPayRes = await tx.query<{ id: string; sale_id: string; status: string }>(
+          'SELECT id, sale_id, status FROM payments WHERE id = $1 FOR UPDATE',
+          [matchedCandidate.payment_id]
+        );
+        const lockedPay = lockedPayRes.rows[0];
+        if (lockedPay && lockedPay.status === 'PENDING') {
+          await tx.query(
+            `UPDATE payments SET
+              status = 'PAID',
+              mpesa_receipt_number = $1,
+              transaction_reference = $1,
+              payer_phone = COALESCE(payer_phone, $2),
+              result_code = 0,
+              result_desc = 'C2B Paybill Confirmed',
+              provider_payload = $3::jsonb,
+              verified_at = NOW()
+             WHERE id = $4`,
+            [transId, normalizedMsisdn ?? (rawMsisdn || null), JSON.stringify(body), lockedPay.id]
+          );
+          await settleSaleIfFullyPaid(lockedPay.sale_id, null, null, tx);
+          await recordAudit(
+            {
+              action: 'MPESA_C2B_MATCHED',
+              entityType: 'payment',
+              entityId: lockedPay.id,
+              details: {
+                transId,
+                transAmount,
+                receipt_number: matchedCandidate.receipt_number,
+                label: 'C2B Paybill Confirmed',
+              },
+            },
+            tx
+          );
+          return;
+        }
+      }
+
+      // Route mismatched/missing BusinessShortCode or ambiguous/unmatched C2B to unmatched queue
+      const mismatchNote = !shortcodeMatches
+        ? `BusinessShortCode mismatch: expected "${expectedPaybill}", received "${incomingShortcode || 'missing'}"`
+        : null;
+
+      const unmRes = await tx.query<{ id: string }>(
+        `INSERT INTO unmatched_mpesa_payments (
+          trans_id, trans_amount, msisdn, first_name, middle_name, last_name,
+          bill_ref_number, business_short_code, trans_time, status, notes, raw_payload
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'UNMATCHED', $10, $11::jsonb)
+        ON CONFLICT (trans_id) DO NOTHING
+        RETURNING id`,
+        [
+          transId,
+          transAmount,
+          rawMsisdn || null,
+          body.FirstName ? String(body.FirstName) : null,
+          body.MiddleName ? String(body.MiddleName) : null,
+          body.LastName ? String(body.LastName) : null,
+          billRef || null,
+          incomingShortcode || null,
+          body.TransTime ? String(body.TransTime) : null,
+          mismatchNote,
+          JSON.stringify(body),
+        ]
+      );
+      if (unmRes.rows[0]) {
+        await recordAudit(
+          {
+            action: !shortcodeMatches ? 'MPESA_C2B_SHORTCODE_MISMATCH' : 'MPESA_C2B_UNMATCHED',
+            entityType: 'unmatched_mpesa_payment',
+            entityId: unmRes.rows[0].id,
+            details: {
+              transId,
+              transAmount,
+              billRef,
+              incomingShortcode: incomingShortcode || null,
+            },
+          },
+          tx
+        );
+      }
+    });
+
+    res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+paymentsRouter.use(requireAuth);
+
+// Public-safe M-Pesa configuration for POS UI (never exposes secrets)
+paymentsRouter.get('/mpesa/config', (_req, res) => {
+  res.json({
+    paybillNumber: env.daraja.paybillNumber || null,
+    stkPushEnabled: isDarajaConfigured(),
+    sendMoneyPhone: env.daraja.sendMoneyPhone || null,
+    sendMoneyName: env.daraja.sendMoneyName || 'Ice Cream Shop Kilifi',
+    env: env.daraja.env,
+  });
+});
+
+// List Unmatched M-Pesa Payments (Admin & Manager)
+paymentsRouter.get('/unmatched', requireRole('ADMIN', 'MANAGER'), async (_req, res, next) => {
+  try {
+    const result = await getDb().query(
+      `SELECT u.*, usr.full_name AS allocated_by_name
+       FROM unmatched_mpesa_payments u
+       LEFT JOIN users usr ON usr.id = u.allocated_by
+       ORDER BY u.received_at DESC
+       LIMIT 100`
+    );
+    res.json({
+      unmatched: result.rows.map((r) => ({ ...r, trans_amount: Number(r.trans_amount) })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const allocateSchema = z.object({
+  paymentId: z.string().uuid(),
+  notes: z.string().trim().max(300).optional(),
+});
+
+// Allocate an Unmatched M-Pesa payment to a specific PENDING payment
+paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const parsed = allocateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid target paymentId is required' });
+      return;
+    }
+
+    const unmatchedId = String(req.params.id);
+    const { paymentId, notes } = parsed.data;
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const unmRes = await tx.query('SELECT * FROM unmatched_mpesa_payments WHERE id = $1 FOR UPDATE', [
+        unmatchedId,
+      ]);
+      const unm = unmRes.rows[0];
+      if (!unm) return { status: 404, error: 'Unmatched payment not found' };
+      if (unm.status !== 'UNMATCHED') return { status: 400, error: `Already ${unm.status}` };
+
+      const payRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const pay = payRes.rows[0];
+      if (!pay) return { status: 404, error: 'Target payment not found' };
+      if (pay.status === 'PAID') return { status: 400, error: 'Target payment is already PAID' };
+
+      if (Math.abs(Number(unm.trans_amount) - Number(pay.amount)) > 0.01) {
+        return {
+          status: 400,
+          error: `Amount mismatch: M-Pesa received KSh ${unm.trans_amount}, target payment is KSh ${pay.amount}`,
+        };
+      }
+
+      await tx.query(
+        `UPDATE payments SET
+          status = 'PAID',
+          mpesa_receipt_number = $1,
+          transaction_reference = $1,
+          verified_by = $2,
+          verified_at = NOW()
+         WHERE id = $3`,
+        [unm.trans_id, req.user!.id, pay.id]
+      );
+
+      await tx.query(
+        `UPDATE unmatched_mpesa_payments SET
+          status = 'ALLOCATED',
+          matched_payment_id = $1,
+          allocated_by = $2,
+          allocated_at = NOW(),
+          notes = $3
+         WHERE id = $4`,
+        [pay.id, req.user!.id, notes ?? null, unmatchedId]
+      );
+
+      const saleCompleted = await settleSaleIfFullyPaid(
+        pay.sale_id,
+        req.user!.id,
+        req.terminalId ?? null,
+        tx
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'MPESA_UNMATCHED_ALLOCATED',
+          entityType: 'unmatched_mpesa_payment',
+          entityId: unmatchedId,
+          details: { transId: unm.trans_id, paymentId: pay.id, saleCompleted },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200, saleCompleted };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({ message: 'Unmatched M-Pesa payment allocated', saleCompleted: outcome.saleCompleted });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const verifyPaymentSchema = z.object({
+  transactionReference: z.string().trim().min(3).max(120),
+  receivedAmount: z.number().positive().optional(),
+  payerPhone: z.string().trim().max(24).optional(),
+  transTime: z.string().datetime().optional(),
+});
+
+paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const parsed = verifyPaymentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A verified transaction reference is required' });
+      return;
+    }
+
+    const paymentId = String(req.params.id);
+    const { transactionReference, receivedAmount, payerPhone, transTime } = parsed.data;
+    let normalizedPayerPhone: string | null = null;
+    if (payerPhone) {
+      try {
+        normalizedPayerPhone = normalizeKenyanPhone(payerPhone);
+      } catch (err: any) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+    }
+
+    const outcome = await getDb().transaction(async (tx) => {
+      // Lock payment row first (consistent lock order: payments -> sales)
+      const paymentRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const payment = paymentRes.rows[0];
+      if (!payment) return { status: 404, error: 'Payment not found' };
+      if (payment.status === 'PAID') {
+        return { status: 400, error: 'Payment is already verified as PAID' };
+      }
+
+      if (receivedAmount !== undefined && Math.abs(receivedAmount - Number(payment.amount)) > 0.01) {
+        return {
+          status: 400,
+          error: `Amount mismatch: expected KSh ${payment.amount}, received KSh ${receivedAmount}`,
+        };
+      }
+
+      // Prevent reuse of an M-Pesa transaction code across payments
+      if (payment.method === 'MPESA') {
+        const dupCode = await tx.query(
+          'SELECT id FROM payments WHERE mpesa_receipt_number = $1 AND id != $2',
+          [transactionReference, paymentId]
+        );
+        if (dupCode.rows[0]) {
+          return {
+            status: 409,
+            error: `M-Pesa transaction code ${transactionReference} has already been used`,
+          };
+        }
+      }
+
+      await tx.query(
+        `UPDATE payments SET
+          status = 'PAID',
+          transaction_reference = $1,
+          mpesa_receipt_number = CASE WHEN method = 'MPESA' THEN $1 ELSE mpesa_receipt_number END,
+          payer_phone = COALESCE($2, payer_phone),
+          mpesa_trans_time = COALESCE($3::timestamptz, mpesa_trans_time),
+          verified_by = $4,
+          verified_at = NOW()
+         WHERE id = $5`,
+        [transactionReference, normalizedPayerPhone, transTime ?? null, req.user!.id, paymentId]
+      );
+      const saleCompleted = await settleSaleIfFullyPaid(
+        payment.sale_id,
+        req.user!.id,
+        req.terminalId ?? null,
+        tx
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PAYMENT_MANUALLY_VERIFIED',
+          entityType: 'payment',
+          entityId: paymentId,
+          details: {
+            method: payment.method,
+            mpesa_mode: payment.mpesa_mode,
+            transaction_reference: transactionReference,
+            received_amount: receivedAmount ?? Number(payment.amount),
+            payer_phone: normalizedPayerPhone,
+            sale_completed: saleCompleted,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200, saleCompleted };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      message: outcome.saleCompleted
+        ? 'Payment verified and sale completed'
+        : 'Payment leg verified; awaiting remaining split payment verification',
+      saleCompleted: outcome.saleCompleted,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+paymentsRouter.post('/:id/fail', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const paymentId = String(req.params.id);
+    const paymentRes = await getDb().query('SELECT * FROM payments WHERE id = $1', [paymentId]);
+    if (!paymentRes.rows[0]) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+
+    await getDb().query(`UPDATE payments SET status = 'FAILED' WHERE id = $1`, [paymentId]);
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'PAYMENT_MARKED_FAILED',
+      entityType: 'payment',
+      entityId: paymentId,
+      terminalId: req.terminalId,
+    });
+
+    res.json({ message: 'Payment marked as FAILED' });
+  } catch (err) {
+    next(err);
+  }
+});

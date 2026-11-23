@@ -1,0 +1,313 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { getDb } from '../db/pool.js';
+import { requireAuth, requirePermission } from '../middleware/auth.js';
+import { recordAudit } from '../utils/audit.js';
+
+export const catalogRouter = Router();
+
+catalogRouter.use(requireAuth);
+
+catalogRouter.get('/', async (_req, res, next) => {
+  try {
+    const [categoriesRes, flavoursRes, productsRes, settingsRes] = await Promise.all([
+      getDb().query('SELECT * FROM categories ORDER BY sort_order ASC, name ASC'),
+      getDb().query('SELECT * FROM flavours ORDER BY name ASC'),
+      getDb().query(
+        `SELECT p.*, c.name AS category_name, c.has_toppings_option, c.requires_flavour,
+                f.name AS flavour_name,
+                r.id AS recipe_id,
+                rv.cost_per_serving AS recipe_cost_per_serving
+         FROM products p
+         JOIN categories c ON c.id = p.category_id
+         LEFT JOIN flavours f ON f.id = p.flavour_id
+         LEFT JOIN recipes r ON r.product_id = p.id AND r.is_active = TRUE
+         LEFT JOIN recipe_versions rv ON rv.id = r.active_version_id
+         ORDER BY c.sort_order ASC, p.name ASC`
+      ),
+      getDb().query('SELECT key, value FROM settings'),
+    ]);
+
+    const settings: Record<string, unknown> = {};
+    for (const row of settingsRes.rows) {
+      settings[row.key] = row.value;
+    }
+
+    res.json({
+      categories: categoriesRes.rows,
+      flavours: flavoursRes.rows,
+      products: productsRes.rows.map((p) => ({
+        ...p,
+        base_price: Number(p.base_price),
+        toppings_price: p.toppings_price !== null ? Number(p.toppings_price) : null,
+        has_recipe: Boolean(p.recipe_id),
+        recipe_cost_per_serving:
+          p.recipe_cost_per_serving !== null && p.recipe_cost_per_serving !== undefined
+            ? Number(p.recipe_cost_per_serving)
+            : null,
+      })),
+      settings,
+      syncedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const createProductSchema = z.object({
+  category_id: z.string().uuid(),
+  flavour_id: z.string().uuid().nullable().optional(),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(1000).nullable().optional(),
+  image_url: z.string().trim().max(2000000).nullable().optional(),
+  base_price: z.number().min(0),
+  toppings_price: z.number().min(0).nullable().optional(),
+  stock_units: z.number().int().min(0).optional(),
+  low_stock_threshold: z.number().int().min(0).optional(),
+  is_active: z.boolean().optional(),
+});
+
+catalogRouter.post('/products', requirePermission('can_manage_products'), async (req, res, next) => {
+  try {
+    const parsed = createProductSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid product payload', details: parsed.error.flatten() });
+      return;
+    }
+    const d = parsed.data;
+    const result = await getDb().query(
+      `INSERT INTO products (category_id, flavour_id, name, description, image_url, base_price, toppings_price, stock_units, low_stock_threshold, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING *`,
+      [
+        d.category_id,
+        d.flavour_id ?? null,
+        d.name,
+        d.description ?? null,
+        d.image_url ?? null,
+        d.base_price,
+        d.toppings_price ?? null,
+        d.stock_units ?? 100,
+        d.low_stock_threshold ?? 10,
+        d.is_active ?? true,
+      ]
+    );
+
+    const product = result.rows[0];
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'PRODUCT_CREATED',
+      entityType: 'product',
+      entityId: product.id,
+      details: { name: product.name, base_price: Number(product.base_price) },
+      terminalId: req.terminalId,
+    });
+
+    res.status(201).json({
+      product: {
+        ...product,
+        base_price: Number(product.base_price),
+        toppings_price: product.toppings_price !== null ? Number(product.toppings_price) : null,
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Product already exists in this category' });
+      return;
+    }
+    next(err);
+  }
+});
+
+const updateProductSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(1000).nullable().optional(),
+  image_url: z.string().trim().max(2000000).nullable().optional(),
+  base_price: z.number().min(0).optional(),
+  toppings_price: z.number().min(0).nullable().optional(),
+  stock_units: z.number().int().min(0).optional(),
+  low_stock_threshold: z.number().int().min(0).optional(),
+  is_active: z.boolean().optional(),
+});
+
+catalogRouter.patch('/products/:id', async (req, res, next) => {
+  try {
+    const parsed = updateProductSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid product update', details: parsed.error.flatten() });
+      return;
+    }
+
+    const d = parsed.data;
+    const isPriceOrMetaChange =
+      d.name !== undefined ||
+      d.description !== undefined ||
+      d.image_url !== undefined ||
+      d.base_price !== undefined ||
+      d.toppings_price !== undefined ||
+      d.is_active !== undefined;
+
+    const isInventoryChange = d.stock_units !== undefined || d.low_stock_threshold !== undefined;
+
+    if (isPriceOrMetaChange && req.user!.role !== 'ADMIN' && !req.user!.can_manage_products) {
+      res.status(403).json({ error: 'Not authorized to edit products or prices' });
+      return;
+    }
+    if (
+      isInventoryChange &&
+      req.user!.role !== 'ADMIN' &&
+      !req.user!.can_manage_inventory &&
+      !req.user!.can_manage_products
+    ) {
+      res.status(403).json({ error: 'Not authorized to manage inventory' });
+      return;
+    }
+
+    const existingRes = await getDb().query('SELECT * FROM products WHERE id = $1', [req.params.id]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Product not found' });
+      return;
+    }
+
+    const updatedRes = await getDb().query(
+      `UPDATE products SET
+        name = $1,
+        description = $2,
+        image_url = $3,
+        base_price = $4,
+        toppings_price = $5,
+        stock_units = $6,
+        low_stock_threshold = $7,
+        is_active = $8,
+        updated_at = NOW()
+       WHERE id = $9
+       RETURNING *`,
+      [
+        d.name ?? existing.name,
+        d.description === undefined ? existing.description : d.description,
+        d.image_url === undefined ? existing.image_url : d.image_url,
+        d.base_price ?? existing.base_price,
+        d.toppings_price === undefined ? existing.toppings_price : d.toppings_price,
+        d.stock_units ?? existing.stock_units,
+        d.low_stock_threshold ?? existing.low_stock_threshold,
+        d.is_active ?? existing.is_active,
+        req.params.id,
+      ]
+    );
+
+    const updated = updatedRes.rows[0];
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'PRODUCT_UPDATED',
+      entityType: 'product',
+      entityId: updated.id,
+      details: d,
+      terminalId: req.terminalId,
+    });
+
+    res.json({
+      product: {
+        ...updated,
+        base_price: Number(updated.base_price),
+        toppings_price: updated.toppings_price !== null ? Number(updated.toppings_price) : null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const createFlavourSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  stock_units: z.number().int().min(0).optional(),
+  low_stock_threshold: z.number().int().min(0).optional(),
+});
+
+catalogRouter.post('/flavours', requirePermission('can_manage_products'), async (req, res, next) => {
+  try {
+    const parsed = createFlavourSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid flavour payload' });
+      return;
+    }
+
+    const resInsert = await getDb().query(
+      `INSERT INTO flavours (name, stock_units, low_stock_threshold)
+       VALUES ($1, $2, $3) RETURNING *`,
+      [parsed.data.name, parsed.data.stock_units ?? 100, parsed.data.low_stock_threshold ?? 15]
+    );
+
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'FLAVOUR_CREATED',
+      entityType: 'flavour',
+      entityId: resInsert.rows[0].id,
+      details: { name: parsed.data.name },
+      terminalId: req.terminalId,
+    });
+
+    res.status(201).json({ flavour: resInsert.rows[0] });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Flavour already exists' });
+      return;
+    }
+    next(err);
+  }
+});
+
+const updateFlavourSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  stock_units: z.number().int().min(0).optional(),
+  low_stock_threshold: z.number().int().min(0).optional(),
+  is_active: z.boolean().optional(),
+});
+
+catalogRouter.patch('/flavours/:id', async (req, res, next) => {
+  try {
+    const parsed = updateFlavourSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid flavour update' });
+      return;
+    }
+
+    if (
+      req.user!.role !== 'ADMIN' &&
+      !req.user!.can_manage_inventory &&
+      !req.user!.can_manage_products
+    ) {
+      res.status(403).json({ error: 'Not authorized to update flavours' });
+      return;
+    }
+
+    const existingRes = await getDb().query('SELECT * FROM flavours WHERE id = $1', [req.params.id]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Flavour not found' });
+      return;
+    }
+
+    const d = parsed.data;
+    const updatedRes = await getDb().query(
+      `UPDATE flavours SET
+        name = $1,
+        stock_units = $2,
+        low_stock_threshold = $3,
+        is_active = $4,
+        updated_at = NOW()
+       WHERE id = $5 RETURNING *`,
+      [
+        d.name ?? existing.name,
+        d.stock_units ?? existing.stock_units,
+        d.low_stock_threshold ?? existing.low_stock_threshold,
+        d.is_active ?? existing.is_active,
+        req.params.id,
+      ]
+    );
+
+    res.json({ flavour: updatedRes.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});

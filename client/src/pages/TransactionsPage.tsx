@@ -1,0 +1,584 @@
+import { useEffect, useState } from 'react';
+import { CheckCircle, Printer, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { apiRequest } from '../api/client';
+import { useAuth } from '../context/AuthContext';
+import { useSync } from '../context/SyncContext';
+import { ReceiptData } from '../types';
+import { ReceiptModal } from '../components/ReceiptModal';
+
+export function TransactionsPage() {
+  const { user } = useAuth();
+  const { isOnline, pendingSales, syncNow, syncing } = useSync();
+  const [sales, setSales] = useState<any[]>([]);
+  const [unmatched, setUnmatched] = useState<any[]>([]);
+  const [allocTarget, setAllocTarget] = useState<any | null>(null);
+  const [allocPaymentId, setAllocPaymentId] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+
+  const [verifyTarget, setVerifyTarget] = useState<any | null>(null);
+  const [verifyRef, setVerifyRef] = useState('');
+  const [verifyAmount, setVerifyAmount] = useState('');
+  const [verifyPhone, setVerifyPhone] = useState('');
+  const [verifyTime, setVerifyTime] = useState('');
+  const [refundTarget, setRefundTarget] = useState<any | null>(null);
+  const [refundReason, setRefundReason] = useState('');
+  const [actionError, setActionError] = useState('');
+
+  const canManagePayments = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+
+  const loadSales = async () => {
+    if (!isOnline) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const [salesRes, unmRes] = await Promise.all([
+        apiRequest<{ sales: any[] }>('/sales?limit=200'),
+        canManagePayments
+          ? apiRequest<{ unmatched: any[] }>('/payments/unmatched').catch(() => ({ unmatched: [] }))
+          : Promise.resolve({ unmatched: [] }),
+      ]);
+      setSales(salesRes.sales);
+      setUnmatched(unmRes.unmatched.filter((u) => u.status === 'UNMATCHED'));
+    } catch {
+      // ignore if offline
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadSales();
+  }, [isOnline]);
+
+  const handleVerifyPayment = async () => {
+    if (!verifyTarget) return;
+    setActionError('');
+    try {
+      await apiRequest(`/payments/${verifyTarget.payment_id}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({
+          transactionReference: verifyRef,
+          receivedAmount: verifyAmount ? Number(verifyAmount) : undefined,
+          payerPhone: verifyPhone || undefined,
+          transTime: verifyTime ? new Date(verifyTime).toISOString() : undefined,
+        }),
+      });
+      setVerifyTarget(null);
+      setVerifyRef('');
+      setVerifyAmount('');
+      setVerifyPhone('');
+      setVerifyTime('');
+      await loadSales();
+    } catch (err: any) {
+      setActionError(err?.message || 'Verification failed');
+    }
+  };
+
+  const handleRefund = async () => {
+    if (!refundTarget) return;
+    setActionError('');
+    try {
+      await apiRequest(`/sales/${refundTarget.id}/refund`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: refundReason }),
+      });
+      setRefundTarget(null);
+      setRefundReason('');
+      await loadSales();
+    } catch (err: any) {
+      setActionError(err?.message || 'Refund failed');
+    }
+  };
+
+  const handleAllocateUnmatched = async () => {
+    if (!allocTarget || !allocPaymentId) return;
+    setActionError('');
+    try {
+      await apiRequest(`/payments/unmatched/${allocTarget.id}/allocate`, {
+        method: 'POST',
+        body: JSON.stringify({ paymentId: allocPaymentId }),
+      });
+      setAllocTarget(null);
+      setAllocPaymentId('');
+      await loadSales();
+    } catch (err: any) {
+      setActionError(err?.message || 'Allocation failed');
+    }
+  };
+
+  const filteredSales = sales.filter((s) => {
+    if (!search.trim()) return true;
+    const q = search.toLowerCase();
+    return (
+      s.receipt_number.toLowerCase().includes(q) ||
+      s.cashier_name.toLowerCase().includes(q) ||
+      (s.transaction_reference || '').toLowerCase().includes(q)
+    );
+  });
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
+            Transaction History
+          </h2>
+          <p className="text-xs text-kilifi-chocolate-soft">
+            {user?.role === 'CASHIER'
+              ? 'Showing your terminal sales and local offline queue'
+              : 'All terminal transactions, electronic payment verifications, and refunds'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="relative">
+            <Search className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Receipt # or Cashier..."
+              className="rounded-xl border border-kilifi-cream-border bg-white pl-9 pr-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
+            />
+          </div>
+          <button
+            onClick={loadSales}
+            disabled={!isOnline}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-medium hover:bg-kilifi-cream-warm disabled:opacity-50"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Unmatched M-Pesa Payments Queue (Admin / Manager) */}
+      {canManagePayments && unmatched.length > 0 && (
+        <div className="rounded-2xl border border-kilifi-pink/30 bg-kilifi-pink-light/30 p-4 space-y-3">
+          <div>
+            <h3 className="font-bold text-sm text-kilifi-pink">
+              Unmatched M-Pesa Payments ({unmatched.length})
+            </h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Buy Goods C2B payments that could not be matched automatically. Review and allocate to a pending sale.
+            </p>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {unmatched.map((u) => (
+              <div key={u.id} className="rounded-xl bg-white p-3 border border-kilifi-cream-border text-xs space-y-1">
+                <div className="flex justify-between font-bold">
+                  <span className="font-mono">{u.trans_id}</span>
+                  <span className="text-kilifi-pink">KSh {u.trans_amount.toLocaleString()}</span>
+                </div>
+                <div className="text-kilifi-chocolate-soft">
+                  {[u.first_name, u.last_name].filter(Boolean).join(' ') || 'Customer'} •{' '}
+                  {u.msisdn || 'No phone'}
+                </div>
+                {u.bill_ref_number && (
+                  <div className="text-kilifi-chocolate-soft">Ref: {u.bill_ref_number}</div>
+                )}
+                <button
+                  onClick={() => {
+                    setActionError('');
+                    const matchingPending = sales
+                      .flatMap((s) => (s.payments || []).map((p: any) => ({ ...p, receipt_number: s.receipt_number })))
+                      .filter((p: any) => p.method === 'MPESA' && p.status === 'PENDING');
+                    setAllocPaymentId(matchingPending[0]?.id || '');
+                    setAllocTarget(u);
+                  }}
+                  className="mt-1 rounded-lg bg-kilifi-pink px-2.5 py-1 text-xs font-semibold text-white hover:bg-kilifi-pink-dark"
+                >
+                  Allocate to Pending Sale
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Pending Offline Queue */}
+      {pendingSales.length > 0 && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="font-bold text-sm text-amber-900">
+                Pending Offline Synchronization ({pendingSales.length})
+              </h3>
+              <p className="text-xs text-amber-800">
+                These cash sales are safely stored in IndexedDB and will sync automatically when online.
+              </p>
+            </div>
+            <button
+              onClick={syncNow}
+              disabled={!isOnline || syncing}
+              className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+            >
+              {syncing ? 'Syncing...' : 'Sync Now'}
+            </button>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {pendingSales.map((p) => (
+              <div key={p.clientTxId} className="rounded-xl bg-white p-3 border border-amber-200 text-xs space-y-1">
+                <div className="flex justify-between font-bold">
+                  <span>{p.receiptNumber}</span>
+                  <span>KSh {p.totalAmount.toLocaleString()}</span>
+                </div>
+                <div className="text-kilifi-chocolate-soft">
+                  {new Date(p.soldAt).toLocaleString()} • CASH
+                </div>
+                {p.lastError && <div className="text-red-600">{p.lastError}</div>}
+                <button
+                  onClick={() =>
+                    setReceipt({
+                      receiptNumber: p.receiptNumber,
+                      soldAt: p.soldAt,
+                      terminalId: p.terminalId,
+                      cashierName: p.cashierName,
+                      items: p.items,
+                      subtotal: p.subtotal,
+                      discountAmount: p.discountAmount,
+                      taxRate: p.taxRate,
+                      taxAmount: p.taxAmount,
+                      totalAmount: p.totalAmount,
+                      paymentMethod: 'CASH',
+                      paymentStatus: 'PAID',
+                      amountTendered: p.amountTendered,
+                      changeGiven: p.changeGiven,
+                      createdOffline: true,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 text-kilifi-pink font-semibold hover:underline pt-1"
+                >
+                  <Printer className="h-3.5 w-3.5" /> Print Receipt
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Server Sales Table */}
+      <div className="rounded-2xl border border-kilifi-cream-border bg-white shadow-sm overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead className="border-b border-kilifi-cream-border bg-kilifi-cream-warm text-xs uppercase text-kilifi-chocolate-soft">
+            <tr>
+              <th className="px-4 py-3">Receipt</th>
+              <th className="px-4 py-3">Date & Terminal</th>
+              <th className="px-4 py-3">Cashier</th>
+              <th className="px-4 py-3">Items</th>
+              <th className="px-4 py-3">Payment</th>
+              <th className="px-4 py-3">Total</th>
+              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-kilifi-cream-border">
+            {loading ? (
+              <tr>
+                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                  Loading transactions...
+                </td>
+              </tr>
+            ) : filteredSales.length === 0 ? (
+              <tr>
+                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                  No transactions found.
+                </td>
+              </tr>
+            ) : (
+              filteredSales.map((s) => (
+                <tr key={s.id} className="hover:bg-kilifi-cream-warm/40">
+                  <td className="px-4 py-3 font-mono text-xs font-semibold">
+                    {s.receipt_number}
+                    {s.created_offline && (
+                      <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-700">
+                        OFFLINE
+                      </span>
+                    )}
+                    {s.sync_status === 'CONFLICT' && (
+                      <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800">
+                        CONFLICT
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <div>{new Date(s.sold_at).toLocaleString()}</div>
+                    <div className="text-kilifi-chocolate-soft">{s.terminal_id}</div>
+                  </td>
+                  <td className="px-4 py-3 text-xs font-medium">{s.cashier_name}</td>
+                  <td className="px-4 py-3 text-xs">
+                    {s.items.map((it: any) => (
+                      <div key={it.id}>
+                        {it.quantity}x {it.product_name_snapshot}
+                        {it.flavour_name_snapshot &&
+                        it.flavour_name_snapshot !== it.product_name_snapshot
+                          ? ` (${it.flavour_name_snapshot})`
+                          : ''}
+                        {it.has_toppings ? ' + Toppings' : ''}
+                      </div>
+                    ))}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <div className="font-semibold">{s.payment_method}</div>
+                    <div
+                      className={`text-[11px] font-semibold ${
+                        s.payment_status === 'PAID'
+                          ? 'text-emerald-700'
+                          : s.payment_status === 'PENDING'
+                          ? 'text-amber-700'
+                          : 'text-red-700'
+                      }`}
+                    >
+                      {s.payment_status}
+                    </div>
+                    {s.transaction_reference && (
+                      <div className="text-[11px] text-kilifi-chocolate-soft">
+                        Ref: {s.transaction_reference}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 font-bold">
+                    KSh {s.total_amount.toLocaleString()}
+                    {s.discount_amount > 0 && (
+                      <div className="text-[11px] font-normal text-kilifi-pink">
+                        Disc: -{s.discount_amount.toLocaleString()}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <span
+                      className={`inline-block rounded-full px-2.5 py-0.5 font-semibold ${
+                        s.status === 'COMPLETED'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : s.status === 'PENDING_PAYMENT'
+                          ? 'bg-amber-50 text-amber-800'
+                          : 'bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {s.status}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                    <button
+                      onClick={() =>
+                        setReceipt({
+                          receiptNumber: s.receipt_number,
+                          soldAt: s.sold_at,
+                          terminalId: s.terminal_id,
+                          cashierName: s.cashier_name,
+                          items: s.items.map((it: any) => ({
+                            productName: it.product_name_snapshot,
+                            flavourName: it.flavour_name_snapshot,
+                            hasToppings: it.has_toppings,
+                            quantity: it.quantity,
+                            unitPrice: it.unit_price,
+                            lineTotal: it.line_total,
+                          })),
+                          subtotal: s.subtotal,
+                          discountAmount: s.discount_amount,
+                          taxRate: s.tax_rate,
+                          taxAmount: s.tax_amount,
+                          totalAmount: s.total_amount,
+                          paymentMethod: s.payment_method,
+                          paymentStatus: s.payment_status,
+                          transactionReference: s.transaction_reference,
+                          amountTendered: s.amount_tendered,
+                          changeGiven: s.change_given,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium hover:bg-kilifi-cream-warm"
+                    >
+                      <Printer className="h-3.5 w-3.5" /> Receipt
+                    </button>
+
+                    {canManagePayments && s.payment_status === 'PENDING' && (
+                      <button
+                        onClick={() => {
+                          setActionError('');
+                          const pendingLeg = (s.payments || []).find((p: any) => p.status === 'PENDING');
+                          setVerifyAmount(String(pendingLeg?.amount ?? s.total_amount));
+                          setVerifyPhone(pendingLeg?.payer_phone || '');
+                          setVerifyTarget({
+                            ...s,
+                            payment_id: pendingLeg?.id || s.payment_id,
+                            expected_leg_amount: pendingLeg?.amount ?? s.total_amount,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        <CheckCircle className="h-3.5 w-3.5" /> Verify
+                      </button>
+                    )}
+
+                    {canManagePayments && s.status === 'COMPLETED' && (
+                      <button
+                        onClick={() => {
+                          setActionError('');
+                          setRefundTarget(s);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Refund
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Verify Electronic Payment Modal */}
+      {verifyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg">Verify {verifyTarget.payment_method} Payment</h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Receipt <strong>{verifyTarget.receipt_number}</strong> • Expected:{' '}
+              <strong>KSh {(verifyTarget.expected_leg_amount ?? verifyTarget.total_amount).toLocaleString()}</strong>
+            </p>
+            {actionError && (
+              <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{actionError}</div>
+            )}
+            <div className="space-y-2.5 text-sm">
+              <input
+                type="text"
+                value={verifyRef}
+                onChange={(e) => setVerifyRef(e.target.value)}
+                placeholder="M-Pesa Transaction Code (e.g. UBK123XYZ)"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+              />
+              <input
+                type="number"
+                value={verifyAmount}
+                onChange={(e) => setVerifyAmount(e.target.value)}
+                placeholder="Amount Received (KSh)"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+              />
+              <input
+                type="tel"
+                value={verifyPhone}
+                onChange={(e) => setVerifyPhone(e.target.value)}
+                placeholder="Payer Phone (Optional, e.g. 0712345678)"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+              />
+              <input
+                type="datetime-local"
+                value={verifyTime}
+                onChange={(e) => setVerifyTime(e.target.value)}
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setVerifyTarget(null)}
+                className="rounded-xl px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleVerifyPayment}
+                className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+              >
+                Confirm Verified PAID
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Refund Modal */}
+      {refundTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-red-700">Refund Sale</h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Receipt <strong>{refundTarget.receipt_number}</strong> • KSh{' '}
+              {refundTarget.total_amount.toLocaleString()}
+            </p>
+            {actionError && (
+              <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{actionError}</div>
+            )}
+            <input
+              type="text"
+              value={refundReason}
+              onChange={(e) => setRefundReason(e.target.value)}
+              placeholder="Reason for refund (required)"
+              className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setRefundTarget(null)}
+                className="rounded-xl px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleRefund}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700"
+              >
+                Process Refund
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Allocate Unmatched M-Pesa Modal */}
+      {allocTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg">Allocate M-Pesa {allocTarget.trans_id}</h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Amount received: <strong>KSh {allocTarget.trans_amount.toLocaleString()}</strong>
+            </p>
+            {actionError && (
+              <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{actionError}</div>
+            )}
+            <select
+              value={allocPaymentId}
+              onChange={(e) => setAllocPaymentId(e.target.value)}
+              className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+            >
+              <option value="">Select pending M-Pesa payment...</option>
+              {sales
+                .flatMap((s) =>
+                  (s.payments || []).map((p: any) => ({
+                    ...p,
+                    receipt_number: s.receipt_number,
+                  }))
+                )
+                .filter((p: any) => p.method === 'MPESA' && p.status === 'PENDING')
+                .map((p: any) => (
+                  <option key={p.id} value={p.id}>
+                    {p.receipt_number} — KSh {p.amount.toLocaleString()}
+                  </option>
+                ))}
+            </select>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setAllocTarget(null)}
+                className="rounded-xl px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleAllocateUnmatched}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white"
+              >
+                Confirm Allocation
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ReceiptModal receipt={receipt} onClose={() => setReceipt(null)} />
+    </div>
+  );
+}

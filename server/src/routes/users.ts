@@ -1,0 +1,226 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { getDb } from '../db/pool.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+import { hashPassword } from '../utils/password.js';
+import { recordAudit } from '../utils/audit.js';
+
+export const usersRouter = Router();
+
+usersRouter.use(requireAuth);
+
+usersRouter.get('/', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const result = await getDb().query(
+      `SELECT id, username, full_name, email, role, is_active,
+              can_manage_products, can_manage_inventory, can_authorize_discounts,
+              can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts,
+              created_at, updated_at
+       FROM users
+       ORDER BY created_at DESC`
+    );
+    res.json({ users: result.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const createUserSchema = z.object({
+  username: z.string().trim().min(3).max(64).regex(/^[a-zA-Z0-9._-]+$/),
+  full_name: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().optional().or(z.literal('')),
+  password: z.string().min(6).max(128),
+  role: z.enum(['ADMIN', 'MANAGER', 'CASHIER']),
+  can_manage_products: z.boolean().optional(),
+  can_manage_inventory: z.boolean().optional(),
+  can_authorize_discounts: z.boolean().optional(),
+  can_manage_recipes: z.boolean().optional(),
+  can_manage_suppliers_purchases: z.boolean().optional(),
+  can_manage_shifts: z.boolean().optional(),
+});
+
+// Only ADMIN can create users and assign roles
+usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const parsed = createUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid user payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const data = parsed.data;
+    const passwordHash = await hashPassword(data.password);
+
+    const canManageProducts = data.role === 'ADMIN' ? true : Boolean(data.can_manage_products);
+    const canManageInventory = data.role === 'ADMIN' ? true : Boolean(data.can_manage_inventory);
+    const canAuthorizeDiscounts = data.role === 'ADMIN' ? true : (data.role === 'MANAGER' && Boolean(data.can_authorize_discounts));
+    const canManageRecipes = data.role === 'ADMIN' ? true : (data.role === 'MANAGER' && Boolean(data.can_manage_recipes));
+    const canManageSuppliers = data.role === 'ADMIN' ? true : (data.role === 'MANAGER' && Boolean(data.can_manage_suppliers_purchases));
+    const canManageShifts = data.role === 'ADMIN' ? true : (data.role === 'MANAGER' && Boolean(data.can_manage_shifts));
+
+    const result = await getDb().query(
+      `INSERT INTO users (
+        username, full_name, email, password_hash, role, is_active,
+        can_manage_products, can_manage_inventory, can_authorize_discounts,
+        can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, created_by
+      ) VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING id, username, full_name, email, role, is_active,
+                can_manage_products, can_manage_inventory, can_authorize_discounts,
+                can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, created_at`,
+      [
+        data.username,
+        data.full_name,
+        data.email || null,
+        passwordHash,
+        data.role,
+        canManageProducts,
+        canManageInventory,
+        canAuthorizeDiscounts,
+        canManageRecipes,
+        canManageSuppliers,
+        canManageShifts,
+        req.user!.id,
+      ]
+    );
+
+    const created = result.rows[0];
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'USER_CREATED',
+      entityType: 'user',
+      entityId: created.id,
+      details: { username: created.username, role: created.role },
+      terminalId: req.terminalId,
+    });
+
+    res.status(201).json({ user: created });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Username already exists' });
+      return;
+    }
+    next(err);
+  }
+});
+
+const updateUserSchema = z.object({
+  full_name: z.string().trim().min(2).max(120).optional(),
+  email: z.string().trim().email().optional().or(z.literal('')).nullable(),
+  password: z.string().min(6).max(128).optional(),
+  role: z.enum(['ADMIN', 'MANAGER', 'CASHIER']).optional(),
+  is_active: z.boolean().optional(),
+  can_manage_products: z.boolean().optional(),
+  can_manage_inventory: z.boolean().optional(),
+  can_authorize_discounts: z.boolean().optional(),
+  can_manage_recipes: z.boolean().optional(),
+  can_manage_suppliers_purchases: z.boolean().optional(),
+  can_manage_shifts: z.boolean().optional(),
+});
+
+// Only ADMIN can edit users, assign roles, activate/deactivate
+usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid update payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const targetId = String(req.params.id);
+    const data = parsed.data;
+
+    if (targetId === req.user!.id && data.is_active === false) {
+      res.status(400).json({ error: 'You cannot deactivate your own account' });
+      return;
+    }
+
+    if (targetId === req.user!.id && data.role && data.role !== 'ADMIN') {
+      res.status(400).json({ error: 'You cannot demote your own administrator role' });
+      return;
+    }
+
+    const existingRes = await getDb().query('SELECT * FROM users WHERE id = $1', [targetId]);
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    const nextRole = data.role ?? existing.role;
+    const nextPasswordHash = data.password ? await hashPassword(data.password) : existing.password_hash;
+
+    const canManageProducts = nextRole === 'ADMIN' ? true : (data.can_manage_products ?? existing.can_manage_products);
+    const canManageInventory = nextRole === 'ADMIN' ? true : (data.can_manage_inventory ?? existing.can_manage_inventory);
+    const canAuthorizeDiscounts =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_authorize_discounts ?? existing.can_authorize_discounts);
+    const canManageRecipes =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_manage_recipes ?? existing.can_manage_recipes);
+    const canManageSuppliers =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_manage_suppliers_purchases ?? existing.can_manage_suppliers_purchases);
+    const canManageShifts =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_manage_shifts ?? existing.can_manage_shifts);
+
+    const updatedRes = await getDb().query(
+      `UPDATE users SET
+        full_name = $1,
+        email = $2,
+        password_hash = $3,
+        role = $4,
+        is_active = $5,
+        can_manage_products = $6,
+        can_manage_inventory = $7,
+        can_authorize_discounts = $8,
+        can_manage_recipes = $9,
+        can_manage_suppliers_purchases = $10,
+        can_manage_shifts = $11,
+        updated_at = NOW()
+       WHERE id = $12
+       RETURNING id, username, full_name, email, role, is_active,
+                 can_manage_products, can_manage_inventory, can_authorize_discounts,
+                 can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, updated_at`,
+      [
+        data.full_name ?? existing.full_name,
+        data.email === undefined ? existing.email : data.email || null,
+        nextPasswordHash,
+        nextRole,
+        data.is_active ?? existing.is_active,
+        canManageProducts,
+        canManageInventory,
+        canAuthorizeDiscounts,
+        canManageRecipes,
+        canManageSuppliers,
+        canManageShifts,
+        targetId,
+      ]
+    );
+
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'USER_UPDATED',
+      entityType: 'user',
+      entityId: targetId,
+      details: { role: nextRole, is_active: data.is_active ?? existing.is_active },
+      terminalId: req.terminalId,
+    });
+
+    res.json({ user: updatedRes.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
