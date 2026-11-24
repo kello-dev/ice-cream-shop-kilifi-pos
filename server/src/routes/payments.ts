@@ -658,40 +658,196 @@ paymentsRouter.post('/:id/fail', requireRole('ADMIN', 'MANAGER'), async (req, re
   }
 });
 
+paymentsRouter.get('/in-house', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
+    const personParam = typeof req.query.person === 'string' ? req.query.person.trim() : '';
+    const fromParam = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
+    const toParam = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+
+    const conditions = [`p.method = 'IN_HOUSE'`, `s.status != 'REFUNDED'`];
+    const params: any[] = [];
+
+    if (statusParam === 'PAID' || statusParam === 'UNPAID' || statusParam === 'PARTIALLY_PAID') {
+      params.push(statusParam);
+      conditions.push(`COALESCE(p.in_house_status, CASE WHEN p.in_house_settled THEN 'PAID' ELSE 'UNPAID' END) = $${params.length}`);
+    }
+    if (personParam) {
+      params.push(`%${personParam}%`);
+      conditions.push(`p.in_house_person ILIKE $${params.length}`);
+    }
+    if (fromParam) {
+      params.push(fromParam);
+      conditions.push(`s.sold_at >= $${params.length}::timestamptz`);
+    }
+    if (toParam) {
+      params.push(toParam);
+      conditions.push(`s.sold_at <= $${params.length}::timestamptz`);
+    }
+
+    const resRows = await getDb().query(
+      `SELECT p.id AS payment_id, p.sale_id, s.receipt_number, s.sold_at,
+              p.in_house_person, p.transaction_reference,
+              p.amount AS original_value,
+              p.in_house_amount_paid AS amount_paid,
+              GREATEST(p.amount - p.in_house_amount_paid, 0) AS outstanding_balance,
+              COALESCE(p.in_house_status, CASE WHEN p.in_house_settled THEN 'PAID' ELSE 'UNPAID' END) AS in_house_status,
+              p.in_house_settled, p.in_house_settled_at, p.in_house_settled_method,
+              u.full_name AS cashier_name
+       FROM payments p
+       JOIN sales s ON s.id = p.sale_id
+       JOIN users u ON u.id = s.cashier_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY s.sold_at DESC
+       LIMIT 300`,
+      params
+    );
+
+    const saleIds = resRows.rows.map((r) => r.sale_id);
+    const payIds = resRows.rows.map((r) => r.payment_id);
+    const itemsMap: Record<string, any[]> = {};
+    const settlementsMap: Record<string, any[]> = {};
+
+    if (saleIds.length > 0) {
+      const [itemsRes, settleRes] = await Promise.all([
+        getDb().query(`SELECT * FROM sale_items WHERE sale_id = ANY($1::uuid[])`, [saleIds]),
+        getDb().query(
+          `SELECT ihs.*, u.full_name AS received_by_name
+           FROM in_house_settlements ihs
+           JOIN users u ON u.id = ihs.received_by
+           WHERE ihs.payment_id = ANY($1::uuid[])
+           ORDER BY ihs.settled_at DESC`,
+          [payIds]
+        ),
+      ]);
+      for (const item of itemsRes.rows) {
+        if (!itemsMap[item.sale_id]) itemsMap[item.sale_id] = [];
+        itemsMap[item.sale_id].push({
+          ...item,
+          unit_price: Number(item.unit_price),
+          line_total: Number(item.line_total),
+        });
+      }
+      for (const st of settleRes.rows) {
+        if (!settlementsMap[st.payment_id]) settlementsMap[st.payment_id] = [];
+        settlementsMap[st.payment_id].push({
+          ...st,
+          amount: Number(st.amount),
+        });
+      }
+    }
+
+    res.json({
+      records: resRows.rows.map((r) => ({
+        ...r,
+        original_value: Number(r.original_value),
+        amount_paid: Number(r.amount_paid),
+        outstanding_balance: Number(r.outstanding_balance),
+        items: itemsMap[r.sale_id] || [],
+        settlements: settlementsMap[r.payment_id] || [],
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 const settleInHouseSchema = z.object({
   settledMethod: z.enum(['CASH', 'MPESA']),
+  amount: z.number().finite().positive().optional(),
   transactionReference: z.string().trim().max(120).optional(),
+  notes: z.string().trim().max(300).optional(),
+  clientSettlementId: z.string().uuid().optional(),
 });
 
 paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
-    const parsed = settleInHouseSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Valid settlement method (CASH or MPESA) is required' });
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid payment ID' });
       return;
     }
 
-    const paymentId = String(req.params.id);
+    const parsed = settleInHouseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid settlement method (CASH or MPESA) and positive amount are required' });
+      return;
+    }
+
+    const paymentId = idCheck.data;
     const outcome = await getDb().transaction(async (tx) => {
+      if (parsed.data.clientSettlementId) {
+        const dupRes = await tx.query(
+          'SELECT id FROM in_house_settlements WHERE client_settlement_id = $1',
+          [parsed.data.clientSettlementId]
+        );
+        if (dupRes.rows.length > 0) {
+          return { status: 409, error: 'Duplicate settlement submission ignored' };
+        }
+      }
+
       const payRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
       const pay = payRes.rows[0];
       if (!pay) return { status: 404, error: 'Payment not found' };
       if (pay.method !== 'IN_HOUSE') {
         return { status: 400, error: 'Only IN-HOUSE consumption records can be settled here' };
       }
-      if (pay.in_house_settled) {
-        return { status: 400, error: 'In-house record is already settled' };
+
+      const originalValue = Number(pay.amount);
+      const currentPaid = Number(pay.in_house_amount_paid || (pay.in_house_settled ? originalValue : 0));
+      const outstanding = Number(Math.max(0, originalValue - currentPaid).toFixed(2));
+
+      if (pay.in_house_settled || outstanding <= 0) {
+        return { status: 400, error: 'In-house record is already fully settled' };
       }
+
+      const settleAmount = Number((parsed.data.amount ?? outstanding).toFixed(2));
+      if (settleAmount <= 0) {
+        return { status: 400, error: 'Settlement amount must be greater than 0' };
+      }
+      if (settleAmount > outstanding + 0.0001) {
+        return {
+          status: 400,
+          error: `Settlement amount (KSh ${settleAmount.toFixed(2)}) exceeds outstanding balance (KSh ${outstanding.toFixed(2)})`,
+        };
+      }
+
+      const newPaid = Number(Math.min(originalValue, currentPaid + settleAmount).toFixed(2));
+      const newRemaining = Number(Math.max(0, originalValue - newPaid).toFixed(2));
+      const newStatus = newRemaining <= 0 ? 'PAID' : 'PARTIALLY_PAID';
+      const isFullySettled = newStatus === 'PAID';
+
+      const settlementIns = await tx.query(
+        `INSERT INTO in_house_settlements (
+          payment_id, sale_id, client_settlement_id, amount, settled_method, transaction_reference, received_by, notes
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING *`,
+        [
+          paymentId,
+          pay.sale_id,
+          parsed.data.clientSettlementId ?? null,
+          settleAmount,
+          parsed.data.settledMethod,
+          parsed.data.transactionReference ?? null,
+          req.user!.id,
+          parsed.data.notes ?? null,
+        ]
+      );
 
       await tx.query(
         `UPDATE payments SET
-          in_house_settled = TRUE,
+          in_house_amount_paid = $1,
+          in_house_status = $2,
+          in_house_settled = $3,
           in_house_settled_at = NOW(),
-          in_house_settled_method = $1,
-          in_house_settled_by = $2,
-          transaction_reference = COALESCE($3, transaction_reference)
-         WHERE id = $4`,
+          in_house_settled_method = $4,
+          in_house_settled_by = $5,
+          transaction_reference = COALESCE($6, transaction_reference)
+         WHERE id = $7`,
         [
+          newPaid,
+          newStatus,
+          isFullySettled,
           parsed.data.settledMethod,
           req.user!.id,
           parsed.data.transactionReference ?? null,
@@ -702,12 +858,16 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
       await recordAudit(
         {
           actorId: req.user!.id,
-          action: 'IN_HOUSE_SETTLED',
+          action: isFullySettled ? 'IN_HOUSE_SETTLED' : 'IN_HOUSE_PARTIAL_SETTLEMENT',
           entityType: 'payment',
           entityId: paymentId,
           details: {
             in_house_person: pay.in_house_person,
-            amount: Number(pay.amount),
+            original_value: originalValue,
+            settled_amount: settleAmount,
+            total_paid: newPaid,
+            outstanding_balance: newRemaining,
+            in_house_status: newStatus,
             settled_method: parsed.data.settledMethod,
             transaction_reference: parsed.data.transactionReference ?? null,
           },
@@ -715,7 +875,14 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
         },
         tx
       );
-      return { status: 200 };
+
+      return {
+        status: 200,
+        settlement: settlementIns.rows[0],
+        in_house_status: newStatus,
+        amount_paid: newPaid,
+        outstanding_balance: newRemaining,
+      };
     });
 
     if (outcome.status !== 200) {
@@ -723,8 +890,24 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
       return;
     }
 
-    res.json({ message: 'In-house consumption settled without duplicating revenue' });
-  } catch (err) {
+    res.json({
+      message:
+        outcome.in_house_status === 'PAID'
+          ? 'In-house balance fully settled without duplicating revenue'
+          : 'Partial in-house payment recorded',
+      in_house_status: outcome.in_house_status,
+      amount_paid: outcome.amount_paid,
+      outstanding_balance: outcome.outstanding_balance,
+      settlement: {
+        ...outcome.settlement,
+        amount: Number(outcome.settlement.amount),
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Duplicate settlement submission ignored' });
+      return;
+    }
     next(err);
   }
 });

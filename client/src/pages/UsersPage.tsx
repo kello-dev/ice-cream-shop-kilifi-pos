@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Edit2, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { PasswordInput } from '../components/PasswordInput';
 import { User, UserRole } from '../types';
 
 export function UsersPage() {
@@ -272,11 +273,11 @@ export function UsersPage() {
                 <label className="block text-xs font-semibold mb-1">
                   {editing ? 'New Password (leave blank to keep)' : 'Password (min 6 chars)'}
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
+                  showLockIcon={false}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 pr-10 py-2"
                 />
               </div>
               <div>

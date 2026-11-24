@@ -21,9 +21,12 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
   const dateFilter = dateConditions.length > 0 ? `AND ${dateConditions.join(' AND ')}` : '';
   const db = getDb();
 
+  const settlementDateFilter = dateFilter.replace(/s\.sold_at/g, 'ihs.settled_at');
+
   const [
     summaryRes,
     paymentTotalsRes,
+    inHouseSettleTotalsRes,
     dailyRes,
     weeklyRes,
     monthlyRes,
@@ -39,6 +42,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COUNT(*) FILTER (WHERE s.status = 'COMPLETED')::int AS completed_orders,
          COALESCE(SUM(s.subtotal) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS gross_sales,
          COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS gross_revenue,
+         COALESCE(SUM(s.total_amount) FILTER (
+           WHERE s.status = 'COMPLETED'
+             AND NOT EXISTS (SELECT 1 FROM payments ip WHERE ip.sale_id = s.id AND ip.method = 'IN_HOUSE')
+         ), 0)::float AS normal_sales_value,
          COALESCE(SUM(s.discount_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS total_discounts,
          COUNT(*) FILTER (WHERE s.status = 'REFUNDED')::int AS refunded_orders,
          COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'REFUNDED'), 0)::float AS refunded_amount,
@@ -54,10 +61,20 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'MPESA' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS actual_mpesa_collected,
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'CARD' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS other_collections,
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_consumption_value,
-         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'IN_HOUSE' AND p.in_house_settled = FALSE AND s.status != 'REFUNDED'), 0)::float AS in_house_outstanding_value
+         COALESCE(SUM(p.in_house_amount_paid) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_amount_paid,
+         COALESCE(SUM(GREATEST(p.amount - p.in_house_amount_paid, 0)) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_outstanding_value
        FROM payments p
        JOIN sales s ON s.id = p.sale_id
        WHERE 1=1 ${dateFilter}`,
+      params
+    ),
+    db.query(
+      `SELECT
+         COALESCE(SUM(ihs.amount) FILTER (WHERE ihs.settled_method = 'CASH' AND s.status != 'REFUNDED'), 0)::float AS settled_cash,
+         COALESCE(SUM(ihs.amount) FILTER (WHERE ihs.settled_method = 'MPESA' AND s.status != 'REFUNDED'), 0)::float AS settled_mpesa
+       FROM in_house_settlements ihs
+       JOIN sales s ON s.id = ihs.sale_id
+       WHERE 1=1 ${settlementDateFilter}`,
       params
     ),
     db.query(
@@ -167,12 +184,15 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
 
   const rawSummary = summaryRes.rows[0];
   const payTotals = paymentTotalsRes.rows[0];
+  const ihSettleTotals = inHouseSettleTotalsRes.rows[0];
+  const actualCashCollected = Number(
+    (payTotals.actual_cash_collected + ihSettleTotals.settled_cash).toFixed(2)
+  );
+  const actualMpesaCollected = Number(
+    (payTotals.actual_mpesa_collected + ihSettleTotals.settled_mpesa).toFixed(2)
+  );
   const actualMoneyCollected = Number(
-    (
-      payTotals.actual_cash_collected +
-      payTotals.actual_mpesa_collected +
-      payTotals.other_collections
-    ).toFixed(2)
+    (actualCashCollected + actualMpesaCollected + payTotals.other_collections).toFixed(2)
   );
   const completedOrders = Number(rawSummary.completed_orders || 0);
   const netSales = Number(rawSummary.gross_revenue || 0);
@@ -245,12 +265,14 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     summary: {
       ...rawSummary,
       net_sales: netSales,
+      normal_sales_value: Number(rawSummary.normal_sales_value || 0),
       average_transaction_value: avgTx,
-      actual_cash_collected: payTotals.actual_cash_collected,
-      actual_mpesa_collected: payTotals.actual_mpesa_collected,
+      actual_cash_collected: actualCashCollected,
+      actual_mpesa_collected: actualMpesaCollected,
       other_collections: payTotals.other_collections,
       actual_money_collected: actualMoneyCollected,
       in_house_consumption_value: payTotals.in_house_consumption_value,
+      in_house_amount_paid: payTotals.in_house_amount_paid,
       in_house_outstanding_value: payTotals.in_house_outstanding_value,
     },
     dailySales: dailyRes.rows,

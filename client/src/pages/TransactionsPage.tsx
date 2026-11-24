@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle, Printer, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { v4 as uuidv4 } from 'uuid';
+import { CheckCircle, Home, Printer, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
@@ -26,7 +27,43 @@ export function TransactionsPage() {
   const [refundReason, setRefundReason] = useState('');
   const [actionError, setActionError] = useState('');
 
+  // In-House Outstanding Balances & Pay Later
+  const [inHouseRecords, setInHouseRecords] = useState<any[]>([]);
+  const [ihStatusFilter, setIhStatusFilter] = useState('ALL');
+  const [ihPersonFilter, setIhPersonFilter] = useState('');
+  const [ihFrom, setIhFrom] = useState('');
+  const [ihTo, setIhTo] = useState('');
+  const [settleTarget, setSettleTarget] = useState<any | null>(null);
+  const [settleAmount, setSettleAmount] = useState('');
+  const [settleMethod, setSettleMethod] = useState<'CASH' | 'MPESA'>('CASH');
+  const [settleRef, setSettleRef] = useState('');
+  const [settleNotes, setSettleNotes] = useState('');
+  const [settleClientKey, setSettleClientKey] = useState('');
+  const [settling, setSettling] = useState(false);
+  const [settleError, setSettleError] = useState('');
+
   const canManagePayments = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+
+  const loadInHouse = async (
+    status = ihStatusFilter,
+    person = ihPersonFilter,
+    from = ihFrom,
+    to = ihTo
+  ) => {
+    if (!isOnline || !canManagePayments) return;
+    try {
+      const params = new URLSearchParams();
+      if (status && status !== 'ALL') params.set('status', status);
+      if (person.trim()) params.set('person', person.trim());
+      if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+      if (to) params.set('to', new Date(`${to}T23:59:59`).toISOString());
+      const qs = params.toString();
+      const res = await apiRequest<{ records: any[] }>(`/payments/in-house${qs ? `?${qs}` : ''}`);
+      setInHouseRecords(res.records);
+    } catch {
+      // ignore if offline
+    }
+  };
 
   const loadSales = async () => {
     if (!isOnline) {
@@ -43,6 +80,9 @@ export function TransactionsPage() {
       ]);
       setSales(salesRes.sales);
       setUnmatched(unmRes.unmatched.filter((u) => u.status === 'UNMATCHED'));
+      if (canManagePayments) {
+        await loadInHouse();
+      }
     } catch {
       // ignore if offline
     } finally {
@@ -78,19 +118,57 @@ export function TransactionsPage() {
     }
   };
 
+  const openSettleModal = (record: any) => {
+    setSettleError('');
+    setSettleTarget(record);
+    setSettleAmount(String(record.outstanding_balance ?? record.amount ?? ''));
+    setSettleMethod('CASH');
+    setSettleRef('');
+    setSettleNotes('');
+    setSettleClientKey(uuidv4());
+  };
+
   const handleSettleInHouse = async (paymentId: string) => {
-    const method = window.prompt('Settle IN-HOUSE consumption with CASH or MPESA?', 'CASH');
-    if (!method) return;
-    const upper = method.trim().toUpperCase();
-    if (upper !== 'CASH' && upper !== 'MPESA') return;
+    const existing = inHouseRecords.find((r) => r.payment_id === paymentId);
+    if (existing) {
+      openSettleModal(existing);
+      return;
+    }
+    await loadInHouse();
+  };
+
+  const handleSubmitSettleInHouse = async () => {
+    if (!settleTarget || settling) return;
+    setSettleError('');
+    const amt = Number(settleAmount);
+    const outstanding = Number(settleTarget.outstanding_balance ?? 0);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setSettleError('Enter a valid positive settlement amount.');
+      return;
+    }
+    if (amt > outstanding + 0.0001) {
+      setSettleError(`Amount cannot exceed outstanding balance (KSh ${outstanding.toLocaleString()}).`);
+      return;
+    }
+
+    setSettling(true);
     try {
-      await apiRequest(`/payments/${paymentId}/settle-in-house`, {
+      await apiRequest(`/payments/${settleTarget.payment_id}/settle-in-house`, {
         method: 'POST',
-        body: JSON.stringify({ settledMethod: upper }),
+        body: JSON.stringify({
+          settledMethod: settleMethod,
+          amount: amt,
+          transactionReference: settleRef.trim() || undefined,
+          notes: settleNotes.trim() || undefined,
+          clientSettlementId: settleClientKey || undefined,
+        }),
       });
+      setSettleTarget(null);
       await loadSales();
     } catch (err: any) {
-      setActionError(err?.message || 'Settlement failed');
+      setSettleError(err?.message || 'Settlement failed');
+    } finally {
+      setSettling(false);
     }
   };
 
@@ -171,6 +249,135 @@ export function TransactionsPage() {
           </button>
         </div>
       </div>
+
+      {/* In-House Outstanding Payments & Settlement (Admin / Manager) */}
+      {canManagePayments && (
+        <div className="rounded-2xl border border-amber-200 bg-white p-4 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-bold text-sm text-kilifi-chocolate flex items-center gap-1.5">
+                <Home className="h-4 w-4 text-amber-700" />
+                In-House Outstanding Payments
+              </h3>
+              <p className="text-xs text-kilifi-chocolate-soft">
+                Track unpaid and partially paid in-house consumption and record settlements without duplicating sales
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={ihStatusFilter}
+                onChange={(e) => {
+                  setIhStatusFilter(e.target.value);
+                  loadInHouse(e.target.value, ihPersonFilter, ihFrom, ihTo);
+                }}
+                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-2.5 py-1.5"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="UNPAID">Unpaid</option>
+                <option value="PARTIALLY_PAID">Partially Paid</option>
+                <option value="PAID">Paid</option>
+              </select>
+              <input
+                type="text"
+                value={ihPersonFilter}
+                onChange={(e) => setIhPersonFilter(e.target.value)}
+                placeholder="Responsible person..."
+                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-2.5 py-1.5"
+              />
+              <input
+                type="date"
+                value={ihFrom}
+                onChange={(e) => setIhFrom(e.target.value)}
+                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-2 py-1.5"
+              />
+              <input
+                type="date"
+                value={ihTo}
+                onChange={(e) => setIhTo(e.target.value)}
+                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-2 py-1.5"
+              />
+              <button
+                onClick={() => loadInHouse(ihStatusFilter, ihPersonFilter, ihFrom, ihTo)}
+                className="rounded-xl bg-kilifi-pink px-3 py-1.5 font-semibold text-white hover:bg-kilifi-pink-dark"
+              >
+                Filter
+              </button>
+            </div>
+          </div>
+
+          {inHouseRecords.length === 0 ? (
+            <div className="text-xs text-kilifi-chocolate-soft py-2">
+              No in-house consumption records match the selected filters.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-kilifi-cream-border bg-kilifi-cream-warm uppercase text-kilifi-chocolate-soft">
+                  <tr>
+                    <th className="px-3 py-2">Person</th>
+                    <th className="px-3 py-2">Reference</th>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">Items</th>
+                    <th className="px-3 py-2">Original</th>
+                    <th className="px-3 py-2">Paid</th>
+                    <th className="px-3 py-2">Outstanding</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-kilifi-cream-border">
+                  {inHouseRecords.map((r) => (
+                    <tr key={r.payment_id} className="hover:bg-kilifi-cream-warm/40">
+                      <td className="px-3 py-2 font-semibold text-kilifi-chocolate">
+                        {r.in_house_person}
+                      </td>
+                      <td className="px-3 py-2 font-mono">{r.receipt_number}</td>
+                      <td className="px-3 py-2">{new Date(r.sold_at).toLocaleString()}</td>
+                      <td className="px-3 py-2 max-w-[180px] truncate">
+                        {(r.items || [])
+                          .map((i: any) => `${i.quantity}x ${i.product_name_snapshot}`)
+                          .join(', ')}
+                      </td>
+                      <td className="px-3 py-2">KSh {r.original_value.toLocaleString()}</td>
+                      <td className="px-3 py-2 text-emerald-700 font-semibold">
+                        KSh {r.amount_paid.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-2 text-amber-800 font-bold">
+                        KSh {r.outstanding_balance.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            r.in_house_status === 'PAID'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : r.in_house_status === 'PARTIALLY_PAID'
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {r.in_house_status}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        {r.outstanding_balance > 0 ? (
+                          <button
+                            onClick={() => openSettleModal(r)}
+                            className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                          >
+                            Record Payment
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-emerald-700 font-medium">Settled</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Unmatched M-Pesa Payments Queue (Admin / Manager) */}
       {canManagePayments && unmatched.length > 0 && (
@@ -611,6 +818,103 @@ export function TransactionsPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white"
               >
                 Confirm Allocation
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {settleTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-kilifi-chocolate">
+              Record In-House Payment
+            </h3>
+            <div className="rounded-xl bg-kilifi-cream-warm p-3 text-xs space-y-1">
+              <div>
+                Responsible Person: <strong>{settleTarget.in_house_person}</strong>
+              </div>
+              <div>
+                Receipt #: <strong className="font-mono">{settleTarget.receipt_number}</strong>
+              </div>
+              <div>
+                Original: <strong>KSh {settleTarget.original_value.toLocaleString()}</strong> • Paid:{' '}
+                <strong>KSh {settleTarget.amount_paid.toLocaleString()}</strong> • Outstanding:{' '}
+                <strong className="text-amber-800">
+                  KSh {settleTarget.outstanding_balance.toLocaleString()}
+                </strong>
+              </div>
+            </div>
+
+            {settleError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {settleError}
+              </div>
+            )}
+
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold mb-1">
+                  Payment Amount (Full or Partial, max KSh {settleTarget.outstanding_balance})
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  max={settleTarget.outstanding_balance}
+                  step="0.01"
+                  value={settleAmount}
+                  onChange={(e) => setSettleAmount(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Payment Method</label>
+                <select
+                  value={settleMethod}
+                  onChange={(e) => setSettleMethod(e.target.value as 'CASH' | 'MPESA')}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                >
+                  <option value="CASH">CASH</option>
+                  <option value="MPESA">M-Pesa</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">
+                  Transaction Reference (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={settleRef}
+                  onChange={(e) => setSettleRef(e.target.value)}
+                  placeholder="e.g. M-Pesa receipt code"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={settleNotes}
+                  onChange={(e) => setSettleNotes(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setSettleTarget(null)}
+                disabled={settling}
+                className="rounded-xl px-4 py-2 text-sm text-kilifi-chocolate-soft disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSubmitSettleInHouse}
+                disabled={settling}
+                className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {settling ? 'Recording...' : 'Confirm Payment'}
               </button>
             </div>
           </div>

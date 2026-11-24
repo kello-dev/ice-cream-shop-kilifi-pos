@@ -217,12 +217,12 @@ export function ReportsPage() {
           {/* Summary KPIs (Clearly separating actual money collected vs unpaid in-house) */}
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Net Sales</div>
+              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Normal Sales</div>
               <div className="mt-1 text-xl font-bold text-kilifi-chocolate">
-                KSh {data.summary.net_sales.toLocaleString()}
+                KSh {(data.summary.normal_sales_value ?? data.summary.net_sales).toLocaleString()}
               </div>
               <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
-                Gross: KSh {data.summary.gross_sales.toLocaleString()} • Disc: KSh{' '}
+                Total Net: KSh {data.summary.net_sales.toLocaleString()} • Disc: KSh{' '}
                 {data.summary.total_discounts.toLocaleString()}
               </div>
             </div>
@@ -244,7 +244,8 @@ export function ReportsPage() {
                 KSh {data.summary.in_house_consumption_value.toLocaleString()}
               </div>
               <div className="text-[11px] text-amber-800 mt-1">
-                Outstanding: KSh {data.summary.in_house_outstanding_value.toLocaleString()}
+                Paid: KSh {(data.summary.in_house_amount_paid ?? 0).toLocaleString()} • Outstanding: KSh{' '}
+                {data.summary.in_house_outstanding_value.toLocaleString()}
               </div>
             </div>
 

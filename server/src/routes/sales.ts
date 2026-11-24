@@ -25,6 +25,8 @@ const paymentLegSchema = z.object({
   mpesaPhone: z.string().trim().max(24).optional(),
   mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
   inHousePerson: z.string().trim().max(140).optional(),
+  inHouseStatus: z.enum(['PAID', 'UNPAID']).optional(),
+  inHousePaidMethod: z.enum(['CASH', 'MPESA']).optional(),
 });
 
 const createSaleSchema = z.object({
@@ -43,6 +45,8 @@ const createSaleSchema = z.object({
   transactionReference: z.string().trim().max(120).optional(),
   mpesaPhone: z.string().trim().max(24).optional(),
   inHousePerson: z.string().trim().max(140).optional(),
+  inHouseStatus: z.enum(['PAID', 'UNPAID']).optional(),
+  inHousePaidMethod: z.enum(['CASH', 'MPESA']).optional(),
 });
 
 salesRouter.post('/', async (req, res, next) => {

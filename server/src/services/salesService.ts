@@ -25,6 +25,8 @@ export interface PaymentLegInput {
   mpesaPhone?: string;
   mpesaMode?: MpesaMode;
   inHousePerson?: string;
+  inHouseStatus?: 'PAID' | 'UNPAID';
+  inHousePaidMethod?: 'CASH' | 'MPESA';
 }
 
 export interface CreateSaleInput {
@@ -44,6 +46,8 @@ export interface CreateSaleInput {
   transactionReference?: string;
   mpesaPhone?: string;
   inHousePerson?: string;
+  inHouseStatus?: 'PAID' | 'UNPAID';
+  inHousePaidMethod?: 'CASH' | 'MPESA';
   createdOffline?: boolean;
   soldAt?: string;
 }
@@ -94,6 +98,8 @@ export async function processSale(
             mpesaPhone: input.mpesaPhone,
             mpesaMode: input.mpesaMode,
             inHousePerson: input.inHousePerson,
+            inHouseStatus: input.inHouseStatus,
+            inHousePaidMethod: input.inHousePaidMethod,
           },
         ]
       : [];
@@ -455,14 +461,20 @@ export async function processSale(
 
       const isPaybill = leg.method === 'MPESA' && (leg.mpesaMode === 'PAYBILL_MANUAL' || leg.mpesaMode === 'PAYBILL_STK');
       const accountRef = isPaybill ? paybillAccountRef : null;
+      const inHousePaidNow = isInHouse && leg.inHouseStatus === 'PAID';
+      const inHouseStatusVal = isInHouse ? (inHousePaidNow ? 'PAID' : 'UNPAID') : null;
+      const inHouseAmountPaidVal = inHousePaidNow ? leg.amount : 0;
+      const inHouseMethodVal = inHousePaidNow ? (leg.inHousePaidMethod ?? 'CASH') : null;
 
       const paymentStatus = isImmediate ? 'PAID' : 'PENDING';
       const paymentRes = await tx.query(
         `INSERT INTO payments (
           sale_id, method, amount, status, transaction_reference,
           amount_tendered, change_given, mpesa_mode, account_reference, payer_phone,
-          in_house_person, in_house_settled, verified_by, verified_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, $13)
+          in_house_person, in_house_settled, in_house_status, in_house_amount_paid,
+          in_house_settled_at, in_house_settled_method, in_house_settled_by,
+          verified_by, verified_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
         RETURNING *`,
         [
           sale.id,
@@ -476,12 +488,34 @@ export async function processSale(
           accountRef,
           leg.mpesaPhone ?? null,
           isInHouse ? leg.inHousePerson!.trim() : null,
+          inHousePaidNow,
+          inHouseStatusVal,
+          inHouseAmountPaidVal,
+          inHousePaidNow ? new Date() : null,
+          inHouseMethodVal,
+          inHousePaidNow ? actor.id : null,
           isImmediate ? actor.id : null,
           isImmediate ? new Date() : null,
         ]
       );
       const insertedPay = paymentRes.rows[0];
       insertedPayments.push(insertedPay);
+
+      if (inHousePaidNow) {
+        await tx.query(
+          `INSERT INTO in_house_settlements (
+            payment_id, sale_id, amount, settled_method, transaction_reference, received_by
+          ) VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            insertedPay.id,
+            sale.id,
+            leg.amount,
+            inHouseMethodVal,
+            leg.transactionReference ?? null,
+            actor.id,
+          ]
+        );
+      }
 
       if (leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_STK' && leg.mpesaPhone) {
         pendingExternalCalls.push({

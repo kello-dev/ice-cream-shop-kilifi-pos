@@ -24,6 +24,7 @@ import { useSync } from '../context/SyncContext';
 import { enqueueOfflineSale } from '../db/indexedDb';
 import { CartItem, Flavour, OpenOrder, Product, ReceiptData } from '../types';
 import { ReceiptModal } from '../components/ReceiptModal';
+import { PasswordInput } from '../components/PasswordInput';
 
 function ProductThumbnail({ src, alt }: { src?: string | null; alt: string }) {
   const [hasError, setHasError] = useState(false);
@@ -129,6 +130,9 @@ export function PosPage() {
   const [amountTendered, setAmountTendered] = useState<string>('');
   const [mpesaPhone, setMpesaPhone] = useState<string>('');
   const [inHousePerson, setInHousePerson] = useState<string>('');
+  const [inHouseStatus, setInHouseStatus] = useState<'UNPAID' | 'PAID'>('UNPAID');
+  const [inHousePaidMethod, setInHousePaidMethod] = useState<'CASH' | 'MPESA'>('CASH');
+  const [inHouseRef, setInHouseRef] = useState<string>('');
   const [splitCash, setSplitCash] = useState<string>('');
   const [splitPaybill, setSplitPaybill] = useState<string>('');
   const [splitSendMoney, setSplitSendMoney] = useState<string>('');
@@ -279,6 +283,9 @@ export function PosPage() {
     setAmountTendered('');
     setMpesaPhone('');
     setInHousePerson('');
+    setInHouseStatus('UNPAID');
+    setInHousePaidMethod('CASH');
+    setInHouseRef('');
     setSplitCash('');
     setSplitPaybill('');
     setSplitSendMoney('');
@@ -543,6 +550,13 @@ export function PosPage() {
                   amountTendered: singleMethod === 'CASH' ? parsedTendered : undefined,
                   mpesaPhone: singleMethod === 'MPESA' && mpesaPhone ? mpesaPhone : undefined,
                   inHousePerson: singleMethod === 'IN_HOUSE' ? inHousePerson.trim() : undefined,
+                  inHouseStatus: singleMethod === 'IN_HOUSE' ? inHouseStatus : undefined,
+                  inHousePaidMethod:
+                    singleMethod === 'IN_HOUSE' && inHouseStatus === 'PAID' ? inHousePaidMethod : undefined,
+                  transactionReference:
+                    singleMethod === 'IN_HOUSE' && inHouseStatus === 'PAID' && inHouseRef.trim()
+                      ? inHouseRef.trim()
+                      : undefined,
                 }),
           }),
         });
@@ -1014,7 +1028,7 @@ export function PosPage() {
               {paymentMethod === 'IN_HOUSE' && (
                 <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
                   <div className="font-semibold text-kilifi-chocolate">
-                    In-House Consumption (Not Recorded as Cash/M-Pesa)
+                    In-House Consumption (Tracked Separately from Normal Sales)
                   </div>
                   <input
                     type="text"
@@ -1024,6 +1038,49 @@ export function PosPage() {
                     placeholder="Person Responsible Name (Required)"
                     className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
                   />
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setInHouseStatus('UNPAID')}
+                      className={`rounded-lg border px-2.5 py-1.5 font-semibold transition ${
+                        inHouseStatus === 'UNPAID'
+                          ? 'border-amber-600 bg-amber-100 text-amber-900'
+                          : 'border-kilifi-cream-border bg-white text-kilifi-chocolate-soft'
+                      }`}
+                    >
+                      UNPAID (Pay Later)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInHouseStatus('PAID')}
+                      className={`rounded-lg border px-2.5 py-1.5 font-semibold transition ${
+                        inHouseStatus === 'PAID'
+                          ? 'border-emerald-600 bg-emerald-100 text-emerald-900'
+                          : 'border-kilifi-cream-border bg-white text-kilifi-chocolate-soft'
+                      }`}
+                    >
+                      PAID Now
+                    </button>
+                  </div>
+                  {inHouseStatus === 'PAID' && (
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <select
+                        value={inHousePaidMethod}
+                        onChange={(e) => setInHousePaidMethod(e.target.value as 'CASH' | 'MPESA')}
+                        className="rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="CASH">Paid via CASH</option>
+                        <option value="MPESA">Paid via M-Pesa</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={inHouseRef}
+                        onChange={(e) => setInHouseRef(e.target.value)}
+                        placeholder="Ref (optional)"
+                        className="rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1356,12 +1413,12 @@ export function PosPage() {
                     placeholder="Authorizer Username"
                     className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm"
                   />
-                  <input
-                    type="password"
+                  <PasswordInput
+                    showLockIcon={false}
                     value={authPassword}
                     onChange={(e) => setAuthPassword(e.target.value)}
                     placeholder="Authorizer Password"
-                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 pr-10 py-2 text-sm"
                   />
                 </div>
               )}
