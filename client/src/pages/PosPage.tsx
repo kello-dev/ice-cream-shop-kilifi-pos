@@ -3,7 +3,11 @@ import { v4 as uuidv4 } from 'uuid';
 import {
   Banknote,
   CheckCircle2,
+  ClipboardList,
+  Home,
+  IceCream,
   Minus,
+  PauseCircle,
   Plus,
   RefreshCw,
   Search,
@@ -18,16 +22,70 @@ import { apiRequest, getTerminalId } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { enqueueOfflineSale } from '../db/indexedDb';
-import { CartItem, Flavour, Product, ReceiptData } from '../types';
+import { CartItem, Flavour, OpenOrder, Product, ReceiptData } from '../types';
 import { ReceiptModal } from '../components/ReceiptModal';
+
+function ProductThumbnail({ src, alt }: { src?: string | null; alt: string }) {
+  const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
+
+  if (!src || hasError) {
+    return (
+      <div className="mb-3 flex aspect-[4/3] w-full items-center justify-center rounded-xl border border-kilifi-cream-border/60 bg-kilifi-cream/60 text-kilifi-pink/60">
+        <IceCream className="h-9 w-9" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="mb-3 aspect-[4/3] w-full overflow-hidden rounded-xl border border-kilifi-cream-border/60 bg-kilifi-cream/40">
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        onError={() => setHasError(true)}
+        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
+      />
+    </div>
+  );
+}
 
 export function PosPage() {
   const { user } = useAuth();
-  const { isOnline, categories, flavours, products, settings, refreshPending } = useSync();
+  const { isOnline, categories, flavours, products, settings, refreshPending, refreshCatalog } = useSync();
 
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
+  const activeCategories = useMemo(
+    () => categories.filter((c) => c.is_active),
+    [categories]
+  );
+
+  const activeFlavours = useMemo(
+    () => flavours.filter((f) => f.is_active),
+    [flavours]
+  );
+
+  // Requirement 2: No "All Menu" option; default to first category
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
+  useEffect(() => {
+    if (!selectedCategoryId && activeCategories.length > 0) {
+      setSelectedCategoryId(activeCategories[0].id);
+    }
+  }, [activeCategories, selectedCategoryId]);
+
   const [search, setSearch] = useState('');
   const [cart, setCart] = useState<CartItem[]>([]);
+
+  // Requirement 4: Multiple Open Orders / Order Queue
+  const [openOrders, setOpenOrders] = useState<OpenOrder[]>([]);
+  const [showOrderQueue, setShowOrderQueue] = useState(false);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [activeOrderVersion, setActiveOrderVersion] = useState<number | undefined>(undefined);
+  const [activeOrderRef, setActiveOrderRef] = useState<string | null>(null);
+  const [customerLabel, setCustomerLabel] = useState('');
+  const [orderSaving, setOrderSaving] = useState(false);
 
   // Milkshake / flavour picker modal state
   const [flavourPickerProduct, setFlavourPickerProduct] = useState<Product | null>(null);
@@ -44,7 +102,9 @@ export function PosPage() {
   const [pendingDiscountReason, setPendingDiscountReason] = useState('');
 
   // Payment state
-  const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'PAYBILL' | 'SEND_MONEY' | 'SPLIT'>('CASH');
+  const [paymentMethod, setPaymentMethod] = useState<
+    'CASH' | 'PAYBILL' | 'SEND_MONEY' | 'IN_HOUSE' | 'SPLIT'
+  >('CASH');
   const [paybillMode, setPaybillMode] = useState<'PAYBILL_MANUAL' | 'PAYBILL_STK'>('PAYBILL_MANUAL');
   const [mpesaConfig, setMpesaConfig] = useState<{
     paybillNumber: string | null;
@@ -68,12 +128,23 @@ export function PosPage() {
   } | null>(null);
   const [amountTendered, setAmountTendered] = useState<string>('');
   const [mpesaPhone, setMpesaPhone] = useState<string>('');
+  const [inHousePerson, setInHousePerson] = useState<string>('');
   const [splitCash, setSplitCash] = useState<string>('');
   const [splitPaybill, setSplitPaybill] = useState<string>('');
   const [splitSendMoney, setSplitSendMoney] = useState<string>('');
   const [processing, setProcessing] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+
+  const loadOpenOrders = async () => {
+    if (!isOnline) return;
+    try {
+      const res = await apiRequest<{ orders: OpenOrder[] }>('/orders');
+      setOpenOrders(res.orders);
+    } catch {
+      // ignore offline
+    }
+  };
 
   useEffect(() => {
     if (!isOnline) return;
@@ -85,6 +156,7 @@ export function PosPage() {
     }>('/payments/mpesa/config')
       .then(setMpesaConfig)
       .catch(() => {});
+    loadOpenOrders();
   }, [isOnline]);
 
   const refreshMpesaStatus = async (saleId: string) => {
@@ -129,20 +201,10 @@ export function PosPage() {
     return () => clearInterval(timer);
   }, [pendingMpesaSale, isOnline]);
 
-  const activeCategories = useMemo(
-    () => categories.filter((c) => c.is_active),
-    [categories]
-  );
-
-  const activeFlavours = useMemo(
-    () => flavours.filter((f) => f.is_active),
-    [flavours]
-  );
-
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
       if (!p.is_active) return false;
-      if (selectedCategoryId !== 'ALL' && p.category_id !== selectedCategoryId) return false;
+      if (selectedCategoryId && p.category_id !== selectedCategoryId) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
         return (
@@ -155,6 +217,8 @@ export function PosPage() {
   }, [products, selectedCategoryId, search]);
 
   const addToCart = (product: Product, hasToppings: boolean, chosenFlavour?: Flavour) => {
+    const isInStock = product.in_stock ?? product.stock_units > 0;
+    if (!isInStock) return;
     const flavourId = chosenFlavour?.id ?? product.flavour_id ?? null;
     const flavourName = chosenFlavour?.name ?? product.flavour_name ?? null;
     const unitPrice =
@@ -186,6 +250,8 @@ export function PosPage() {
   };
 
   const handleProductClick = (product: Product, hasToppings: boolean) => {
+    const isInStock = product.in_stock ?? product.stock_units > 0;
+    if (!isInStock) return;
     if (product.requires_flavour && !product.flavour_id) {
       setFlavourPickerProduct(product);
       return;
@@ -199,6 +265,94 @@ export function PosPage() {
         .map((i) => (i.key === key ? { ...i, quantity: i.quantity + delta } : i))
         .filter((i) => i.quantity > 0)
     );
+  };
+
+  const resetActiveCart = () => {
+    setCart([]);
+    setDiscountAmount(0);
+    setDiscountReason('');
+    setDiscountAuthorizedBy(null);
+    setActiveOrderId(null);
+    setActiveOrderVersion(undefined);
+    setActiveOrderRef(null);
+    setCustomerLabel('');
+    setAmountTendered('');
+    setMpesaPhone('');
+    setInHousePerson('');
+    setSplitCash('');
+    setSplitPaybill('');
+    setSplitSendMoney('');
+    setCheckoutError('');
+  };
+
+  const handleHoldOrder = async () => {
+    if (cart.length === 0 || !isOnline) return;
+    setOrderSaving(true);
+    setCheckoutError('');
+    try {
+      if (activeOrderId) {
+        await apiRequest(`/orders/${activeOrderId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            customerLabel: customerLabel || null,
+            status: 'HELD',
+            items: cart,
+            discountAmount,
+            discountReason: discountReason || null,
+            discountAuthorizedBy,
+            expectedVersion: activeOrderVersion,
+          }),
+        });
+      } else {
+        await apiRequest('/orders', {
+          method: 'POST',
+          body: JSON.stringify({
+            customerLabel: customerLabel || undefined,
+            terminalId: getTerminalId(),
+            status: 'HELD',
+            items: cart,
+            discountAmount,
+            discountReason: discountReason || undefined,
+            discountAuthorizedBy,
+          }),
+        });
+      }
+      resetActiveCart();
+      await loadOpenOrders();
+      setShowOrderQueue(true);
+    } catch (err: any) {
+      setCheckoutError(err?.message || 'Failed to hold order');
+    } finally {
+      setOrderSaving(false);
+    }
+  };
+
+  const handleResumeOrder = (ord: OpenOrder) => {
+    setCart(ord.items);
+    setDiscountAmount(ord.discount_amount || 0);
+    setDiscountReason(ord.discount_reason || '');
+    setDiscountAuthorizedBy(ord.discount_authorized_by || null);
+    setActiveOrderId(ord.id);
+    setActiveOrderVersion(ord.version);
+    setActiveOrderRef(ord.order_reference);
+    setCustomerLabel(ord.customer_label || '');
+    setShowOrderQueue(false);
+    setCheckoutError('');
+  };
+
+  const handleCancelOpenOrder = async (ord: OpenOrder) => {
+    const reason = window.prompt(`Reason for cancelling ${ord.order_reference}:`);
+    if (!reason || reason.trim().length < 3) return;
+    try {
+      await apiRequest(`/orders/${ord.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      });
+      if (activeOrderId === ord.id) resetActiveCart();
+      await loadOpenOrders();
+    } catch (err: any) {
+      setCheckoutError(err?.message || 'Unable to cancel order');
+    }
   };
 
   const subtotal = useMemo(
@@ -284,8 +438,12 @@ export function PosPage() {
       setCheckoutError('Cash tendered cannot be less than total amount.');
       return;
     }
+    if (paymentMethod === 'IN_HOUSE' && !inHousePerson.trim()) {
+      setCheckoutError('Please enter the name of the person responsible for IN-HOUSE consumption.');
+      return;
+    }
     if (!isOnline && paymentMethod !== 'CASH') {
-      setCheckoutError('M-Pesa and Card payments require an online connection for verification. Use Cash offline.');
+      setCheckoutError('M-Pesa and In-House sales require an online connection. Use Cash offline.');
       return;
     }
 
@@ -350,6 +508,13 @@ export function PosPage() {
             ? 'SEND_MONEY'
             : undefined;
 
+        const singleMethod =
+          paymentMethod === 'CASH'
+            ? 'CASH'
+            : paymentMethod === 'IN_HOUSE'
+            ? 'IN_HOUSE'
+            : 'MPESA';
+
         const res = await apiRequest<{
           sale: any;
           items: any[];
@@ -359,6 +524,7 @@ export function PosPage() {
           body: JSON.stringify({
             clientTxId,
             receiptNumber,
+            openOrderId: activeOrderId || undefined,
             terminalId,
             items: cart.map((i) => ({
               productId: i.productId,
@@ -372,10 +538,11 @@ export function PosPage() {
             ...(splitLegs
               ? { payments: splitLegs }
               : {
-                  paymentMethod: paymentMethod === 'CASH' ? 'CASH' : 'MPESA',
+                  paymentMethod: singleMethod,
                   mpesaMode: singleMpesaMode,
-                  amountTendered: paymentMethod === 'CASH' ? parsedTendered : undefined,
-                  mpesaPhone: paymentMethod !== 'CASH' && mpesaPhone ? mpesaPhone : undefined,
+                  amountTendered: singleMethod === 'CASH' ? parsedTendered : undefined,
+                  mpesaPhone: singleMethod === 'MPESA' && mpesaPhone ? mpesaPhone : undefined,
+                  inHousePerson: singleMethod === 'IN_HOUSE' ? inHousePerson.trim() : undefined,
                 }),
           }),
         });
@@ -414,6 +581,7 @@ export function PosPage() {
           totalAmount: Number(res.sale.total_amount),
           paymentMethod: res.payments.length > 1 ? res.payments.map((p) => p.method).join(' + ') : pay.method,
           paymentStatus: allPaid ? 'PAID' : 'PENDING',
+          inHousePerson: pay.in_house_person ?? null,
           payments: res.payments.map((p) => ({
             method: p.method,
             amount: Number(p.amount),
@@ -424,6 +592,9 @@ export function PosPage() {
           amountTendered: pay.amount_tendered !== null ? Number(pay.amount_tendered) : null,
           changeGiven: pay.change_given !== null ? Number(pay.change_given) : null,
         });
+
+        await loadOpenOrders();
+        await refreshCatalog();
       } else {
         // Offline Cash Sale -> IndexedDB
         const soldAt = new Date().toISOString();
@@ -481,16 +652,7 @@ export function PosPage() {
         });
       }
 
-      // Reset cart
-      setCart([]);
-      setDiscountAmount(0);
-      setDiscountReason('');
-      setDiscountAuthorizedBy(null);
-      setAmountTendered('');
-      setMpesaPhone('');
-      setSplitCash('');
-      setSplitPaybill('');
-      setSplitSendMoney('');
+      resetActiveCart();
     } catch (err: any) {
       setCheckoutError(err?.message || 'Checkout failed');
     } finally {
@@ -499,485 +661,603 @@ export function PosPage() {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left: Menu & Flavour Selection */}
-      <div className="lg:col-span-8 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-2">
-            <button
-              onClick={() => setSelectedCategoryId('ALL')}
-              className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
-                selectedCategoryId === 'ALL'
-                  ? 'bg-kilifi-pink text-white shadow-sm'
-                  : 'bg-white border border-kilifi-cream-border text-kilifi-chocolate hover:bg-kilifi-pink-light/50'
-              }`}
-            >
-              All Menu
-            </button>
-            {activeCategories.map((cat) => (
-              <button
-                key={cat.id}
-                onClick={() => setSelectedCategoryId(cat.id)}
-                className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
-                  selectedCategoryId === cat.id
-                    ? 'bg-kilifi-pink text-white shadow-sm'
-                    : 'bg-white border border-kilifi-cream-border text-kilifi-chocolate hover:bg-kilifi-pink-light/50'
-                }`}
-              >
-                {cat.name}
-              </button>
-            ))}
-          </div>
-
-          <div className="relative w-full sm:w-64">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search flavour or item..."
-              className="w-full rounded-xl border border-kilifi-cream-border bg-white pl-9 pr-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
-            />
-          </div>
+    <div className="space-y-4">
+      {/* Open Orders Queue Toggle Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-kilifi-cream-border bg-white px-4 py-2.5 shadow-sm">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowOrderQueue((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+              showOrderQueue
+                ? 'bg-kilifi-pink text-white'
+                : 'bg-kilifi-cream-warm text-kilifi-chocolate hover:bg-kilifi-pink-light'
+            }`}
+          >
+            <ClipboardList className="h-4 w-4" />
+            Open Orders ({openOrders.length})
+          </button>
+          {activeOrderRef && (
+            <span className="rounded-full bg-kilifi-pink-light px-3 py-1 text-xs font-semibold text-kilifi-pink">
+              Editing: {activeOrderRef} {customerLabel ? `(${customerLabel})` : ''}
+            </span>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
-          {filteredProducts.map((product) => (
-            <div
-              key={product.id}
-              className="flex flex-col justify-between rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm hover:border-kilifi-pink/50 transition"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <span className="inline-block rounded-full bg-kilifi-pink-light px-2.5 py-0.5 text-[11px] font-semibold text-kilifi-pink">
-                    {product.category_name}
-                  </span>
-                  <span className="text-[11px] text-kilifi-chocolate-soft">
-                    Stock: {product.stock_units}
-                  </span>
-                </div>
-                <h3 className="mt-2 font-semibold text-base text-kilifi-chocolate">
-                  {product.name}
-                </h3>
-                {product.requires_flavour && !product.flavour_id && (
-                  <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
-                    Choose from {activeFlavours.length} menu flavours
-                  </p>
-                )}
-              </div>
-
-              <div className="mt-4 flex flex-wrap gap-2">
-                {product.has_toppings_option && product.toppings_price !== null ? (
-                  <>
-                    <button
-                      onClick={() => handleProductClick(product, false)}
-                      className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition"
-                    >
-                      Plain • KSh {product.base_price}
-                    </button>
-                    <button
-                      onClick={() => handleProductClick(product, true)}
-                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Toppings • KSh {product.toppings_price}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    onClick={() => handleProductClick(product, false)}
-                    className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition"
-                  >
-                    Add • KSh {product.base_price.toLocaleString()}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={customerLabel}
+            onChange={(e) => setCustomerLabel(e.target.value)}
+            placeholder="Customer label (e.g. Table 2 / Ali)"
+            className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-3 py-1.5 text-xs focus:border-kilifi-pink focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={cart.length === 0 || !isOnline || orderSaving}
+            onClick={handleHoldOrder}
+            className="inline-flex items-center gap-1 rounded-xl border border-kilifi-pink bg-white px-3 py-1.5 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink-light disabled:opacity-40"
+          >
+            <PauseCircle className="h-3.5 w-3.5" />
+            {orderSaving ? 'Saving...' : activeOrderId ? 'Update Held Order' : 'Hold / Save Order'}
+          </button>
+          <button
+            type="button"
+            onClick={resetActiveCart}
+            className="rounded-xl border border-kilifi-cream-border px-3 py-1.5 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
+          >
+            New Order
+          </button>
         </div>
       </div>
 
-      {/* Right: Cart & Checkout */}
-      <div className="lg:col-span-4">
-        <div className="sticky top-20 rounded-3xl border border-kilifi-cream-border bg-white p-5 shadow-md space-y-4">
-          <div className="flex items-center justify-between border-b border-kilifi-cream-border pb-3">
-            <div className="flex items-center gap-2">
-              <ShoppingCart className="h-5 w-5 text-kilifi-pink" />
-              <h2 className="font-bold text-lg text-kilifi-chocolate">Current Order</h2>
-            </div>
-            {cart.length > 0 && (
-              <button
-                onClick={() => setCart([])}
-                className="text-xs font-medium text-red-600 hover:underline"
-              >
-                Clear
-              </button>
-            )}
+      {/* Open Orders Queue Drawer */}
+      {showOrderQueue && (
+        <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="font-bold text-sm text-kilifi-chocolate">
+              Active Open & Held Orders Queue
+            </h3>
+            <button
+              onClick={loadOpenOrders}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-kilifi-pink hover:underline"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Refresh
+            </button>
           </div>
-
-          {cart.length === 0 ? (
-            <div className="py-10 text-center text-sm text-kilifi-chocolate-soft">
-              Select scoops, sundaes, sorbets, or milkshakes to begin checkout.
-            </div>
+          {openOrders.length === 0 ? (
+            <p className="text-xs text-kilifi-chocolate-soft">No open or held orders in queue.</p>
           ) : (
-            <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
-              {cart.map((item) => (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {openOrders.map((ord) => (
                 <div
-                  key={item.key}
-                  className="flex items-center justify-between gap-2 rounded-xl bg-kilifi-cream-warm p-2.5"
+                  key={ord.id}
+                  className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-3 text-xs space-y-2"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-semibold text-sm text-kilifi-chocolate truncate">
-                      {item.productName}
-                      {item.flavourName && item.flavourName !== item.productName
-                        ? ` (${item.flavourName})`
-                        : ''}
-                    </div>
-                    <div className="text-xs text-kilifi-chocolate-soft">
-                      KSh {item.unitPrice.toLocaleString()}
-                      {item.hasToppings ? ' • With Toppings' : ''}
-                    </div>
+                  <div className="flex justify-between items-start font-bold">
+                    <span>{ord.order_reference}</span>
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-800">
+                      {ord.status}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  {ord.customer_label && (
+                    <div className="font-semibold text-kilifi-pink">{ord.customer_label}</div>
+                  )}
+                  <div className="text-kilifi-chocolate-soft">
+                    {ord.items.reduce((s, i) => s + i.quantity, 0)} item(s) •{' '}
+                    <strong>KSh {ord.total_amount.toLocaleString()}</strong>
+                  </div>
+                  <div className="text-[11px] text-kilifi-chocolate-soft">
+                    {new Date(ord.created_at).toLocaleTimeString()} • {ord.cashier_name}
+                  </div>
+                  <div className="flex gap-2 pt-1">
                     <button
-                      onClick={() => updateQty(item.key, -1)}
-                      className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
+                      onClick={() => handleResumeOrder(ord)}
+                      className="flex-1 rounded-lg bg-kilifi-pink py-1.5 font-semibold text-white hover:bg-kilifi-pink-dark"
                     >
-                      <Minus className="h-3.5 w-3.5" />
+                      Resume
                     </button>
-                    <span className="w-6 text-center text-sm font-bold">{item.quantity}</span>
-                    <button
-                      onClick={() => updateQty(item.key, 1)}
-                      className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      onClick={() => updateQty(item.key, -item.quantity)}
-                      className="ml-1 text-kilifi-chocolate-soft hover:text-red-600"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    {(user?.role === 'ADMIN' || user?.role === 'MANAGER') && (
+                      <button
+                        onClick={() => handleCancelOpenOrder(ord)}
+                        className="rounded-lg border border-red-200 px-2 py-1.5 font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        Cancel
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
           )}
+        </div>
+      )}
 
-          {/* Totals & Discount */}
-          <div className="border-t border-kilifi-cream-border pt-3 space-y-1.5 text-sm">
-            <div className="flex justify-between">
-              <span className="text-kilifi-chocolate-soft">Subtotal</span>
-              <span className="font-semibold">KSh {subtotal.toLocaleString()}</span>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left: Menu & Flavour Selection (Requirement 2: Categories only, no All Menu) */}
+        <div className="lg:col-span-8 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-2">
+              {activeCategories.map((cat) => (
+                <button
+                  key={cat.id}
+                  onClick={() => setSelectedCategoryId(cat.id)}
+                  className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
+                    selectedCategoryId === cat.id
+                      ? 'bg-kilifi-pink text-white shadow-sm'
+                      : 'bg-white border border-kilifi-cream-border text-kilifi-chocolate hover:bg-kilifi-pink-light/50'
+                  }`}
+                >
+                  {cat.name}
+                </button>
+              ))}
             </div>
-            <div className="flex items-center justify-between">
-              <button
-                type="button"
-                onClick={handleOpenDiscountModal}
-                disabled={cart.length === 0}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-kilifi-pink hover:underline disabled:opacity-40"
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                {discountAmount > 0 ? 'Edit Discount' : 'Apply Admin Discount'}
-              </button>
-              <span className="font-semibold text-kilifi-pink">
-                - KSh {discountAmount.toLocaleString()}
-              </span>
-            </div>
-            {taxAmount > 0 && (
-              <div className="flex justify-between text-xs text-kilifi-chocolate-soft">
-                <span>
-                  {settings.tax_config.label} ({taxRate}%{settings.tax_config.inclusive ? ' incl.' : ''})
-                </span>
-                <span>KSh {taxAmount.toLocaleString()}</span>
-              </div>
-            )}
-            <div className="flex justify-between text-lg font-bold text-kilifi-chocolate pt-2 border-t border-kilifi-cream-border">
-              <span>Total</span>
-              <span>KSh {totalAmount.toLocaleString()}</span>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search flavour or item..."
+                className="w-full rounded-xl border border-kilifi-cream-border bg-white pl-9 pr-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
+              />
             </div>
           </div>
 
-          {/* Payment Method */}
-          <div className="space-y-3">
-            <div className="grid grid-cols-4 gap-1.5">
-              {[
-                { id: 'CASH' as const, label: 'Cash', icon: Banknote },
-                { id: 'PAYBILL' as const, label: 'Paybill', icon: Smartphone },
-                { id: 'SEND_MONEY' as const, label: 'Send Money', icon: Send },
-                { id: 'SPLIT' as const, label: 'Split', icon: Sparkles },
-              ].map((m) => {
-                const Icon = m.icon;
-                const disabledOffline = !isOnline && m.id !== 'CASH';
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    disabled={disabledOffline}
-                    onClick={() => setPaymentMethod(m.id)}
-                    className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-semibold transition ${
-                      paymentMethod === m.id
-                        ? 'border-kilifi-pink bg-kilifi-pink-light text-kilifi-pink'
-                        : 'border-kilifi-cream-border bg-kilifi-cream text-kilifi-chocolate hover:bg-kilifi-cream-warm'
-                    } disabled:opacity-40`}
-                  >
-                    <Icon className="h-4 w-4" />
-                    {m.label}
-                  </button>
-                );
-              })}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
+            {filteredProducts.map((product) => {
+              const isInStock = product.in_stock ?? product.stock_units > 0;
+              return (
+                <div
+                  key={product.id}
+                  className={`group flex flex-col justify-between rounded-2xl border p-4 shadow-sm transition ${
+                    isInStock
+                      ? 'border-kilifi-cream-border bg-white hover:border-kilifi-pink/50'
+                      : 'border-red-200 bg-red-50/40 opacity-75'
+                  }`}
+                >
+                  <div>
+                    <ProductThumbnail src={product.image_url} alt={product.name} />
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="inline-block rounded-full bg-kilifi-pink-light px-2.5 py-0.5 text-[11px] font-semibold text-kilifi-pink">
+                        {product.category_name}
+                      </span>
+                      {/* Requirement 1: Binary IN STOCK / OUT OF STOCK only (no numerical qty) */}
+                      <span
+                        className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                          isInStock
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-red-100 text-red-700'
+                        }`}
+                      >
+                        {isInStock ? 'IN STOCK' : 'OUT OF STOCK'}
+                      </span>
+                    </div>
+                    <h3 className="mt-2 font-semibold text-base text-kilifi-chocolate">
+                      {product.name}
+                    </h3>
+                    {product.requires_flavour && !product.flavour_id && (
+                      <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+                        Choose from {activeFlavours.length} menu flavours
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {product.has_toppings_option && product.toppings_price !== null ? (
+                      <>
+                        <button
+                          disabled={!isInStock}
+                          onClick={() => handleProductClick(product, false)}
+                          className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          Plain • KSh {product.base_price}
+                        </button>
+                        <button
+                          disabled={!isInStock}
+                          onClick={() => handleProductClick(product, true)}
+                          className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Toppings • KSh {product.toppings_price}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        disabled={!isInStock}
+                        onClick={() => handleProductClick(product, false)}
+                        className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {isInStock ? `Add • KSh ${product.base_price.toLocaleString()}` : 'Unavailable'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right: Cart & Checkout */}
+        <div className="lg:col-span-4">
+          <div className="sticky top-20 rounded-3xl border border-kilifi-cream-border bg-white p-5 shadow-md space-y-4">
+            <div className="flex items-center justify-between border-b border-kilifi-cream-border pb-3">
+              <div className="flex items-center gap-2">
+                <ShoppingCart className="h-5 w-5 text-kilifi-pink" />
+                <h2 className="font-bold text-lg text-kilifi-chocolate">Current Order</h2>
+              </div>
+              {cart.length > 0 && (
+                <button
+                  onClick={() => setCart([])}
+                  className="text-xs font-medium text-red-600 hover:underline"
+                >
+                  Clear
+                </button>
+              )}
             </div>
 
-            {paymentMethod === 'SPLIT' && (
-              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                <div className="font-semibold text-kilifi-chocolate">
-                  Split Payment Allocation (Total Due: KSh {totalAmount.toLocaleString()})
+            {cart.length === 0 ? (
+              <div className="py-10 text-center text-sm text-kilifi-chocolate-soft">
+                Select scoops, sundaes, sorbets, or milkshakes to begin checkout.
+              </div>
+            ) : (
+              <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
+                {cart.map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 rounded-xl bg-kilifi-cream-warm p-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-sm text-kilifi-chocolate truncate">
+                        {item.productName}
+                        {item.flavourName && item.flavourName !== item.productName
+                          ? ` (${item.flavourName})`
+                          : ''}
+                      </div>
+                      <div className="text-xs text-kilifi-chocolate-soft">
+                        KSh {item.unitPrice.toLocaleString()}
+                        {item.hasToppings ? ' • With Toppings' : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => updateQty(item.key, -1)}
+                        className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="w-6 text-center text-sm font-bold">{item.quantity}</span>
+                      <button
+                        onClick={() => updateQty(item.key, 1)}
+                        className="rounded-lg bg-white p-1 border border-kilifi-cream-border hover:bg-kilifi-pink-light"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => updateQty(item.key, -item.quantity)}
+                        className="ml-1 text-kilifi-chocolate-soft hover:text-red-600"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Totals & Discount */}
+            <div className="border-t border-kilifi-cream-border pt-3 space-y-1.5 text-sm">
+              <div className="flex justify-between">
+                <span className="text-kilifi-chocolate-soft">Subtotal</span>
+                <span className="font-semibold">KSh {subtotal.toLocaleString()}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={handleOpenDiscountModal}
+                  disabled={cart.length === 0}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-kilifi-pink hover:underline disabled:opacity-40"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {discountAmount > 0 ? 'Edit Discount' : 'Apply Admin Discount'}
+                </button>
+                <span className="font-semibold text-kilifi-pink">
+                  - KSh {discountAmount.toLocaleString()}
+                </span>
+              </div>
+              {taxAmount > 0 && (
+                <div className="flex justify-between text-xs text-kilifi-chocolate-soft">
+                  <span>
+                    {settings.tax_config.label} ({taxRate}%{settings.tax_config.inclusive ? ' incl.' : ''})
+                  </span>
+                  <span>KSh {taxAmount.toLocaleString()}</span>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label className="block text-[11px] mb-0.5">Cash</label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={splitCash}
-                      onChange={(e) => setSplitCash(e.target.value)}
-                      placeholder="0"
-                      className="w-full rounded-lg border bg-white px-2 py-1.5"
-                    />
+              )}
+              <div className="flex justify-between text-lg font-bold text-kilifi-chocolate pt-2 border-t border-kilifi-cream-border">
+                <span>Total</span>
+                <span>KSh {totalAmount.toLocaleString()}</span>
+              </div>
+            </div>
+
+            {/* Payment Method */}
+            <div className="space-y-3">
+              <div className="grid grid-cols-5 gap-1">
+                {[
+                  { id: 'CASH' as const, label: 'Cash', icon: Banknote },
+                  { id: 'PAYBILL' as const, label: 'Paybill', icon: Smartphone },
+                  { id: 'SEND_MONEY' as const, label: 'Send', icon: Send },
+                  { id: 'IN_HOUSE' as const, label: 'In-House', icon: Home },
+                  { id: 'SPLIT' as const, label: 'Split', icon: Sparkles },
+                ].map((m) => {
+                  const Icon = m.icon;
+                  const disabledOffline = !isOnline && m.id !== 'CASH';
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={disabledOffline}
+                      onClick={() => setPaymentMethod(m.id)}
+                      className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[10px] font-semibold transition ${
+                        paymentMethod === m.id
+                          ? 'border-kilifi-pink bg-kilifi-pink-light text-kilifi-pink'
+                          : 'border-kilifi-cream-border bg-kilifi-cream text-kilifi-chocolate hover:bg-kilifi-cream-warm'
+                      } disabled:opacity-40`}
+                    >
+                      <Icon className="h-4 w-4" />
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {paymentMethod === 'IN_HOUSE' && (
+                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                  <div className="font-semibold text-kilifi-chocolate">
+                    In-House Consumption (Not Recorded as Cash/M-Pesa)
                   </div>
-                  <div>
-                    <label className="block text-[11px] mb-0.5">Paybill</label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={splitPaybill}
-                      onChange={(e) => setSplitPaybill(e.target.value)}
-                      placeholder="0"
-                      className="w-full rounded-lg border bg-white px-2 py-1.5"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] mb-0.5">Send Money</label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={splitSendMoney}
-                      onChange={(e) => setSplitSendMoney(e.target.value)}
-                      placeholder="0"
-                      className="w-full rounded-lg border bg-white px-2 py-1.5"
-                    />
-                  </div>
-                </div>
-                {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
                   <input
-                    type="tel"
-                    value={mpesaPhone}
-                    onChange={(e) => setMpesaPhone(e.target.value)}
-                    placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
-                    className="w-full rounded-lg border bg-white px-2 py-1.5"
+                    type="text"
+                    required
+                    value={inHousePerson}
+                    onChange={(e) => setInHousePerson(e.target.value)}
+                    placeholder="Person Responsible Name (Required)"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
                   />
-                )}
-              </div>
-            )}
-
-            {paymentMethod === 'CASH' && (
-              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3">
-                <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
-                  Cash Tendered (KSh)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={amountTendered}
-                  onChange={(e) => setAmountTendered(e.target.value)}
-                  placeholder={String(totalAmount)}
-                  className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-semibold focus:border-kilifi-pink focus:outline-none"
-                />
-                <div className="flex justify-between text-xs font-semibold">
-                  <span>Change Due:</span>
-                  <span className="text-emerald-700">KSh {changeDue.toLocaleString()}</span>
                 </div>
-              </div>
-            )}
+              )}
 
-            {paymentMethod === 'PAYBILL' && (
-              <div className="space-y-3 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                <div className="font-semibold text-kilifi-chocolate">M-Pesa Paybill</div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setPaybillMode('PAYBILL_MANUAL')}
-                    className={`rounded-lg py-2 px-2 font-semibold border transition ${
-                      paybillMode === 'PAYBILL_MANUAL'
-                        ? 'bg-kilifi-pink text-white border-kilifi-pink'
-                        : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
-                    }`}
-                  >
-                    Manual Paybill
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPaybillMode('PAYBILL_STK')}
-                    className={`rounded-lg py-2 px-2 font-semibold border transition ${
-                      paybillMode === 'PAYBILL_STK'
-                        ? 'bg-kilifi-pink text-white border-kilifi-pink'
-                        : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
-                    }`}
-                  >
-                    Paybill STK Push
-                  </button>
+              {paymentMethod === 'SPLIT' && (
+                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                  <div className="font-semibold text-kilifi-chocolate">
+                    Split Payment Allocation (Total Due: KSh {totalAmount.toLocaleString()})
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[11px] mb-0.5">Cash</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={splitCash}
+                        onChange={(e) => setSplitCash(e.target.value)}
+                        placeholder="0"
+                        className="w-full rounded-lg border bg-white px-2 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] mb-0.5">Paybill</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={splitPaybill}
+                        onChange={(e) => setSplitPaybill(e.target.value)}
+                        placeholder="0"
+                        className="w-full rounded-lg border bg-white px-2 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] mb-0.5">Send Money</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={splitSendMoney}
+                        onChange={(e) => setSplitSendMoney(e.target.value)}
+                        placeholder="0"
+                        className="w-full rounded-lg border bg-white px-2 py-1.5"
+                      />
+                    </div>
+                  </div>
+                  {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
+                    <input
+                      type="tel"
+                      value={mpesaPhone}
+                      onChange={(e) => setMpesaPhone(e.target.value)}
+                      placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
+                      className="w-full rounded-lg border bg-white px-2 py-1.5"
+                    />
+                  )}
                 </div>
+              )}
 
-                {paybillMode === 'PAYBILL_MANUAL' ? (
-                  <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1.5">
+              {paymentMethod === 'CASH' && (
+                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3">
+                  <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
+                    Cash Tendered (KSh)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={amountTendered}
+                    onChange={(e) => setAmountTendered(e.target.value)}
+                    placeholder={String(totalAmount)}
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-semibold focus:border-kilifi-pink focus:outline-none"
+                  />
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span>Change Due:</span>
+                    <span className="text-emerald-700">KSh {changeDue.toLocaleString()}</span>
+                  </div>
+                </div>
+              )}
+
+              {paymentMethod === 'PAYBILL' && (
+                <div className="space-y-3 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                  <div className="font-semibold text-kilifi-chocolate">M-Pesa Paybill</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPaybillMode('PAYBILL_MANUAL')}
+                      className={`rounded-lg py-2 px-2 font-semibold border transition ${
+                        paybillMode === 'PAYBILL_MANUAL'
+                          ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                          : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
+                      }`}
+                    >
+                      Manual Paybill
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPaybillMode('PAYBILL_STK')}
+                      className={`rounded-lg py-2 px-2 font-semibold border transition ${
+                        paybillMode === 'PAYBILL_STK'
+                          ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                          : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
+                      }`}
+                    >
+                      Paybill STK Push
+                    </button>
+                  </div>
+
+                  {paybillMode === 'PAYBILL_MANUAL' ? (
+                    <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-kilifi-chocolate-soft">Paybill Number:</span>
+                        <span className="font-bold text-sm text-kilifi-pink">
+                          {mpesaConfig.paybillNumber || 'Not Configured'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
+                        <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
+                      </div>
+                      <input
+                        type="tel"
+                        value={mpesaPhone}
+                        onChange={(e) => setMpesaPhone(e.target.value)}
+                        placeholder="Customer Phone (Optional, aids matching)"
+                        className="w-full rounded-lg border border-kilifi-cream-border px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-kilifi-chocolate-soft">
+                        Customer M-Pesa Phone (07XXXXXXXX / 2547XXXXXXXX)
+                      </label>
+                      <input
+                        type="tel"
+                        value={mpesaPhone}
+                        onChange={(e) => setMpesaPhone(e.target.value)}
+                        placeholder="0712345678"
+                        className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {paymentMethod === 'SEND_MONEY' && (
+                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                  <div className="font-semibold text-kilifi-chocolate">Direct M-Pesa Send Money</div>
+                  <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1">
                     <div className="flex justify-between">
-                      <span className="text-kilifi-chocolate-soft">Paybill Number:</span>
+                      <span className="text-kilifi-chocolate-soft">Receiving Phone:</span>
                       <span className="font-bold text-sm text-kilifi-pink">
-                        {mpesaConfig.paybillNumber || 'Not Configured'}
+                        {mpesaConfig.sendMoneyPhone || 'Not Configured'}
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
                       <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
                     </div>
-                    <input
-                      type="tel"
-                      value={mpesaPhone}
-                      onChange={(e) => setMpesaPhone(e.target.value)}
-                      placeholder="Customer Phone (Optional, aids matching)"
-                      className="w-full rounded-lg border border-kilifi-cream-border px-2.5 py-1.5 text-xs"
-                    />
-                    <p className="text-[11px] text-amber-800">
-                      Lipa na M-Pesa → Paybill. Account Reference will be generated on checkout. Status stays <strong>PENDING</strong> until verified.
-                    </p>
                   </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <label className="block font-semibold text-kilifi-chocolate-soft">
-                      Customer M-Pesa Phone (07XXXXXXXX / 2547XXXXXXXX)
-                    </label>
-                    <input
-                      type="tel"
-                      value={mpesaPhone}
-                      onChange={(e) => setMpesaPhone(e.target.value)}
-                      placeholder="0712345678"
-                      className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
-                    />
-                    {!mpesaConfig.stkPushEnabled && (
-                      <p className="text-[11px] text-amber-800">
-                        Daraja STK credentials not yet configured on server — sale will remain PENDING.
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+                  <input
+                    type="tel"
+                    value={mpesaPhone}
+                    onChange={(e) => setMpesaPhone(e.target.value)}
+                    placeholder="Sender Phone (Optional)"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              )}
 
-            {paymentMethod === 'SEND_MONEY' && (
-              <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                <div className="font-semibold text-kilifi-chocolate">Direct M-Pesa Send Money</div>
-                <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1">
-                  <div className="flex justify-between">
-                    <span className="text-kilifi-chocolate-soft">Receiving Phone:</span>
-                    <span className="font-bold text-sm text-kilifi-pink">
-                      {mpesaConfig.sendMoneyPhone || 'Not Configured'}
+              {pendingMpesaSale && (
+                <div className="rounded-xl border border-kilifi-cream-border bg-white p-3 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between font-bold">
+                    <span>
+                      {pendingMpesaSale.mode === 'PAYBILL_STK'
+                        ? 'Paybill STK'
+                        : pendingMpesaSale.mode === 'SEND_MONEY'
+                        ? 'Send Money'
+                        : 'Manual Paybill'}{' '}
+                      ({pendingMpesaSale.receiptNumber})
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => refreshMpesaStatus(pendingMpesaSale.saleId)}
+                      className="inline-flex items-center gap-1 text-kilifi-pink hover:underline"
+                    >
+                      <RefreshCw className="h-3 w-3" /> Refresh
+                    </button>
                   </div>
-                  {mpesaConfig.sendMoneyName && (
+                  {pendingMpesaSale.accountReference && (
                     <div className="flex justify-between">
-                      <span className="text-kilifi-chocolate-soft">Recipient:</span>
-                      <span className="font-semibold">{mpesaConfig.sendMoneyName}</span>
+                      <span>Account Ref:</span>
+                      <span className="font-mono font-bold text-kilifi-pink">
+                        {pendingMpesaSale.accountReference}
+                      </span>
                     </div>
                   )}
-                  <div className="flex justify-between">
-                    <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
-                    <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
-                  </div>
-                </div>
-                <input
-                  type="tel"
-                  value={mpesaPhone}
-                  onChange={(e) => setMpesaPhone(e.target.value)}
-                  placeholder="Sender Phone (Optional)"
-                  className="w-full rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
-                />
-                <p className="text-[11px] text-amber-800">
-                  Remains <strong>PENDING</strong> until an Admin or Manager verifies the M-Pesa transaction code in Transactions.
-                </p>
-              </div>
-            )}
-
-            {pendingMpesaSale && (
-              <div className="rounded-xl border border-kilifi-cream-border bg-white p-3 text-xs space-y-1.5">
-                <div className="flex items-center justify-between font-bold">
-                  <span>
-                    {pendingMpesaSale.mode === 'PAYBILL_STK'
-                      ? 'Paybill STK'
-                      : pendingMpesaSale.mode === 'SEND_MONEY'
-                      ? 'Send Money'
-                      : 'Manual Paybill'}{' '}
-                    ({pendingMpesaSale.receiptNumber})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => refreshMpesaStatus(pendingMpesaSale.saleId)}
-                    className="inline-flex items-center gap-1 text-kilifi-pink hover:underline"
-                  >
-                    <RefreshCw className="h-3 w-3" /> Refresh
-                  </button>
-                </div>
-                {pendingMpesaSale.accountReference && (
-                  <div className="flex justify-between">
-                    <span>Account Ref:</span>
-                    <span className="font-mono font-bold text-kilifi-pink">
-                      {pendingMpesaSale.accountReference}
+                  <div className="flex items-center justify-between">
+                    <span>Status:</span>
+                    <span
+                      className={`font-bold ${
+                        pendingMpesaSale.status === 'PAID'
+                          ? 'text-emerald-700'
+                          : pendingMpesaSale.status === 'PENDING'
+                          ? 'text-amber-700'
+                          : 'text-red-700'
+                      }`}
+                    >
+                      {pendingMpesaSale.status === 'PENDING'
+                        ? pendingMpesaSale.mode === 'PAYBILL_STK'
+                          ? 'AWAITING_CUSTOMER'
+                          : 'PENDING'
+                        : pendingMpesaSale.status === 'PAID'
+                        ? `PAID (${pendingMpesaSale.mpesaReceipt || 'Verified'})`
+                        : pendingMpesaSale.status}
                     </span>
                   </div>
-                )}
-                <div className="flex items-center justify-between">
-                  <span>Status:</span>
-                  <span
-                    className={`font-bold ${
-                      pendingMpesaSale.status === 'PAID'
-                        ? 'text-emerald-700'
-                        : pendingMpesaSale.status === 'PENDING'
-                        ? 'text-amber-700'
-                        : 'text-red-700'
-                    }`}
-                  >
-                    {pendingMpesaSale.status === 'PENDING'
-                      ? pendingMpesaSale.mode === 'PAYBILL_STK'
-                        ? 'AWAITING_CUSTOMER'
-                        : 'PENDING'
-                      : pendingMpesaSale.status === 'PAID'
-                      ? `PAID (${pendingMpesaSale.mpesaReceipt || 'Verified'})`
-                      : pendingMpesaSale.status}
-                  </span>
                 </div>
-                {pendingMpesaSale.resultDesc && (
-                  <div className="text-[11px] text-kilifi-chocolate-soft">{pendingMpesaSale.resultDesc}</div>
-                )}
-              </div>
-            )}
+              )}
 
-            {checkoutError && (
-              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
-                {checkoutError}
-              </div>
-            )}
+              {checkoutError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                  {checkoutError}
+                </div>
+              )}
 
-            <button
-              onClick={handleCheckout}
-              disabled={cart.length === 0 || processing}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-kilifi-pink py-3.5 text-sm font-bold text-white shadow-md hover:bg-kilifi-pink-dark transition disabled:opacity-50"
-            >
-              <CheckCircle2 className="h-5 w-5" />
-              {processing
-                ? 'Processing...'
-                : isOnline
-                ? `Complete Sale • KSh ${totalAmount.toLocaleString()}`
-                : `Save Offline Cash Sale • KSh ${totalAmount.toLocaleString()}`}
-            </button>
+              <button
+                onClick={handleCheckout}
+                disabled={cart.length === 0 || processing}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-kilifi-pink py-3.5 text-sm font-bold text-white shadow-md hover:bg-kilifi-pink-dark transition disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-5 w-5" />
+                {processing
+                  ? 'Processing...'
+                  : isOnline
+                  ? `Complete Sale • KSh ${totalAmount.toLocaleString()}`
+                  : `Save Offline Cash Sale • KSh ${totalAmount.toLocaleString()}`}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1003,18 +1283,25 @@ export function PosPage() {
               </button>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-80 overflow-y-auto">
-              {activeFlavours.map((flavour) => (
-                <button
-                  key={flavour.id}
-                  onClick={() => {
-                    addToCart(flavourPickerProduct, false, flavour);
-                    setFlavourPickerProduct(null);
-                  }}
-                  className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2.5 text-sm font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition text-left"
-                >
-                  {flavour.name}
-                </button>
-              ))}
+              {activeFlavours.map((flavour) => {
+                const flavInStock = flavour.stock_units > 0;
+                return (
+                  <button
+                    key={flavour.id}
+                    disabled={!flavInStock}
+                    onClick={() => {
+                      addToCart(flavourPickerProduct, false, flavour);
+                      setFlavourPickerProduct(null);
+                    }}
+                    className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2.5 text-sm font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition text-left disabled:opacity-40"
+                  >
+                    <div>{flavour.name}</div>
+                    <div className={`text-[10px] ${flavInStock ? 'text-emerald-700' : 'text-red-700'}`}>
+                      {flavInStock ? 'IN STOCK' : 'OUT OF STOCK'}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1024,9 +1311,7 @@ export function PosPage() {
       {showDiscountModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl border border-kilifi-cream-border space-y-4">
-            <h3 className="font-bold text-lg text-kilifi-chocolate">
-              Authorize Discount
-            </h3>
+            <h3 className="font-bold text-lg text-kilifi-chocolate">Authorize Discount</h3>
             {authError && (
               <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
                 {authError}

@@ -17,6 +17,9 @@ export function CatalogPage() {
   const [basePrice, setBasePrice] = useState('');
   const [toppingsPrice, setToppingsPrice] = useState('');
   const [stockUnits, setStockUnits] = useState('');
+  const [purchaseUnit, setPurchaseUnit] = useState('Packet');
+  const [consumptionUnit, setConsumptionUnit] = useState('Scoop');
+  const [scoopsPerPacket, setScoopsPerPacket] = useState('1');
   const [isActive, setIsActive] = useState(true);
   const [categoryId, setCategoryId] = useState('');
   const [error, setError] = useState('');
@@ -32,6 +35,9 @@ export function CatalogPage() {
     setBasePrice(String(p.base_price));
     setToppingsPrice(p.toppings_price !== null ? String(p.toppings_price) : '');
     setStockUnits(String(p.stock_units));
+    setPurchaseUnit(p.purchase_unit || 'Packet');
+    setConsumptionUnit(p.consumption_unit || 'Scoop');
+    setScoopsPerPacket(String(p.scoops_per_packet || 1));
     setIsActive(p.is_active);
   };
 
@@ -48,6 +54,9 @@ export function CatalogPage() {
         payload.image_url = imageUrl || null;
         payload.base_price = Number(basePrice);
         payload.toppings_price = toppingsPrice ? Number(toppingsPrice) : null;
+        payload.purchase_unit = purchaseUnit;
+        payload.consumption_unit = consumptionUnit;
+        payload.scoops_per_packet = Number(scoopsPerPacket || 1);
         payload.is_active = isActive;
       }
       await apiRequest(`/catalog/products/${editing.id}`, {
@@ -141,15 +150,10 @@ export function CatalogPage() {
                 </td>
                 <td className="px-4 py-3 font-medium">
                   <div>{p.name}</div>
-                  {p.has_recipe ? (
-                    <div className="text-[11px] text-emerald-700">
-                      Recipe linked • Cost KSh {p.recipe_cost_per_serving?.toFixed(2)}/srv
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-amber-700">
-                      No recipe linked (costing unavailable)
-                    </div>
-                  )}
+                  <div className="text-[11px] text-kilifi-chocolate-soft">
+                    1 {p.purchase_unit || 'Packet'} = {p.scoops_per_packet || 1}{' '}
+                    {p.consumption_unit || 'Scoop'}(s)
+                  </div>
                 </td>
                 <td className="px-4 py-3">KSh {p.base_price.toLocaleString()}</td>
                 <td className="px-4 py-3">
@@ -229,7 +233,7 @@ export function CatalogPage() {
                 </>
               )}
               <div>
-                <label className="block text-xs font-semibold mb-1">Stock Units</label>
+                <label className="block text-xs font-semibold mb-1">Stock Units (Scoops)</label>
                 <input
                   type="number"
                   value={stockUnits}
@@ -237,6 +241,38 @@ export function CatalogPage() {
                   className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
                 />
               </div>
+              {canEditPrices && (
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Purchase Unit</label>
+                    <input
+                      type="text"
+                      value={purchaseUnit}
+                      onChange={(e) => setPurchaseUnit(e.target.value)}
+                      className="w-full rounded-xl border border-kilifi-cream-border px-2.5 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Consumption Unit</label>
+                    <input
+                      type="text"
+                      value={consumptionUnit}
+                      onChange={(e) => setConsumptionUnit(e.target.value)}
+                      className="w-full rounded-xl border border-kilifi-cream-border px-2.5 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Scoops / Packet</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={scoopsPerPacket}
+                      onChange={(e) => setScoopsPerPacket(e.target.value)}
+                      className="w-full rounded-xl border border-kilifi-cream-border px-2.5 py-2"
+                    />
+                  </div>
+                </div>
+              )}
               {canEditPrices && (
                 <label className="flex items-center gap-2 text-xs font-semibold">
                   <input

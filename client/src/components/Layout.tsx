@@ -2,11 +2,9 @@ import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
-  BookOpen,
   Clock,
   IceCream,
   LogOut,
-  Package,
   Receipt,
   RefreshCw,
   Settings,
@@ -35,12 +33,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     { to: '/', label: 'POS Terminal', icon: ShoppingBag, show: true },
     { to: '/shifts', label: 'Shifts', icon: Clock, show: true },
     { to: '/transactions', label: 'Transactions', icon: Receipt, show: true },
-    {
-      to: '/reports',
-      label: 'Reports',
-      icon: BarChart3,
-      show: user?.role === 'ADMIN' || user?.role === 'MANAGER',
-    },
+    { to: '/reports', label: 'Reports', icon: BarChart3, show: true },
     {
       to: '/catalog',
       label: 'Menu',
@@ -48,18 +41,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
       show:
         user?.role === 'ADMIN' ||
         (user?.role === 'MANAGER' && (user.can_manage_products || user.can_manage_inventory)),
-    },
-    {
-      to: '/recipes',
-      label: 'Recipes',
-      icon: BookOpen,
-      show: user?.role === 'ADMIN' || (user?.role === 'MANAGER' && user.can_manage_recipes),
-    },
-    {
-      to: '/ingredients',
-      label: 'Ingredients',
-      icon: Package,
-      show: user?.role === 'ADMIN' || (user?.role === 'MANAGER' && user.can_manage_inventory),
     },
     {
       to: '/purchases',

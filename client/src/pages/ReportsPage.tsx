@@ -1,26 +1,35 @@
 import { useEffect, useState } from 'react';
-import { Download, Printer } from 'lucide-react';
+import { AlertCircle, Download, Printer, TrendingUp } from 'lucide-react';
 import { apiRequest, getAuthToken } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 
 export function ReportsPage() {
+  const { user } = useAuth();
+  const isSupervisor = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+
   const [tab, setTab] = useState<'SALES' | 'INVENTORY'>('SALES');
   const [data, setData] = useState<any | null>(null);
   const [invData, setInvData] = useState<any | null>(null);
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [from, setFrom] = useState(() => new Date().toISOString().slice(0, 10));
+  const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const loadReports = async () => {
+  const loadReports = async (customFrom = from, customTo = to) => {
     setLoading(true);
     setError('');
     try {
       const qs = new URLSearchParams();
-      if (from) qs.set('from', new Date(from).toISOString());
-      if (to) qs.set('to', new Date(`${to}T23:59:59`).toISOString());
+      if (customFrom) qs.set('from', new Date(`${customFrom}T00:00:00`).toISOString());
+      if (customTo) qs.set('to', new Date(`${customTo}T23:59:59.999`).toISOString());
+
+      const salesEndpoint = isSupervisor
+        ? `/reports/overview?${qs.toString()}`
+        : `/reports/cashier?${qs.toString()}`;
+
       const [salesRes, invRes] = await Promise.all([
-        apiRequest(`/reports/overview?${qs.toString()}`),
-        apiRequest('/reports/inventory-analytics'),
+        apiRequest(salesEndpoint),
+        isSupervisor ? apiRequest('/reports/inventory-analytics') : Promise.resolve(null),
       ]);
       setData(salesRes);
       setInvData(invRes);
@@ -34,6 +43,36 @@ export function ReportsPage() {
   useEffect(() => {
     loadReports();
   }, []);
+
+  const applyPreset = (preset: 'TODAY' | 'YESTERDAY' | 'WEEK' | 'ALL') => {
+    const today = new Date();
+    const fmt = (d: Date) => d.toISOString().slice(0, 10);
+    if (preset === 'TODAY') {
+      const f = fmt(today);
+      setFrom(f);
+      setTo(f);
+      loadReports(f, f);
+    } else if (preset === 'YESTERDAY') {
+      const y = new Date(today);
+      y.setDate(today.getDate() - 1);
+      const f = fmt(y);
+      setFrom(f);
+      setTo(f);
+      loadReports(f, f);
+    } else if (preset === 'WEEK') {
+      const w = new Date(today);
+      w.setDate(today.getDate() - 6);
+      const f = fmt(w);
+      const t = fmt(today);
+      setFrom(f);
+      setTo(t);
+      loadReports(f, t);
+    } else {
+      setFrom('');
+      setTo('');
+      loadReports('', '');
+    }
+  };
 
   const handleExportCsv = async () => {
     const token = getAuthToken();
@@ -49,48 +88,77 @@ export function ReportsPage() {
     URL.revokeObjectURL(url);
   };
 
+  const totalPaymentValue =
+    data?.paymentBreakdown?.reduce((s: number, p: any) => s + Number(p.total_amount || 0), 0) || 0;
+
   return (
     <div className="space-y-6">
-      <div className="no-print flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="no-print flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div>
           <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
-            Business Analytics & Reports
+            {isSupervisor ? 'Business Analytics & Reports' : 'Cashier Daily Performance Report'}
           </h2>
           <p className="text-xs text-kilifi-chocolate-soft">
-            Ice Cream Shop Kilifi – Sales, Flavours, Toppings, Cashiers & Payments
+            Ice Cream Shop Kilifi – Revenue, Collections, In-House Consumption, Flavours & Stock Recommendations
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => applyPreset('TODAY')}
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-kilifi-pink-light"
+          >
+            Today
+          </button>
+          <button
+            onClick={() => applyPreset('YESTERDAY')}
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-kilifi-pink-light"
+          >
+            Yesterday
+          </button>
+          <button
+            onClick={() => applyPreset('WEEK')}
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-kilifi-pink-light"
+          >
+            Last 7 Days
+          </button>
+          <button
+            onClick={() => applyPreset('ALL')}
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs font-semibold hover:bg-kilifi-pink-light"
+          >
+            All Time
+          </button>
           <input
             type="date"
             value={from}
             onChange={(e) => setFrom(e.target.value)}
-            className="rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs"
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
           />
           <input
             type="date"
             value={to}
             onChange={(e) => setTo(e.target.value)}
-            className="rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs"
+            className="rounded-xl border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
           />
           <button
-            onClick={loadReports}
+            onClick={() => loadReports()}
             className="rounded-xl bg-kilifi-pink px-3 py-1.5 text-xs font-semibold text-white hover:bg-kilifi-pink-dark"
           >
-            Apply Filter
+            Apply
           </button>
-          <button
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs font-semibold hover:bg-kilifi-cream-warm"
-          >
-            <Download className="h-3.5 w-3.5" /> Export CSV
-          </button>
+          {isSupervisor && (
+            <button
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs font-semibold hover:bg-kilifi-cream-warm"
+            >
+              <Download className="h-3.5 w-3.5" /> CSV
+            </button>
+          )}
           <button
             onClick={() => window.print()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs font-semibold hover:bg-kilifi-cream-warm"
           >
-            <Printer className="h-3.5 w-3.5" /> Print Report
+            <Printer className="h-3.5 w-3.5" /> Print
           </button>
         </div>
       </div>
@@ -101,162 +169,43 @@ export function ReportsPage() {
         </div>
       )}
 
-      <div className="no-print flex gap-2 border-b border-kilifi-cream-border pb-2">
-        <button
-          onClick={() => setTab('SALES')}
-          className={`rounded-xl px-4 py-1.5 text-xs font-semibold ${
-            tab === 'SALES' ? 'bg-kilifi-pink text-white' : 'bg-white border border-kilifi-cream-border'
-          }`}
-        >
-          Sales & Flavour Analytics
-        </button>
-        <button
-          onClick={() => setTab('INVENTORY')}
-          className={`rounded-xl px-4 py-1.5 text-xs font-semibold ${
-            tab === 'INVENTORY' ? 'bg-kilifi-pink text-white' : 'bg-white border border-kilifi-cream-border'
-          }`}
-        >
-          Inventory, Recipes, Wastage & Shifts
-        </button>
-      </div>
+      {isSupervisor && (
+        <div className="no-print flex gap-2 border-b border-kilifi-cream-border pb-2">
+          <button
+            onClick={() => setTab('SALES')}
+            className={`rounded-xl px-4 py-1.5 text-xs font-semibold ${
+              tab === 'SALES' ? 'bg-kilifi-pink text-white' : 'bg-white border border-kilifi-cream-border'
+            }`}
+          >
+            Sales, Flavours & Stock Recommendations
+          </button>
+          <button
+            onClick={() => setTab('INVENTORY')}
+            className={`rounded-xl px-4 py-1.5 text-xs font-semibold ${
+              tab === 'INVENTORY' ? 'bg-kilifi-pink text-white' : 'bg-white border border-kilifi-cream-border'
+            }`}
+          >
+            Shift Reconciliation & Audit
+          </button>
+        </div>
+      )}
 
       {loading || !data ? (
         <div className="py-12 text-center text-sm text-kilifi-chocolate-soft">
           Loading business analytics...
         </div>
       ) : tab === 'INVENTORY' && invData ? (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
-              <h3 className="font-bold text-sm text-amber-900 mb-2">
-                Low-Stock Alerts ({invData.lowStockAlerts.length})
-              </h3>
-              {invData.lowStockAlerts.length === 0 ? (
-                <p className="text-xs text-amber-800">All ingredients above reorder level.</p>
-              ) : (
-                <div className="space-y-1 text-xs">
-                  {invData.lowStockAlerts.map((i: any) => (
-                    <div key={i.id} className="flex justify-between">
-                      <span className="font-semibold">{i.name}</span>
-                      <span className="text-red-700 font-bold">
-                        {i.current_stock} / {i.reorder_level} {i.consumption_unit}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <h3 className="font-bold text-sm mb-2">Ingredient Consumption</h3>
-              <div className="space-y-1.5 text-xs max-h-48 overflow-y-auto">
-                {invData.ingredientConsumption.map((c: any) => (
-                  <div key={c.ingredient_id} className="flex justify-between">
-                    <span>{c.ingredient_name}</span>
-                    <span>
-                      {c.total_consumed} {c.consumption_unit} •{' '}
-                      <strong>KSh {c.consumption_cost.toFixed(2)}</strong>
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm overflow-x-auto">
-              <h3 className="font-bold text-sm mb-2">Product Profitability</h3>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b text-kilifi-chocolate-soft">
-                  <tr>
-                    <th className="py-1.5">Product</th>
-                    <th className="py-1.5 text-right">Sold</th>
-                    <th className="py-1.5 text-right">Revenue</th>
-                    <th className="py-1.5 text-right">COGS</th>
-                    <th className="py-1.5 text-right">Profit</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {invData.productProfitability.map((p: any) => (
-                    <tr key={p.product_id}>
-                      <td className="py-1.5 font-medium">{p.product_name}</td>
-                      <td className="py-1.5 text-right">{p.units_sold}</td>
-                      <td className="py-1.5 text-right">KSh {p.revenue.toLocaleString()}</td>
-                      <td className="py-1.5 text-right">
-                        {p.has_recipe ? `KSh ${p.total_cogs.toFixed(2)}` : 'No recipe'}
-                      </td>
-                      <td className="py-1.5 text-right font-bold text-emerald-700">
-                        KSh {p.gross_profit.toFixed(2)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm overflow-x-auto">
-              <h3 className="font-bold text-sm mb-2">Ingredient Stock on Hand</h3>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b text-kilifi-chocolate-soft">
-                  <tr>
-                    <th className="py-1.5">Ingredient</th>
-                    <th className="py-1.5 text-right">Stock</th>
-                    <th className="py-1.5 text-right">Value</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {invData.stockOnHand.map((s: any) => (
-                    <tr key={s.id}>
-                      <td className="py-1.5 font-medium">{s.name}</td>
-                      <td className="py-1.5 text-right">
-                        {s.current_stock} {s.consumption_unit}
-                      </td>
-                      <td className="py-1.5 text-right font-semibold">
-                        KSh {Number(s.stock_value || 0).toFixed(2)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
-            <div className="rounded-2xl border bg-white p-4 shadow-sm">
-              <h3 className="font-bold text-sm mb-2">Wastage</h3>
-              {invData.wastage.map((w: any) => (
-                <div key={w.id} className="border-b py-1.5">
-                  <div className="font-semibold">
-                    {w.ingredient_name} (-{w.quantity} {w.consumption_unit})
-                  </div>
-                  <div className="text-kilifi-chocolate-soft">
-                    {w.movement_type} • {w.reason}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="rounded-2xl border bg-white p-4 shadow-sm">
-              <h3 className="font-bold text-sm mb-2">Recipe Cost Changes</h3>
-              {invData.recipeCostChanges.map((rc: any, idx: number) => (
-                <div key={idx} className="flex justify-between border-b py-1.5">
-                  <span>
-                    {rc.recipe_name} (v{rc.version_number})
-                  </span>
-                  <strong>KSh {rc.cost_per_serving.toFixed(2)}/srv</strong>
-                </div>
-              ))}
-            </div>
-
-            <div className="rounded-2xl border bg-white p-4 shadow-sm">
-              <h3 className="font-bold text-sm mb-2">Shift Reconciliation</h3>
+        <div className="space-y-4">
+          <div className="rounded-2xl border bg-white p-4 shadow-sm">
+            <h3 className="font-bold text-sm mb-2">Cashier Shift Reconciliation</h3>
+            <div className="space-y-1.5 text-xs">
               {invData.shiftReconciliation.map((sh: any) => (
                 <div key={sh.id} className="flex justify-between border-b py-1.5">
                   <span>
                     {sh.cashier_name} ({sh.status})
                   </span>
                   <strong>
-                    Var: {sh.cash_variance !== null ? `KSh ${sh.cash_variance}` : 'Open'}
+                    Variance: {sh.cash_variance !== null ? `KSh ${sh.cash_variance}` : 'Open'}
                   </strong>
                 </div>
               ))}
@@ -265,83 +214,128 @@ export function ReportsPage() {
         </div>
       ) : (
         <>
-          {/* Summary KPIs */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Summary KPIs (Clearly separating actual money collected vs unpaid in-house) */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Total Revenue</div>
-              <div className="mt-1 text-2xl font-bold text-kilifi-pink">
-                KSh {data.summary.gross_revenue.toLocaleString()}
+              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Net Sales</div>
+              <div className="mt-1 text-xl font-bold text-kilifi-chocolate">
+                KSh {data.summary.net_sales.toLocaleString()}
               </div>
-              <div className="text-xs text-kilifi-chocolate-soft mt-1">
-                {data.summary.completed_orders} completed orders
+              <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
+                Gross: KSh {data.summary.gross_sales.toLocaleString()} • Disc: KSh{' '}
+                {data.summary.total_discounts.toLocaleString()}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-sm">
+              <div className="text-xs font-semibold text-emerald-800">Actual Money Collected</div>
+              <div className="mt-1 text-xl font-bold text-emerald-700">
+                KSh {data.summary.actual_money_collected.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-emerald-800 mt-1">
+                Cash: {data.summary.actual_cash_collected.toLocaleString()} • M-Pesa:{' '}
+                {data.summary.actual_mpesa_collected.toLocaleString()}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/60 p-4 shadow-sm">
+              <div className="text-xs font-semibold text-amber-900">In-House Consumption</div>
+              <div className="mt-1 text-xl font-bold text-amber-800">
+                KSh {data.summary.in_house_consumption_value.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-amber-800 mt-1">
+                Outstanding: KSh {data.summary.in_house_outstanding_value.toLocaleString()}
               </div>
             </div>
 
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">
-                Pending Electronic
+              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Transactions</div>
+              <div className="mt-1 text-xl font-bold text-kilifi-pink">
+                {data.summary.completed_orders}
               </div>
-              <div className="mt-1 text-2xl font-bold text-amber-700">
-                KSh {data.summary.pending_amount.toLocaleString()}
-              </div>
-              <div className="text-xs text-kilifi-chocolate-soft mt-1">
-                {data.summary.pending_orders} awaiting verification
+              <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
+                Avg Value: KSh {data.summary.average_transaction_value.toLocaleString()}
               </div>
             </div>
 
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Discounts Given</div>
-              <div className="mt-1 text-2xl font-bold text-kilifi-chocolate">
-                KSh {data.summary.total_discounts.toLocaleString()}
-              </div>
-              <div className="text-xs text-kilifi-chocolate-soft mt-1">Admin authorized</div>
-            </div>
-
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Refunds</div>
-              <div className="mt-1 text-2xl font-bold text-red-700">
+              <div className="text-xs font-semibold text-kilifi-chocolate-soft">Pending / Refunds</div>
+              <div className="mt-1 text-xl font-bold text-red-700">
                 KSh {data.summary.refunded_amount.toLocaleString()}
               </div>
-              <div className="text-xs text-kilifi-chocolate-soft mt-1">
-                {data.summary.refunded_orders} refunded orders
+              <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
+                Pending: KSh {data.summary.pending_amount.toLocaleString()} ({data.summary.pending_orders})
               </div>
             </div>
           </div>
 
-          {/* Daily / Weekly / Monthly */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {[
-              { title: 'Daily Sales', rows: data.dailySales },
-              { title: 'Weekly Sales', rows: data.weeklySales },
-              { title: 'Monthly Sales', rows: data.monthlySales },
-            ].map((section) => (
-              <div
-                key={section.title}
-                className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm"
-              >
-                <h3 className="font-bold text-sm text-kilifi-chocolate mb-3">{section.title}</h3>
-                {section.rows.length === 0 ? (
-                  <p className="text-xs text-kilifi-chocolate-soft">No sales recorded.</p>
-                ) : (
-                  <div className="space-y-2 max-h-56 overflow-y-auto text-xs">
-                    {section.rows.map((r: any) => (
-                      <div
-                        key={r.period}
-                        className="flex items-center justify-between border-b border-kilifi-cream-border/60 pb-1.5"
-                      >
-                        <span className="font-medium">{r.period}</span>
-                        <span>
-                          {r.orders} orders •{' '}
-                          <strong className="text-kilifi-pink">
-                            KSh {r.revenue.toLocaleString()}
-                          </strong>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+          {/* Automated Stock Recommendations */}
+          <div className="rounded-2xl border border-kilifi-pink/30 bg-white p-5 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <TrendingUp className="h-5 w-5 text-kilifi-pink" />
+                <h3 className="font-bold text-base text-kilifi-chocolate">
+                  Automated Stock Replenishment Recommendations
+                </h3>
               </div>
-            ))}
+              {data.recommendationsPreliminary && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-[11px] font-semibold text-amber-900">
+                  <AlertCircle className="h-3.5 w-3.5" /> Preliminary (Limited Historical Data)
+                </span>
+              )}
+            </div>
+            {data.stockRecommendations.length === 0 ? (
+              <p className="text-xs text-kilifi-chocolate-soft">
+                All active products currently have sufficient stock relative to recent sales velocity.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b bg-kilifi-cream-warm text-kilifi-chocolate-soft">
+                    <tr>
+                      <th className="px-3 py-2">Priority</th>
+                      <th className="px-3 py-2">Product / Flavour</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2 text-right">Sold (Period)</th>
+                      <th className="px-3 py-2 text-right">Daily Velocity</th>
+                      <th className="px-3 py-2 text-right">Suggested Purchase</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {data.stockRecommendations.map((rec: any) => (
+                      <tr key={rec.product_id}>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-bold ${
+                              rec.priority === 'HIGH'
+                                ? 'bg-red-100 text-red-700'
+                                : rec.priority === 'MEDIUM'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-blue-100 text-blue-700'
+                            }`}
+                          >
+                            {rec.priority}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-semibold">
+                          {rec.product_name}{' '}
+                          <span className="font-normal text-kilifi-chocolate-soft">
+                            ({rec.category_name})
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-semibold">{rec.current_stock_status}</td>
+                        <td className="px-3 py-2 text-right">{rec.qty_sold}</td>
+                        <td className="px-3 py-2 text-right">{rec.daily_velocity}/day</td>
+                        <td className="px-3 py-2 text-right font-bold text-kilifi-pink">
+                          {rec.suggested_packets} {rec.purchase_unit}(s) (~{rec.suggested_scoops}{' '}
+                          {rec.consumption_unit}s)
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Best vs Least Selling Flavours + Plain vs Toppings */}
@@ -351,7 +345,9 @@ export function ReportsPage() {
               <div className="space-y-2 text-xs">
                 {data.bestSellingFlavours.map((f: any) => (
                   <div key={f.flavour_id} className="flex justify-between">
-                    <span className="font-medium">{f.flavour_name}</span>
+                    <span className="font-medium">
+                      {f.flavour_name} ({f.percentage_contribution}%)
+                    </span>
                     <span>
                       {f.quantity_sold} sold • <strong>KSh {f.revenue.toLocaleString()}</strong>
                     </span>
@@ -361,7 +357,9 @@ export function ReportsPage() {
             </div>
 
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <h3 className="font-bold text-sm text-amber-800 mb-3">Least-Selling Flavours</h3>
+              <h3 className="font-bold text-sm text-amber-800 mb-3">
+                Least-Selling Flavours (In Stock)
+              </h3>
               <div className="space-y-2 text-xs">
                 {data.leastSellingFlavours.map((f: any) => (
                   <div key={f.flavour_id} className="flex justify-between">
@@ -412,7 +410,8 @@ export function ReportsPage() {
                       {c.cashier_name} ({c.username})
                     </span>
                     <span>
-                      {c.orders} orders • <strong>KSh {c.revenue.toLocaleString()}</strong>
+                      {c.orders} txns • Disc: KSh {Number(c.discounts_issued || 0).toLocaleString()} •{' '}
+                      <strong>KSh {c.revenue.toLocaleString()}</strong>
                     </span>
                   </div>
                 ))}
@@ -423,80 +422,36 @@ export function ReportsPage() {
               <h3 className="font-bold text-sm text-kilifi-chocolate mb-3">
                 Payment Method Breakdown
               </h3>
-              <div className="space-y-2 text-xs">
+              <div className="space-y-2.5 text-xs">
                 {data.paymentBreakdown.length === 0 ? (
                   <p className="text-kilifi-chocolate-soft">No payments recorded.</p>
                 ) : (
-                  data.paymentBreakdown.map((p: any, idx: number) => (
-                    <div
-                      key={idx}
-                      className="flex justify-between border-b border-kilifi-cream-border/60 pb-1.5"
-                    >
-                      <span className="font-semibold">
-                        {p.method} ({p.status})
-                      </span>
-                      <span>
-                        {p.count} txns • <strong>KSh {p.total_amount.toLocaleString()}</strong>
-                      </span>
-                    </div>
-                  ))
+                  data.paymentBreakdown.map((p: any, idx: number) => {
+                    const pct =
+                      totalPaymentValue > 0
+                        ? Math.round((Number(p.total_amount) / totalPaymentValue) * 100)
+                        : 0;
+                    return (
+                      <div key={idx} className="space-y-1">
+                        <div className="flex justify-between">
+                          <span className="font-semibold">
+                            {p.method} ({p.status}) — {pct}%
+                          </span>
+                          <span>
+                            {p.count} txns • <strong>KSh {p.total_amount.toLocaleString()}</strong>
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-kilifi-cream-warm overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-kilifi-pink"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
-            </div>
-          </div>
-
-          {/* Revenue per Product & Full Flavour Table */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm overflow-x-auto">
-              <h3 className="font-bold text-sm text-kilifi-chocolate mb-3">Revenue per Product</h3>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-kilifi-cream-border text-kilifi-chocolate-soft">
-                  <tr>
-                    <th className="py-2">Product</th>
-                    <th className="py-2">Category</th>
-                    <th className="py-2 text-right">Qty</th>
-                    <th className="py-2 text-right">Revenue</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-kilifi-cream-border/50">
-                  {data.revenuePerProduct.map((p: any, idx: number) => (
-                    <tr key={idx}>
-                      <td className="py-2 font-medium">{p.product_name}</td>
-                      <td className="py-2 text-kilifi-chocolate-soft">{p.category_name}</td>
-                      <td className="py-2 text-right">{p.quantity_sold}</td>
-                      <td className="py-2 text-right font-semibold">
-                        KSh {p.revenue.toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm overflow-x-auto">
-              <h3 className="font-bold text-sm text-kilifi-chocolate mb-3">
-                All Flavours Performance
-              </h3>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-kilifi-cream-border text-kilifi-chocolate-soft">
-                  <tr>
-                    <th className="py-2">Flavour</th>
-                    <th className="py-2 text-right">Quantity Sold</th>
-                    <th className="py-2 text-right">Revenue</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-kilifi-cream-border/50">
-                  {data.flavourPerformance.map((f: any) => (
-                    <tr key={f.flavour_id}>
-                      <td className="py-2 font-medium">{f.flavour_name}</td>
-                      <td className="py-2 text-right">{f.quantity_sold}</td>
-                      <td className="py-2 text-right font-semibold">
-                        KSh {f.revenue.toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
           </div>
         </>

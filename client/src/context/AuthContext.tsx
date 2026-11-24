@@ -5,7 +5,7 @@ import { User } from '../types';
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
-  login: (username: string, password: string) => Promise<void>;
+  login: (username: string, password: string) => Promise<User>;
   logout: () => void;
 }
 
@@ -63,6 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthToken(res.token);
     localStorage.setItem(CACHED_USER_KEY, JSON.stringify(res.user));
     setUser(res.user);
+    return res.user;
   };
 
   const logout = () => {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Request, Router } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
@@ -10,11 +11,27 @@ import { normalizeKenyanPhone } from '../utils/phone.js';
 
 export const paymentsRouter = Router();
 
+function safeTokenEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function verifyWebhookToken(req: Request): boolean {
-  if (!env.daraja.webhookToken) return true;
+  if (!env.daraja.webhookToken) {
+    if (env.nodeEnv === 'production') {
+      console.error('Security rejection: DARAJA_WEBHOOK_TOKEN is not configured in production.');
+      return false;
+    }
+    return true;
+  }
   const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
   const headerToken = typeof req.headers['x-daraja-token'] === 'string' ? req.headers['x-daraja-token'] : '';
-  return queryToken === env.daraja.webhookToken || headerToken === env.daraja.webhookToken;
+  return (
+    (queryToken.length > 0 && safeTokenEqual(queryToken, env.daraja.webhookToken)) ||
+    (headerToken.length > 0 && safeTokenEqual(headerToken, env.daraja.webhookToken))
+  );
 }
 
 async function settleSaleIfFullyPaid(
@@ -636,6 +653,77 @@ paymentsRouter.post('/:id/fail', requireRole('ADMIN', 'MANAGER'), async (req, re
     });
 
     res.json({ message: 'Payment marked as FAILED' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const settleInHouseSchema = z.object({
+  settledMethod: z.enum(['CASH', 'MPESA']),
+  transactionReference: z.string().trim().max(120).optional(),
+});
+
+paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+  try {
+    const parsed = settleInHouseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid settlement method (CASH or MPESA) is required' });
+      return;
+    }
+
+    const paymentId = String(req.params.id);
+    const outcome = await getDb().transaction(async (tx) => {
+      const payRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const pay = payRes.rows[0];
+      if (!pay) return { status: 404, error: 'Payment not found' };
+      if (pay.method !== 'IN_HOUSE') {
+        return { status: 400, error: 'Only IN-HOUSE consumption records can be settled here' };
+      }
+      if (pay.in_house_settled) {
+        return { status: 400, error: 'In-house record is already settled' };
+      }
+
+      await tx.query(
+        `UPDATE payments SET
+          in_house_settled = TRUE,
+          in_house_settled_at = NOW(),
+          in_house_settled_method = $1,
+          in_house_settled_by = $2,
+          transaction_reference = COALESCE($3, transaction_reference)
+         WHERE id = $4`,
+        [
+          parsed.data.settledMethod,
+          req.user!.id,
+          parsed.data.transactionReference ?? null,
+          paymentId,
+        ]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'IN_HOUSE_SETTLED',
+          entityType: 'payment',
+          entityId: paymentId,
+          details: {
+            in_house_person: pay.in_house_person,
+            amount: Number(pay.amount),
+            settled_method: parsed.data.settledMethod,
+            transaction_reference: parsed.data.transactionReference ?? null,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return { status: 200 };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({ message: 'In-house consumption settled without duplicating revenue' });
   } catch (err) {
     next(err);
   }

@@ -1,6 +1,59 @@
-import { useEffect } from 'react';
-import { Printer, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { MessageCircle, Printer, X } from 'lucide-react';
 import { ReceiptData } from '../types';
+
+function normalizeKenyanWhatsAppPhone(raw: string): string {
+  const cleaned = raw.replace(/[\s\-()]/g, '');
+  if (/^\+254(7|1)\d{8}$/.test(cleaned)) return cleaned.slice(1);
+  if (/^254(7|1)\d{8}$/.test(cleaned)) return cleaned;
+  if (/^0(7|1)\d{8}$/.test(cleaned)) return `254${cleaned.slice(1)}`;
+  if (/^(7|1)\d{8}$/.test(cleaned)) return `254${cleaned}`;
+  throw new Error('Enter a valid Kenyan phone number (e.g. 0712345678 or +254712345678).');
+}
+
+function formatWhatsAppReceiptText(receipt: ReceiptData): string {
+  const lines: string[] = [
+    '*ICE CREAM SHOP KILIFI*',
+    '_Scoops of Happiness, Sweet Memories._',
+    'Kilifi, Kenya',
+    '',
+    `Receipt #: ${receipt.receiptNumber}`,
+    `Date: ${new Date(receipt.soldAt).toLocaleString()}`,
+    `Cashier: ${receipt.cashierName}`,
+    '------------------------',
+  ];
+
+  for (const item of receipt.items) {
+    const flavourPart =
+      item.flavourName && item.flavourName !== item.productName ? ` (${item.flavourName})` : '';
+    const toppingsPart = item.hasToppings ? ' [With Toppings]' : '';
+    lines.push(
+      `${item.quantity}x ${item.productName}${flavourPart}${toppingsPart} @ KSh ${item.unitPrice.toLocaleString()} = KSh ${item.lineTotal.toLocaleString()}`
+    );
+  }
+
+  lines.push('------------------------');
+  lines.push(`Subtotal: KSh ${receipt.subtotal.toLocaleString()}`);
+  if (receipt.discountAmount > 0) {
+    lines.push(`Discount: -KSh ${receipt.discountAmount.toLocaleString()}`);
+  }
+  lines.push(`*TOTAL: KSh ${receipt.totalAmount.toLocaleString()}*`);
+  lines.push(`Payment: ${receipt.paymentMethod} (${receipt.paymentStatus})`);
+  if (receipt.inHousePerson) {
+    lines.push(`In-House Person: ${receipt.inHousePerson}`);
+  }
+  if (receipt.transactionReference) {
+    lines.push(`Ref: ${receipt.transactionReference}`);
+  }
+  lines.push('');
+  lines.push('Thank you for visiting Ice Cream Shop Kilifi!');
+
+  const fullText = lines.join('\n');
+  if (fullText.length > 1800) {
+    return `${fullText.slice(0, 1750)}\n...\nTotal: KSh ${receipt.totalAmount.toLocaleString()}\nThank you for visiting Ice Cream Shop Kilifi!`;
+  }
+  return fullText;
+}
 
 export function ReceiptModal({
   receipt,
@@ -9,6 +62,18 @@ export function ReceiptModal({
   receipt: ReceiptData | null;
   onClose: () => void;
 }) {
+  const [showWa, setShowWa] = useState(false);
+  const [waPhone, setWaPhone] = useState('');
+  const [waError, setWaError] = useState('');
+  const [waNotice, setWaNotice] = useState('');
+
+  useEffect(() => {
+    setShowWa(false);
+    setWaPhone('');
+    setWaError('');
+    setWaNotice('');
+  }, [receipt]);
+
   useEffect(() => {
     if (!receipt) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -20,6 +85,24 @@ export function ReceiptModal({
 
   if (!receipt) return null;
 
+  const handleOpenWhatsApp = () => {
+    setWaError('');
+    setWaNotice('');
+    try {
+      const normalized = normalizeKenyanWhatsAppPhone(waPhone);
+      const message = formatWhatsAppReceiptText(receipt);
+      const url = `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+      const win = window.open(url, '_blank', 'noopener,noreferrer');
+      if (!win) {
+        setWaError('Unable to open WhatsApp (pop-up may be blocked or WhatsApp is unavailable).');
+        return;
+      }
+      setWaNotice('WhatsApp opened with prefilled receipt. Confirm send inside WhatsApp.');
+    } catch (err: any) {
+      setWaError(err?.message || 'Invalid phone number');
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -29,25 +112,56 @@ export function ReceiptModal({
         className="w-full max-w-md max-h-[90vh] flex flex-col rounded-2xl bg-white shadow-2xl border border-kilifi-cream-border overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="no-print shrink-0 flex items-center justify-between border-b border-kilifi-cream-border bg-kilifi-cream-warm px-5 py-3">
-          <h3 className="font-semibold text-kilifi-chocolate">Receipt Preview</h3>
-          <div className="flex items-center gap-2">
+        <div className="no-print shrink-0 flex items-center justify-between border-b border-kilifi-cream-border bg-kilifi-cream-warm px-4 py-3">
+          <h3 className="font-semibold text-sm text-kilifi-chocolate">Receipt Preview</h3>
+          <div className="flex items-center gap-1.5">
             <button
               onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-kilifi-pink px-3 py-1.5 text-sm font-medium text-white hover:bg-kilifi-pink-dark transition"
+              className="inline-flex items-center gap-1 rounded-lg bg-kilifi-pink px-2.5 py-1.5 text-xs font-medium text-white hover:bg-kilifi-pink-dark transition"
             >
-              <Printer className="h-4 w-4" />
-              Print
+              <Printer className="h-3.5 w-3.5" />
+              Print Receipt
+            </button>
+            <button
+              onClick={() => setShowWa((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 transition"
+            >
+              <MessageCircle className="h-3.5 w-3.5" />
+              Share via WhatsApp
             </button>
             <button
               onClick={onClose}
               aria-label="Close receipt"
               className="rounded-lg p-1.5 text-kilifi-chocolate-soft hover:bg-kilifi-cream-border/50"
             >
-              <X className="h-5 w-5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>
+
+        {showWa && (
+          <div className="no-print shrink-0 border-b border-kilifi-cream-border bg-emerald-50/70 px-4 py-3 space-y-2 text-xs">
+            <div className="font-semibold text-emerald-900">Share Receipt via WhatsApp</div>
+            <div className="flex gap-2">
+              <input
+                type="tel"
+                value={waPhone}
+                onChange={(e) => setWaPhone(e.target.value)}
+                placeholder="Customer phone (07XXXXXXXX or +254...)"
+                className="flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleOpenWhatsApp}
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700"
+              >
+                Open WhatsApp
+              </button>
+            </div>
+            {waError && <div className="text-red-700">{waError}</div>}
+            {waNotice && <div className="text-emerald-800">{waNotice}</div>}
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto p-6 text-sm text-kilifi-chocolate font-mono">
           <div className="text-center border-b border-dashed border-kilifi-chocolate/30 pb-4 mb-4">
@@ -141,6 +255,12 @@ export function ReceiptModal({
                 {receipt.paymentStatus}
               </span>
             </div>
+            {receipt.inHousePerson && (
+              <div className="flex justify-between">
+                <span>In-House Person:</span>
+                <span className="font-semibold">{receipt.inHousePerson}</span>
+              </div>
+            )}
             {receipt.payments && receipt.payments.length > 1 && (
               <div className="pt-1 space-y-0.5 text-[11px] text-kilifi-chocolate-soft">
                 {receipt.payments.map((leg, idx) => (

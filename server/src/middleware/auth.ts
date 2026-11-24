@@ -10,6 +10,7 @@ export interface AuthenticatedUser {
   username: string;
   full_name: string;
   email: string | null;
+  email_verified: boolean;
   role: UserRole;
   is_active: boolean;
   can_manage_products: boolean;
@@ -51,7 +52,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
 
     const result = await getDb().query<AuthenticatedUser>(
-      `SELECT id, username, full_name, email, role, is_active,
+      `SELECT id, username, full_name, email, email_verified, role, is_active,
               can_manage_products, can_manage_inventory, can_authorize_discounts,
               can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
        FROM users WHERE id = $1`,
@@ -61,6 +62,16 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     const user = result.rows[0];
     if (!user || !user.is_active) {
       res.status(401).json({ error: 'Account is inactive or not found' });
+      return;
+    }
+
+    const isVerificationBypassRoute =
+      req.baseUrl === '/api/auth' && (req.path === '/me' || req.path === '/resend-verification');
+    if (user.role === 'ADMIN' && !user.email_verified && !isVerificationBypassRoute) {
+      res.status(403).json({
+        error: 'Administrator email verification is required before accessing protected functions.',
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+      });
       return;
     }
 

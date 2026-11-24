@@ -5,161 +5,289 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 export const reportsRouter = Router();
 
 reportsRouter.use(requireAuth);
+
+async function buildSalesReport(from: string | null, to: string | null, cashierOnlyId: string | null) {
+  const params: any[] = [];
+  const dateConditions: string[] = [];
+  if (from) {
+    params.push(from);
+    dateConditions.push(`s.sold_at >= $${params.length}::timestamptz`);
+  }
+  if (to) {
+    params.push(to);
+    dateConditions.push(`s.sold_at <= $${params.length}::timestamptz`);
+  }
+
+  const dateFilter = dateConditions.length > 0 ? `AND ${dateConditions.join(' AND ')}` : '';
+  const db = getDb();
+
+  const [
+    summaryRes,
+    paymentTotalsRes,
+    dailyRes,
+    weeklyRes,
+    monthlyRes,
+    productRevRes,
+    flavourPerfRes,
+    toppingsPerfRes,
+    cashierPerfRes,
+    paymentBreakdownRes,
+    productStockRes,
+  ] = await Promise.all([
+    db.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE s.status = 'COMPLETED')::int AS completed_orders,
+         COALESCE(SUM(s.subtotal) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS gross_sales,
+         COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS gross_revenue,
+         COALESCE(SUM(s.discount_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS total_discounts,
+         COUNT(*) FILTER (WHERE s.status = 'REFUNDED')::int AS refunded_orders,
+         COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'REFUNDED'), 0)::float AS refunded_amount,
+         COUNT(*) FILTER (WHERE s.status = 'PENDING_PAYMENT')::int AS pending_orders,
+         COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'PENDING_PAYMENT'), 0)::float AS pending_amount
+       FROM sales s
+       WHERE 1=1 ${dateFilter}`,
+      params
+    ),
+    db.query(
+      `SELECT
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'CASH' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS actual_cash_collected,
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'MPESA' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS actual_mpesa_collected,
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'CARD' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS other_collections,
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_consumption_value,
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'IN_HOUSE' AND p.in_house_settled = FALSE AND s.status != 'REFUNDED'), 0)::float AS in_house_outstanding_value
+       FROM payments p
+       JOIN sales s ON s.id = p.sale_id
+       WHERE 1=1 ${dateFilter}`,
+      params
+    ),
+    db.query(
+      `SELECT TO_CHAR(DATE_TRUNC('day', s.sold_at), 'YYYY-MM-DD') AS period,
+              COUNT(*)::int AS orders,
+              COALESCE(SUM(s.total_amount), 0)::float AS revenue
+       FROM sales s
+       WHERE s.status = 'COMPLETED' ${dateFilter}
+       GROUP BY 1 ORDER BY 1 DESC LIMIT 30`,
+      params
+    ),
+    db.query(
+      `SELECT TO_CHAR(DATE_TRUNC('week', s.sold_at), 'IYYY-"W"IW') AS period,
+              COUNT(*)::int AS orders,
+              COALESCE(SUM(s.total_amount), 0)::float AS revenue
+       FROM sales s
+       WHERE s.status = 'COMPLETED' ${dateFilter}
+       GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
+      params
+    ),
+    db.query(
+      `SELECT TO_CHAR(DATE_TRUNC('month', s.sold_at), 'YYYY-MM') AS period,
+              COUNT(*)::int AS orders,
+              COALESCE(SUM(s.total_amount), 0)::float AS revenue
+       FROM sales s
+       WHERE s.status = 'COMPLETED' ${dateFilter}
+       GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
+      params
+    ),
+    db.query(
+      `SELECT si.product_name_snapshot AS product_name,
+              si.category_name_snapshot AS category_name,
+              SUM(si.quantity)::int AS quantity_sold,
+              COALESCE(SUM(si.line_total), 0)::float AS revenue
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.status = 'COMPLETED' ${dateFilter}
+       GROUP BY si.product_name_snapshot, si.category_name_snapshot
+       ORDER BY revenue DESC`,
+      params
+    ),
+    db.query(
+      `SELECT f.id AS flavour_id,
+              f.name AS flavour_name,
+              f.stock_units::int AS current_stock,
+              COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS quantity_sold,
+              COALESCE(SUM(si.line_total) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS revenue
+       FROM flavours f
+       LEFT JOIN sale_items si ON si.flavour_id = f.id
+       LEFT JOIN sales s ON s.id = si.sale_id ${dateFilter}
+       GROUP BY f.id, f.name, f.stock_units
+       ORDER BY quantity_sold DESC, revenue DESC, f.name ASC`,
+      params
+    ),
+    db.query(
+      `SELECT CASE WHEN si.has_toppings THEN 'With Toppings' ELSE 'Plain' END AS variant,
+              SUM(si.quantity)::int AS quantity_sold,
+              COALESCE(SUM(si.line_total), 0)::float AS revenue
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.status = 'COMPLETED' ${dateFilter}
+       GROUP BY 1
+       ORDER BY revenue DESC`,
+      params
+    ),
+    db.query(
+      `SELECT u.id AS cashier_id,
+              u.full_name AS cashier_name,
+              u.username,
+              COUNT(DISTINCT s.id)::int AS orders,
+              COALESCE(SUM(s.total_amount), 0)::float AS revenue,
+              COALESCE(SUM(s.discount_amount), 0)::float AS discounts_issued
+       FROM users u
+       LEFT JOIN sales s ON s.cashier_id = u.id AND s.status = 'COMPLETED' ${dateFilter}
+       WHERE u.is_active = TRUE
+       GROUP BY u.id, u.full_name, u.username
+       ORDER BY revenue DESC`,
+      params
+    ),
+    db.query(
+      `SELECT p.method,
+              p.status,
+              COUNT(*)::int AS count,
+              COALESCE(SUM(p.amount), 0)::float AS total_amount
+       FROM payments p
+       JOIN sales s ON s.id = p.sale_id
+       WHERE 1=1 ${dateFilter}
+       GROUP BY p.method, p.status
+       ORDER BY p.method, p.status`,
+      params
+    ),
+    db.query(
+      `SELECT p.id AS product_id, p.name AS product_name, c.name AS category_name,
+              p.stock_units::int AS current_stock, p.low_stock_threshold::int,
+              p.scoops_per_packet::float, p.purchase_unit, p.consumption_unit,
+              COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS qty_sold
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN sale_items si ON si.product_id = p.id
+       LEFT JOIN sales s ON s.id = si.sale_id ${dateFilter}
+       WHERE p.is_active = TRUE
+       GROUP BY p.id, p.name, c.name, p.stock_units, p.low_stock_threshold, p.scoops_per_packet, p.purchase_unit, p.consumption_unit
+       ORDER BY qty_sold DESC, p.name ASC`,
+      params
+    ),
+  ]);
+
+  const rawSummary = summaryRes.rows[0];
+  const payTotals = paymentTotalsRes.rows[0];
+  const actualMoneyCollected = Number(
+    (
+      payTotals.actual_cash_collected +
+      payTotals.actual_mpesa_collected +
+      payTotals.other_collections
+    ).toFixed(2)
+  );
+  const completedOrders = Number(rawSummary.completed_orders || 0);
+  const netSales = Number(rawSummary.gross_revenue || 0);
+  const avgTx = completedOrders > 0 ? Number((netSales / completedOrders).toFixed(2)) : 0;
+
+  const totalFlavourQty = flavourPerfRes.rows.reduce((s, r) => s + Number(r.quantity_sold), 0);
+  const allFlavours = flavourPerfRes.rows.map((f) => ({
+    ...f,
+    in_stock: Number(f.current_stock) > 0,
+    percentage_contribution:
+      totalFlavourQty > 0 ? Number(((Number(f.quantity_sold) / totalFlavourQty) * 100).toFixed(1)) : 0,
+  }));
+
+  const bestSellingFlavours = [...allFlavours]
+    .sort((a, b) => b.quantity_sold - a.quantity_sold || b.revenue - a.revenue)
+    .slice(0, 5);
+
+  // Exclude flavours that are out of stock so unavailable items aren't confused with low demand
+  const leastSellingFlavours = [...allFlavours]
+    .filter((f) => f.in_stock)
+    .sort((a, b) => a.quantity_sold - b.quantity_sold || a.revenue - b.revenue)
+    .slice(0, 5);
+
+  const periodDays =
+    from && to
+      ? Math.max(1, Math.ceil((new Date(to).getTime() - new Date(from).getTime()) / 86400000))
+      : Math.max(1, dailyRes.rows.length || 1);
+  const isPreliminary = completedOrders < 5;
+
+  const stockRecommendations = productStockRes.rows
+    .map((p) => {
+      const dailyVelocity = Number((p.qty_sold / periodDays).toFixed(2));
+      const target7DayStock = Math.max(p.low_stock_threshold * 2, Math.ceil(dailyVelocity * 7));
+      const deficit = target7DayStock - p.current_stock;
+      const shouldRestock = p.current_stock <= p.low_stock_threshold || (p.qty_sold > 0 && deficit > 0);
+      if (!shouldRestock) return null;
+
+      const suggestedScoops = Math.max(deficit, p.low_stock_threshold);
+      const scoopsPerPkt = Number(p.scoops_per_packet || 1);
+      const suggestedPackets = Math.ceil(suggestedScoops / scoopsPerPkt);
+      const priority =
+        p.current_stock <= 0 || p.current_stock <= Math.ceil(dailyVelocity * 2)
+          ? 'HIGH'
+          : p.current_stock <= p.low_stock_threshold
+          ? 'MEDIUM'
+          : 'LOW';
+
+      return {
+        product_id: p.product_id,
+        product_name: p.product_name,
+        category_name: p.category_name,
+        qty_sold: p.qty_sold,
+        daily_velocity: dailyVelocity,
+        current_stock_status: p.current_stock > 0 ? 'IN STOCK' : 'OUT OF STOCK',
+        current_stock: p.current_stock,
+        priority,
+        suggested_scoops: suggestedScoops,
+        suggested_packets: suggestedPackets,
+        purchase_unit: p.purchase_unit,
+        consumption_unit: p.consumption_unit,
+      };
+    })
+    .filter(Boolean);
+
+  const salesPerCashier = cashierOnlyId
+    ? cashierPerfRes.rows.filter((c) => c.cashier_id === cashierOnlyId)
+    : cashierPerfRes.rows;
+
+  return {
+    summary: {
+      ...rawSummary,
+      net_sales: netSales,
+      average_transaction_value: avgTx,
+      actual_cash_collected: payTotals.actual_cash_collected,
+      actual_mpesa_collected: payTotals.actual_mpesa_collected,
+      other_collections: payTotals.other_collections,
+      actual_money_collected: actualMoneyCollected,
+      in_house_consumption_value: payTotals.in_house_consumption_value,
+      in_house_outstanding_value: payTotals.in_house_outstanding_value,
+    },
+    dailySales: dailyRes.rows,
+    weeklySales: weeklyRes.rows,
+    monthlySales: monthlyRes.rows,
+    revenuePerProduct: productRevRes.rows,
+    flavourPerformance: allFlavours,
+    bestSellingFlavours,
+    leastSellingFlavours,
+    plainVsToppings: toppingsPerfRes.rows,
+    salesPerCashier,
+    paymentBreakdown: paymentBreakdownRes.rows,
+    stockRecommendations,
+    recommendationsPreliminary: isPreliminary,
+  };
+}
+
+reportsRouter.get('/cashier', requireRole('ADMIN', 'MANAGER', 'CASHIER'), async (req, res, next) => {
+  try {
+    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
+    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const cashierOnlyId = req.user!.role === 'CASHIER' ? req.user!.id : null;
+    const report = await buildSalesReport(from, to, cashierOnlyId);
+    res.json(report);
+  } catch (err) {
+    next(err);
+  }
+});
+
 reportsRouter.use(requireRole('ADMIN', 'MANAGER'));
 
 reportsRouter.get('/overview', async (req, res, next) => {
   try {
     const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
     const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
-
-    const params: any[] = [];
-    const dateConditions: string[] = [];
-    if (from) {
-      params.push(from);
-      dateConditions.push(`s.sold_at >= $${params.length}::timestamptz`);
-    }
-    if (to) {
-      params.push(to);
-      dateConditions.push(`s.sold_at <= $${params.length}::timestamptz`);
-    }
-
-    const dateFilter = dateConditions.length > 0 ? `AND ${dateConditions.join(' AND ')}` : '';
-    const db = getDb();
-
-    const [
-      summaryRes,
-      dailyRes,
-      weeklyRes,
-      monthlyRes,
-      productRevRes,
-      flavourPerfRes,
-      toppingsPerfRes,
-      cashierPerfRes,
-      paymentBreakdownRes,
-    ] = await Promise.all([
-      db.query(
-        `SELECT
-           COUNT(*) FILTER (WHERE s.status = 'COMPLETED')::int AS completed_orders,
-           COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS gross_revenue,
-           COALESCE(SUM(s.discount_amount) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS total_discounts,
-           COUNT(*) FILTER (WHERE s.status = 'REFUNDED')::int AS refunded_orders,
-           COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'REFUNDED'), 0)::float AS refunded_amount,
-           COUNT(*) FILTER (WHERE s.status = 'PENDING_PAYMENT')::int AS pending_orders,
-           COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'PENDING_PAYMENT'), 0)::float AS pending_amount
-         FROM sales s
-         WHERE 1=1 ${dateFilter}`,
-        params
-      ),
-      db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('day', s.sold_at), 'YYYY-MM-DD') AS period,
-                COUNT(*)::int AS orders,
-                COALESCE(SUM(s.total_amount), 0)::float AS revenue
-         FROM sales s
-         WHERE s.status = 'COMPLETED' ${dateFilter}
-         GROUP BY 1 ORDER BY 1 DESC LIMIT 30`,
-        params
-      ),
-      db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('week', s.sold_at), 'IYYY-"W"IW') AS period,
-                COUNT(*)::int AS orders,
-                COALESCE(SUM(s.total_amount), 0)::float AS revenue
-         FROM sales s
-         WHERE s.status = 'COMPLETED' ${dateFilter}
-         GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
-        params
-      ),
-      db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('month', s.sold_at), 'YYYY-MM') AS period,
-                COUNT(*)::int AS orders,
-                COALESCE(SUM(s.total_amount), 0)::float AS revenue
-         FROM sales s
-         WHERE s.status = 'COMPLETED' ${dateFilter}
-         GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
-        params
-      ),
-      db.query(
-        `SELECT si.product_name_snapshot AS product_name,
-                si.category_name_snapshot AS category_name,
-                SUM(si.quantity)::int AS quantity_sold,
-                COALESCE(SUM(si.line_total), 0)::float AS revenue
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'COMPLETED' ${dateFilter}
-         GROUP BY si.product_name_snapshot, si.category_name_snapshot
-         ORDER BY revenue DESC`,
-        params
-      ),
-      db.query(
-        `SELECT f.id AS flavour_id,
-                f.name AS flavour_name,
-                COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS quantity_sold,
-                COALESCE(SUM(si.line_total) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS revenue
-         FROM flavours f
-         LEFT JOIN sale_items si ON si.flavour_id = f.id
-         LEFT JOIN sales s ON s.id = si.sale_id ${dateFilter}
-         GROUP BY f.id, f.name
-         ORDER BY quantity_sold DESC, revenue DESC, f.name ASC`,
-        params
-      ),
-      db.query(
-        `SELECT CASE WHEN si.has_toppings THEN 'With Toppings' ELSE 'Plain' END AS variant,
-                SUM(si.quantity)::int AS quantity_sold,
-                COALESCE(SUM(si.line_total), 0)::float AS revenue
-         FROM sale_items si
-         JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'COMPLETED' ${dateFilter}
-         GROUP BY 1
-         ORDER BY revenue DESC`,
-        params
-      ),
-      db.query(
-        `SELECT u.id AS cashier_id,
-                u.full_name AS cashier_name,
-                u.username,
-                COUNT(s.id)::int AS orders,
-                COALESCE(SUM(s.total_amount), 0)::float AS revenue
-         FROM users u
-         LEFT JOIN sales s ON s.cashier_id = u.id AND s.status = 'COMPLETED' ${dateFilter}
-         WHERE u.is_active = TRUE
-         GROUP BY u.id, u.full_name, u.username
-         ORDER BY revenue DESC`,
-        params
-      ),
-      db.query(
-        `SELECT p.method,
-                p.status,
-                COUNT(*)::int AS count,
-                COALESCE(SUM(p.amount), 0)::float AS total_amount
-         FROM payments p
-         JOIN sales s ON s.id = p.sale_id
-         WHERE 1=1 ${dateFilter}
-         GROUP BY p.method, p.status
-         ORDER BY p.method, p.status`,
-        params
-      ),
-    ]);
-
-    const allFlavours = flavourPerfRes.rows;
-    const bestSellingFlavours = [...allFlavours]
-      .sort((a, b) => b.quantity_sold - a.quantity_sold || b.revenue - a.revenue)
-      .slice(0, 5);
-    const leastSellingFlavours = [...allFlavours]
-      .sort((a, b) => a.quantity_sold - b.quantity_sold || a.revenue - b.revenue)
-      .slice(0, 5);
-
-    res.json({
-      summary: summaryRes.rows[0],
-      dailySales: dailyRes.rows,
-      weeklySales: weeklyRes.rows,
-      monthlySales: monthlyRes.rows,
-      revenuePerProduct: productRevRes.rows,
-      flavourPerformance: allFlavours,
-      bestSellingFlavours,
-      leastSellingFlavours,
-      plainVsToppings: toppingsPerfRes.rows,
-      salesPerCashier: cashierPerfRes.rows,
-      paymentBreakdown: paymentBreakdownRes.rows,
-    });
+    const report = await buildSalesReport(from, to, null);
+    res.json(report);
   } catch (err) {
     next(err);
   }

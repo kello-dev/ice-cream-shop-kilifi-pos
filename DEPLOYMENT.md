@@ -45,3 +45,16 @@ docker compose up --build -d
 ```
 
 The POS will be available at `http://localhost:4000`.
+
+---
+
+## Android & Windows Application Support (Single Codebase PWA)
+
+Because the POS is built as an offline-first **Progressive Web Application (PWA)** with `manifest.webmanifest`, `sw.js`, and IndexedDB local storage:
+
+1. **Android (Tablets & Phones):**
+   - Open your HTTPS Render URL in **Google Chrome for Android** → tap **Menu (⋮) → Install app** (or **Add to Home screen**). It installs as a standalone app with its own icon, full-screen POS view, and offline Cash support.
+   - *Optional Play Store / APK packaging:* Wrap the live HTTPS URL using **Bubblewrap (Trusted Web Activity / TWA)** without duplicating any application code.
+2. **Windows (POS Terminals & Laptops):**
+   - Open your HTTPS Render URL in **Microsoft Edge** or **Google Chrome** → click the **Install app** icon in the address bar. It installs as a native-feeling Windows desktop window with Start Menu / Desktop shortcuts and offline Cash support.
+   - *Optional `.exe` installer:* Wrap the URL in a lightweight Electron shell only if direct USB/serial thermal printer drivers are later needed.

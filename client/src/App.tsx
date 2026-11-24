@@ -4,6 +4,9 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
+import { VerifyEmailPage } from './pages/VerifyEmailPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { PosPage } from './pages/PosPage';
 import { TransactionsPage } from './pages/TransactionsPage';
 import { ReportsPage } from './pages/ReportsPage';
@@ -32,6 +35,9 @@ function ProtectedRoute({
     );
   }
   if (!user) return <Navigate to="/login" replace />;
+  if (user.role === 'ADMIN' && user.email_verified === false) {
+    return <Navigate to="/verify-email?pending=1" replace />;
+  }
   if (roles && !roles.includes(user.role)) return <Navigate to="/" replace />;
   return <Layout>{children}</Layout>;
 }
@@ -43,6 +49,9 @@ export function App() {
         <BrowserRouter>
           <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/verify-email" element={<VerifyEmailPage />} />
+            <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
             <Route
               path="/"
               element={
@@ -94,7 +103,7 @@ export function App() {
             <Route
               path="/reports"
               element={
-                <ProtectedRoute roles={['ADMIN', 'MANAGER']}>
+                <ProtectedRoute roles={['ADMIN', 'MANAGER', 'CASHIER']}>
                   <ReportsPage />
                 </ProtectedRoute>
               }

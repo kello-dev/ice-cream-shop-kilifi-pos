@@ -5,6 +5,7 @@ export interface User {
   username: string;
   full_name: string;
   email: string | null;
+  email_verified?: boolean;
   role: UserRole;
   is_active: boolean;
   can_manage_products: boolean;
@@ -50,7 +51,31 @@ export interface Product {
   recipe_cost_per_serving?: number | null;
   stock_units: number;
   low_stock_threshold: number;
+  purchase_unit?: string;
+  consumption_unit?: string;
+  scoops_per_packet?: number;
+  last_purchase_cost?: number;
+  in_stock?: boolean;
   is_active: boolean;
+}
+
+export interface OpenOrder {
+  id: string;
+  order_reference: string;
+  customer_label: string | null;
+  terminal_id: string;
+  cashier_id: string;
+  cashier_name?: string;
+  status: 'OPEN' | 'HELD' | 'COMPLETED' | 'CANCELLED';
+  items: CartItem[];
+  subtotal: number;
+  discount_amount: number;
+  discount_reason?: string | null;
+  discount_authorized_by?: string | null;
+  total_amount: number;
+  version: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ShopSettings {
@@ -130,8 +155,9 @@ export interface ReceiptData {
   taxRate: number;
   taxAmount: number;
   totalAmount: number;
-  paymentMethod: 'CASH' | 'MPESA' | 'CARD' | string;
+  paymentMethod: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE' | string;
   paymentStatus: 'PAID' | 'PENDING' | 'FAILED' | 'CANCELLED' | 'TIMED_OUT' | 'REFUNDED';
+  inHousePerson?: string | null;
   payments?: Array<{
     method: string;
     amount: number;

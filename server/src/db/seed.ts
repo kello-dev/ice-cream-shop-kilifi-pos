@@ -43,9 +43,9 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
     const adminHash = await hashPassword(env.seedAdminPassword);
     await tx.query(
       `INSERT INTO users (
-        username, full_name, email, password_hash, role, is_active,
+        username, full_name, email, email_verified, email_verified_at, password_hash, role, is_active,
         can_manage_products, can_manage_inventory, can_authorize_discounts
-      ) VALUES ($1, $2, $3, $4, 'ADMIN', TRUE, TRUE, TRUE, TRUE)
+      ) VALUES ($1, $2, $3, TRUE, NOW(), $4, 'ADMIN', TRUE, TRUE, TRUE, TRUE)
       ON CONFLICT (username) DO NOTHING`,
       [env.seedAdminUsername, env.seedAdminName, 'admin@icecreamshopkilifi.co.ke', adminHash]
     );
@@ -142,47 +142,83 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
     }
 
     // 5. Seed Products per Category (exact menu items & prices)
+    const PRODUCT_IMAGES: Record<string, string> = {
+      'Daily Happiness Dose:Vanilla': '/images/products/vanilla.jpg',
+      'Daily Happiness Dose:Strawberry': '/images/products/strawberry.jpg',
+      'Daily Happiness Dose:Chocolate': '/images/products/chocolate.jpg',
+      'Exotics:Mango': '/images/products/mango.jpg',
+      'Exotics:Banana': '/images/products/banana.jpg',
+      'Exotics:Coconut': '/images/products/coconut.jpg',
+      'Exotics:Peach Melba': '/images/products/peach-melba.jpg',
+      'Exotics:Mint': '/images/products/mint.svg',
+      'Exotics:Coffee': '/images/products/coffee.svg',
+      'Exotics:Pistachio': '/images/products/pistachio.jpg',
+      'Exotics:Blueberry': '/images/products/blueberry.jpg',
+      'Exotics:Pinacolada': '/images/products/pinacolada.jpg',
+      'Exotics:Caramel with nuts': '/images/products/caramel-with-nuts.jpg',
+      'Exotics:Kulfi': '/images/products/kulfi.jpg',
+      'Exotics:Hazelnut': '/images/products/hazelnut.svg',
+      'Exotics:Biskoti': '/images/products/biskoti.svg',
+      'Exotics:Vanilla chocoflakes': '/images/products/vanilla-chocoflakes.svg',
+      'Exotics:Butter scotch': '/images/products/butter-scotch.svg',
+      'Exotics:Salted caramel': '/images/products/salted-caramel.svg',
+      'Exotics:Tutti fruity': '/images/products/tutti-fruity.svg',
+      'Special desserts:Banana Split': '/images/products/banana-split.svg',
+      'Special desserts:Sundae Twist': '/images/products/sundae-twist.svg',
+      'Special desserts:Tutti Fruity': '/images/products/tutti-fruity-dessert.svg',
+      'Special desserts:Big Sundae': '/images/products/big-sundae.svg',
+      'Sorbets:Orange': '/images/products/orange.svg',
+      'Sorbets:Lemon': '/images/products/lemon.svg',
+      'Sorbets:Pineapple': '/images/products/pineapple.svg',
+      'Milkshakes:Medium Milkshake': '/images/products/medium-milkshake.svg',
+    };
+
     for (const flavour of DAILY_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price)
-         VALUES ($1, $2, $3, 150, 250)
-         ON CONFLICT (category_id, name) DO NOTHING`,
-        [categoryIds['Daily Happiness Dose'], flavourIds[flavour], flavour]
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
+         VALUES ($1, $2, $3, 150, 250, $4)
+         ON CONFLICT (category_id, name) DO UPDATE SET
+           image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+        [categoryIds['Daily Happiness Dose'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Daily Happiness Dose:${flavour}`] ?? null]
       );
     }
 
     for (const flavour of EXOTIC_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price)
-         VALUES ($1, $2, $3, 200, 300)
-         ON CONFLICT (category_id, name) DO NOTHING`,
-        [categoryIds['Exotics'], flavourIds[flavour], flavour]
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
+         VALUES ($1, $2, $3, 200, 300, $4)
+         ON CONFLICT (category_id, name) DO UPDATE SET
+           image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+        [categoryIds['Exotics'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Exotics:${flavour}`] ?? null]
       );
     }
 
     for (const item of SPECIAL_DESSERTS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price)
-         VALUES ($1, NULL, $2, $3, NULL)
-         ON CONFLICT (category_id, name) DO NOTHING`,
-        [categoryIds['Special desserts'], item.name, item.price]
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
+         VALUES ($1, NULL, $2, $3, NULL, $4)
+         ON CONFLICT (category_id, name) DO UPDATE SET
+           image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+        [categoryIds['Special desserts'], item.name, item.price, PRODUCT_IMAGES[`Special desserts:${item.name}`] ?? null]
       );
     }
 
     for (const flavour of SORBET_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price)
-         VALUES ($1, $2, $3, 200, 300)
-         ON CONFLICT (category_id, name) DO NOTHING`,
-        [categoryIds['Sorbets'], flavourIds[flavour], flavour]
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
+         VALUES ($1, $2, $3, 200, 300, $4)
+         ON CONFLICT (category_id, name) DO UPDATE SET
+           image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+        [categoryIds['Sorbets'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Sorbets:${flavour}`] ?? null]
       );
     }
 
     await tx.query(
-      `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price)
-       VALUES ($1, NULL, 'Medium Milkshake', 450, NULL)
-       ON CONFLICT (category_id, name) DO NOTHING`,
-      [categoryIds['Milkshakes']]
+      `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
+       VALUES ($1, NULL, 'Medium Milkshake', 450, NULL, $2)
+       ON CONFLICT (category_id, name) DO UPDATE SET
+         image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+      [categoryIds['Milkshakes'], PRODUCT_IMAGES['Milkshakes:Medium Milkshake']]
     );
   });
 }

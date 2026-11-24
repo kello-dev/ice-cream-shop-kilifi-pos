@@ -1,39 +1,45 @@
 import { useEffect, useState } from 'react';
-import { PackageCheck, Plus, Truck } from 'lucide-react';
+import { v4 as uuidv4 } from 'uuid';
+import { Plus, Truck } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import { useSync } from '../context/SyncContext';
 
 export function PurchasesPage() {
+  const { products, refreshCatalog } = useSync();
   const [suppliers, setSuppliers] = useState<any[]>([]);
-  const [orders, setOrders] = useState<any[]>([]);
-  const [ingredients, setIngredients] = useState<any[]>([]);
+  const [purchases, setPurchases] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [successMessage, setSuccessMessage] = useState('');
 
+  // Product Packet-to-Scoop purchase form
+  const [showPurchaseModal, setShowPurchaseModal] = useState(false);
+  const [productId, setProductId] = useState('');
+  const [supplierId, setSupplierId] = useState('');
+  const [packetsPurchased, setPacketsPurchased] = useState('1');
+  const [scoopsPerPacket, setScoopsPerPacket] = useState('23');
+  const [totalCost, setTotalCost] = useState('');
+  const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [notes, setNotes] = useState('');
+  const [clientPurchaseId, setClientPurchaseId] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [modalError, setModalError] = useState('');
+
+  // Supplier modal
   const [showSupplierModal, setShowSupplierModal] = useState(false);
   const [supName, setSupName] = useState('');
   const [supContact, setSupContact] = useState('');
   const [supPhone, setSupPhone] = useState('');
 
-  const [showPoModal, setShowPoModal] = useState(false);
-  const [poSupplierId, setPoSupplierId] = useState('');
-  const [poNotes, setPoNotes] = useState('');
-  const [poItems, setPoItems] = useState<Array<{ ingredientId: string; orderedQty: string; unitCost: string }>>([]);
-
-  const [receiveOrder, setReceiveOrder] = useState<any | null>(null);
-  const [receiveRef, setReceiveRef] = useState('');
-  const [receiveQtys, setReceiveQtys] = useState<Record<string, string>>({});
-
   const loadData = async () => {
     setLoading(true);
     try {
-      const [supRes, ordRes, ingRes] = await Promise.all([
+      const [supRes, purRes] = await Promise.all([
         apiRequest<{ suppliers: any[] }>('/purchases/suppliers'),
-        apiRequest<{ orders: any[] }>('/purchases/orders'),
-        apiRequest<{ ingredients: any[] }>('/ingredients'),
+        apiRequest<{ purchases: any[] }>('/purchases/product-stock'),
       ]);
       setSuppliers(supRes.suppliers);
-      setOrders(ordRes.orders);
-      setIngredients(ingRes.ingredients);
+      setPurchases(purRes.purchases);
     } catch (err: any) {
       setError(err?.message || 'Failed to load purchasing data');
     } finally {
@@ -44,6 +50,92 @@ export function PurchasesPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  const openPurchaseModal = () => {
+    setError('');
+    setModalError('');
+    setSuccessMessage('');
+    const first = products[0];
+    setProductId(first?.id || '');
+    setScoopsPerPacket(String(first?.scoops_per_packet || 1));
+    setSupplierId('');
+    setPacketsPurchased('1');
+    setTotalCost('');
+    setNotes('');
+    setClientPurchaseId(uuidv4());
+    setShowPurchaseModal(true);
+  };
+
+  const handleProductChange = (id: string) => {
+    setProductId(id);
+    const prod = products.find((p) => p.id === id);
+    if (prod) {
+      setScoopsPerPacket(String(prod.scoops_per_packet || 1));
+    }
+  };
+
+  const eqScoops = Math.round(Number(packetsPurchased || 0) * Number(scoopsPerPacket || 0));
+  const costPerScoop = eqScoops > 0 && Number(totalCost) > 0 ? Number(totalCost) / eqScoops : 0;
+
+  const handleSavePurchase = async () => {
+    if (submitting) return;
+    setError('');
+    setModalError('');
+    setSuccessMessage('');
+
+    const pkt = Number(packetsPurchased);
+    const rate = Number(scoopsPerPacket);
+    const cost = totalCost.trim() === '' ? 0 : Number(totalCost);
+
+    if (!productId) {
+      setModalError('Please select a product.');
+      return;
+    }
+    if (!Number.isFinite(pkt) || pkt <= 0) {
+      setModalError('Packets purchased must be a positive number.');
+      return;
+    }
+    if (!Number.isFinite(rate) || rate <= 0) {
+      setModalError('Scoops per packet must be a positive number.');
+      return;
+    }
+    if (Math.round(pkt * rate) <= 0) {
+      setModalError('Total equivalent scoops must be at least 1.');
+      return;
+    }
+    if (!Number.isFinite(cost) || cost < 0) {
+      setModalError('Total purchase cost must be 0 or greater.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ purchase: any }>('/purchases/product-stock', {
+        method: 'POST',
+        body: JSON.stringify({
+          productId,
+          supplierId: supplierId || null,
+          packetsPurchased: pkt,
+          scoopsPerPacket: rate,
+          totalCost: cost,
+          purchaseDate: purchaseDate ? new Date(purchaseDate).toISOString() : undefined,
+          notes: notes || undefined,
+          clientPurchaseId: clientPurchaseId || undefined,
+        }),
+      });
+      const prodName = products.find((p) => p.id === productId)?.name || 'Product';
+      setShowPurchaseModal(false);
+      setSuccessMessage(
+        `Saved purchase: ${pkt} packets (${res.purchase?.total_scoops_received ?? Math.round(pkt * rate)} scoops) added to ${prodName}.`
+      );
+      await loadData();
+      await refreshCatalog();
+    } catch (err: any) {
+      setModalError(err?.message || 'Failed to save stock purchase.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const handleCreateSupplier = async () => {
     setError('');
@@ -62,61 +154,15 @@ export function PurchasesPage() {
     }
   };
 
-  const handleCreatePo = async () => {
-    setError('');
-    try {
-      await apiRequest('/purchases/orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          supplierId: poSupplierId || suppliers[0]?.id,
-          notes: poNotes || null,
-          items: poItems.map((i) => ({
-            ingredientId: i.ingredientId,
-            orderedQty: Number(i.orderedQty),
-            unitCost: Number(i.unitCost),
-          })),
-        }),
-      });
-      setShowPoModal(false);
-      await loadData();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to create purchase order');
-    }
-  };
-
-  const handleReceive = async () => {
-    if (!receiveOrder) return;
-    setError('');
-    try {
-      const items = receiveOrder.items
-        .map((it: any) => ({
-          purchaseOrderItemId: it.id,
-          receivedQty: Number(receiveQtys[it.id] || 0),
-          unitCost: it.unit_cost,
-        }))
-        .filter((i: any) => i.receivedQty > 0);
-
-      await apiRequest(`/purchases/orders/${receiveOrder.id}/receive`, {
-        method: 'POST',
-        body: JSON.stringify({ receiptReference: receiveRef, items }),
-      });
-      setReceiveOrder(null);
-      setReceiveRef('');
-      await loadData();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to receive goods');
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
-            Suppliers & Purchase Orders
+            Purchases & Packet-to-Scoop Inventory
           </h2>
           <p className="text-xs text-kilifi-chocolate-soft">
-            Stock increases only when goods are physically received against a Purchase Order
+            Record packet purchases with per-product conversion rates into scoops and cost per scoop
           </p>
         </div>
         <div className="flex gap-2">
@@ -127,24 +173,10 @@ export function PurchasesPage() {
             <Truck className="h-4 w-4" /> Add Supplier
           </button>
           <button
-            onClick={() => {
-              setPoSupplierId(suppliers[0]?.id || '');
-              setPoItems(
-                ingredients[0]
-                  ? [
-                      {
-                        ingredientId: ingredients[0].id,
-                        orderedQty: '1',
-                        unitCost: String(ingredients[0].purchase_cost),
-                      },
-                    ]
-                  : []
-              );
-              setShowPoModal(true);
-            }}
+            onClick={openPurchaseModal}
             className="inline-flex items-center gap-1.5 rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
           >
-            <Plus className="h-4 w-4" /> New Purchase Order
+            <Plus className="h-4 w-4" /> Record Stock Purchase
           </button>
         </div>
       </div>
@@ -155,74 +187,197 @@ export function PurchasesPage() {
         </div>
       )}
 
+      {successMessage && (
+        <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-sm font-medium text-emerald-800">
+          {successMessage}
+        </div>
+      )}
+
       <div className="rounded-2xl border border-kilifi-cream-border bg-white shadow-sm overflow-x-auto">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-kilifi-cream-border bg-kilifi-cream-warm text-xs uppercase text-kilifi-chocolate-soft">
             <tr>
-              <th className="px-4 py-3">PO #</th>
+              <th className="px-4 py-3">Date</th>
+              <th className="px-4 py-3">Product / Flavour</th>
+              <th className="px-4 py-3">Packets</th>
+              <th className="px-4 py-3">Scoops / Packet</th>
+              <th className="px-4 py-3">Total Scoops Added</th>
+              <th className="px-4 py-3">Total Cost</th>
+              <th className="px-4 py-3">Cost / Scoop</th>
               <th className="px-4 py-3">Supplier</th>
-              <th className="px-4 py-3">Items</th>
-              <th className="px-4 py-3">Est. Total</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3 text-right">Action</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-kilifi-cream-border">
+          <tbody className="divide-y divide-kilifi-cream-border text-xs">
             {loading ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
-                  Loading purchase orders...
+                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                  Loading purchase history...
                 </td>
               </tr>
-            ) : orders.length === 0 ? (
+            ) : purchases.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
-                  No purchase orders yet.
+                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                  No stock purchases recorded yet.
                 </td>
               </tr>
             ) : (
-              orders.map((o) => (
-                <tr key={o.id} className="hover:bg-kilifi-cream-warm/40">
-                  <td className="px-4 py-3 font-mono text-xs font-bold">{o.po_number}</td>
-                  <td className="px-4 py-3 text-xs">{o.supplier_name}</td>
-                  <td className="px-4 py-3 text-xs">
-                    {o.items.map((it: any) => (
-                      <div key={it.id}>
-                        {it.ingredient_name}: {it.received_qty}/{it.ordered_qty} {it.purchase_unit}
-                      </div>
-                    ))}
-                  </td>
+              purchases.map((p) => (
+                <tr key={p.id} className="hover:bg-kilifi-cream-warm/40">
+                  <td className="px-4 py-3">{new Date(p.purchase_date).toLocaleDateString()}</td>
                   <td className="px-4 py-3 font-semibold">
-                    KSh {o.total_estimated_cost.toLocaleString()}
+                    {p.product_name}{' '}
+                    <span className="font-normal text-kilifi-chocolate-soft">({p.category_name})</span>
                   </td>
-                  <td className="px-4 py-3 text-xs">
-                    <span className="rounded-full bg-kilifi-pink-light px-2.5 py-0.5 font-semibold text-kilifi-pink">
-                      {o.status}
-                    </span>
+                  <td className="px-4 py-3">
+                    {p.packets_purchased} {p.purchase_unit}(s)
                   </td>
-                  <td className="px-4 py-3 text-right">
-                    {(o.status === 'ORDERED' || o.status === 'PARTIALLY_RECEIVED') && (
-                      <button
-                        onClick={() => {
-                          const map: Record<string, string> = {};
-                          for (const it of o.items) {
-                            map[it.id] = String(Math.max(0, it.ordered_qty - it.received_qty));
-                          }
-                          setReceiveQtys(map);
-                          setReceiveOrder(o);
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                      >
-                        <PackageCheck className="h-3.5 w-3.5" /> Receive Goods
-                      </button>
-                    )}
+                  <td className="px-4 py-3">{p.scoops_per_packet_snapshot}</td>
+                  <td className="px-4 py-3 font-bold text-emerald-700">
+                    +{p.total_scoops_received} {p.consumption_unit}(s)
                   </td>
+                  <td className="px-4 py-3 font-semibold">KSh {p.total_cost.toLocaleString()}</td>
+                  <td className="px-4 py-3 font-semibold text-kilifi-pink">
+                    KSh {p.cost_per_scoop.toFixed(2)}
+                  </td>
+                  <td className="px-4 py-3">{p.supplier_name || '—'}</td>
                 </tr>
               ))
             )}
           </tbody>
         </table>
       </div>
+
+      {/* Record Packet-to-Scoop Purchase Modal */}
+      {showPurchaseModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-kilifi-chocolate">
+              Record Stock Purchase (Packet → Scoop)
+            </h3>
+            {modalError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {modalError}
+              </div>
+            )}
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Product / Flavour</label>
+                <select
+                  value={productId}
+                  onChange={(e) => handleProductChange(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                >
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.category_name} – {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Packets Purchased</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.1"
+                    value={packetsPurchased}
+                    onChange={(e) => setPacketsPurchased(e.target.value)}
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Scoops per Packet</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    value={scoopsPerPacket}
+                    onChange={(e) => setScoopsPerPacket(e.target.value)}
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-kilifi-cream-warm p-3 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span>Total Equivalent Scoops:</span>
+                  <strong className="text-emerald-700 text-sm">{eqScoops} scoops</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span>Calculated Cost per Scoop:</span>
+                  <strong className="text-kilifi-pink">KSh {costPerScoop.toFixed(2)}</strong>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Total Purchase Cost (KSh)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={totalCost}
+                    onChange={(e) => setTotalCost(e.target.value)}
+                    placeholder="e.g. 3220"
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Purchase Date</label>
+                  <input
+                    type="date"
+                    value={purchaseDate}
+                    onChange={(e) => setPurchaseDate(e.target.value)}
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Supplier (Optional)</label>
+                <select
+                  value={supplierId}
+                  onChange={(e) => setSupplierId(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                >
+                  <option value="">None / Direct</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1">Notes (Optional)</label>
+                <input
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowPurchaseModal(false)}
+                disabled={submitting}
+                className="px-4 py-2 text-sm disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSavePurchase}
+                disabled={submitting}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
+              >
+                {submitting ? 'Saving...' : 'Save Purchase'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add Supplier Modal */}
       {showSupplierModal && (
@@ -258,145 +413,6 @@ export function PurchasesPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white"
               >
                 Save Supplier
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Create PO Modal */}
-      {showPoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-xl rounded-3xl bg-white p-6 shadow-2xl space-y-4">
-            <h3 className="font-bold text-lg">Create Purchase Order</h3>
-            <div className="space-y-3 text-sm">
-              <select
-                value={poSupplierId}
-                onChange={(e) => setPoSupplierId(e.target.value)}
-                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-              >
-                {suppliers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                value={poNotes}
-                onChange={(e) => setPoNotes(e.target.value)}
-                placeholder="Notes (optional)"
-                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-              />
-              {poItems.map((it, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-2">
-                  <select
-                    value={it.ingredientId}
-                    onChange={(e) => {
-                      const next = [...poItems];
-                      next[idx].ingredientId = e.target.value;
-                      setPoItems(next);
-                    }}
-                    className="col-span-6 rounded-xl border px-2 py-2 text-xs"
-                  >
-                    {ingredients.map((i) => (
-                      <option key={i.id} value={i.id}>
-                        {i.name} ({i.purchase_unit})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    value={it.orderedQty}
-                    onChange={(e) => {
-                      const next = [...poItems];
-                      next[idx].orderedQty = e.target.value;
-                      setPoItems(next);
-                    }}
-                    placeholder="Qty"
-                    className="col-span-3 rounded-xl border px-2 py-2 text-xs"
-                  />
-                  <input
-                    type="number"
-                    value={it.unitCost}
-                    onChange={(e) => {
-                      const next = [...poItems];
-                      next[idx].unitCost = e.target.value;
-                      setPoItems(next);
-                    }}
-                    placeholder="Cost"
-                    className="col-span-3 rounded-xl border px-2 py-2 text-xs"
-                  />
-                </div>
-              ))}
-              <button
-                type="button"
-                onClick={() =>
-                  ingredients[0] &&
-                  setPoItems([
-                    ...poItems,
-                    {
-                      ingredientId: ingredients[0].id,
-                      orderedQty: '1',
-                      unitCost: String(ingredients[0].purchase_cost),
-                    },
-                  ])
-                }
-                className="text-xs font-semibold text-kilifi-pink hover:underline"
-              >
-                + Add Line Item
-              </button>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setShowPoModal(false)} className="px-4 py-2 text-sm">
-                Cancel
-              </button>
-              <button
-                onClick={handleCreatePo}
-                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white"
-              >
-                Create PO
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Receive Goods Modal */}
-      {receiveOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-2xl space-y-4">
-            <h3 className="font-bold text-lg">Receive Goods: {receiveOrder.po_number}</h3>
-            <input
-              value={receiveRef}
-              onChange={(e) => setReceiveRef(e.target.value)}
-              placeholder="Delivery Note / GRN Reference"
-              className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
-            />
-            <div className="space-y-2 text-xs">
-              {receiveOrder.items.map((it: any) => (
-                <div key={it.id} className="flex items-center justify-between gap-2">
-                  <span>
-                    {it.ingredient_name} ({it.purchase_unit})
-                  </span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={receiveQtys[it.id] || ''}
-                    onChange={(e) => setReceiveQtys({ ...receiveQtys, [it.id]: e.target.value })}
-                    className="w-28 rounded-lg border px-2 py-1 text-right"
-                  />
-                </div>
-              ))}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setReceiveOrder(null)} className="px-4 py-2 text-sm">
-                Cancel
-              </button>
-              <button
-                onClick={handleReceive}
-                className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white"
-              >
-                Confirm Goods Received
               </button>
             </div>
           </div>

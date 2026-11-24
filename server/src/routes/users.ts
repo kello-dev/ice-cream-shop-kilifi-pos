@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { generateSecureEmailToken, sendTransactionalEmail } from '../services/emailService.js';
 import { hashPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
 
@@ -12,7 +14,7 @@ usersRouter.use(requireAuth);
 usersRouter.get('/', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
     const result = await getDb().query(
-      `SELECT id, username, full_name, email, role, is_active,
+      `SELECT id, username, full_name, email, email_verified, role, is_active,
               can_manage_products, can_manage_inventory, can_authorize_discounts,
               can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts,
               created_at, updated_at
@@ -49,6 +51,11 @@ usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
     }
 
     const data = parsed.data;
+    if (data.role === 'ADMIN' && (!data.email || !data.email.trim())) {
+      res.status(400).json({ error: 'A valid email address is required for Administrator accounts.' });
+      return;
+    }
+
     const passwordHash = await hashPassword(data.password);
 
     const canManageProducts = data.role === 'ADMIN' ? true : Boolean(data.can_manage_products);
@@ -60,11 +67,11 @@ usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
 
     const result = await getDb().query(
       `INSERT INTO users (
-        username, full_name, email, password_hash, role, is_active,
+        username, full_name, email, email_verified, password_hash, role, is_active,
         can_manage_products, can_manage_inventory, can_authorize_discounts,
         can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, created_by
-      ) VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10, $11, $12)
-      RETURNING id, username, full_name, email, role, is_active,
+      ) VALUES ($1, $2, $3, FALSE, $4, $5, TRUE, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING id, username, full_name, email, email_verified, role, is_active,
                 can_manage_products, can_manage_inventory, can_authorize_discounts,
                 can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, created_at`,
       [
@@ -84,16 +91,36 @@ usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
     );
 
     const created = result.rows[0];
+    let verificationEmailSent = false;
+    if (created.email) {
+      const { rawToken, tokenHash } = generateSecureEmailToken();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await getDb().query(
+        `INSERT INTO email_tokens (user_id, purpose, token_hash, expires_at)
+         VALUES ($1, 'EMAIL_VERIFICATION', $2, $3)`,
+        [created.id, tokenHash, expiresAt]
+      );
+      const verifyUrl = `${env.email.appBaseUrl}/verify-email?token=${encodeURIComponent(rawToken)}`;
+      const delivery = await sendTransactionalEmail({
+        to: created.email,
+        subject: 'Verify your Ice Cream Shop Kilifi POS email',
+        text: `Hello ${created.full_name},\n\nVerify your POS account email by opening this link (valid for 24 hours):\n${verifyUrl}\n`,
+        html: `<p>Hello ${created.full_name},</p><p>Verify your Ice Cream Shop Kilifi POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+        meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
+      });
+      verificationEmailSent = delivery.delivered;
+    }
+
     await recordAudit({
       actorId: req.user!.id,
       action: 'USER_CREATED',
       entityType: 'user',
       entityId: created.id,
-      details: { username: created.username, role: created.role },
+      details: { username: created.username, role: created.role, verificationEmailSent },
       terminalId: req.terminalId,
     });
 
-    res.status(201).json({ user: created });
+    res.status(201).json({ user: created, verificationEmailSent });
   } catch (err: any) {
     if (err?.code === '23505') {
       res.status(409).json({ error: 'Username already exists' });

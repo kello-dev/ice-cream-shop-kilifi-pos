@@ -1,3 +1,5 @@
+import { useState } from 'react';
+
 export function BrandLogo({
   compact = false,
   showTagline = true,
@@ -5,12 +7,19 @@ export function BrandLogo({
   compact?: boolean;
   showTagline?: boolean;
 }) {
+  const [logoSrc, setLogoSrc] = useState('/images/client-logo.jpg');
+
   return (
     <div className="flex items-center gap-3">
       <img
-        src="/logo.svg"
+        src={logoSrc}
+        onError={() => setLogoSrc('/logo.svg')}
         alt="Ice Cream Shop Kilifi Logo"
-        className={compact ? 'h-10 w-10 rounded-full shadow-sm' : 'h-14 w-14 rounded-full shadow-md'}
+        className={
+          compact
+            ? 'h-10 w-10 rounded-full object-cover shadow-sm'
+            : 'h-14 w-14 rounded-full object-cover shadow-md'
+        }
       />
       <div>
         <h1

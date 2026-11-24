@@ -1,11 +1,15 @@
 {
+  "id": "/",
   "name": "Ice Cream Shop Kilifi – POS",
   "short_name": "Kilifi POS",
   "description": "Scoops of Happiness, Sweet Memories. Offline-first POS & Business Management System.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#FFFDF7",
   "theme_color": "#D81B60",
+  "categories": ["business", "productivity", "shopping"],
   "icons": [
     {
       "src": "/logo.svg",

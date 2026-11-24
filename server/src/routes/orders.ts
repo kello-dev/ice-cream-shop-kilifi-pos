@@ -1,0 +1,293 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { getDb } from '../db/pool.js';
+import { requireAuth } from '../middleware/auth.js';
+import { recordAudit } from '../utils/audit.js';
+
+export const ordersRouter = Router();
+
+ordersRouter.use(requireAuth);
+
+const orderItemSchema = z.object({
+  key: z.string().min(1),
+  productId: z.string().uuid(),
+  productName: z.string().min(1),
+  categoryName: z.string().min(1),
+  flavourId: z.string().uuid().nullable().optional(),
+  flavourName: z.string().nullable().optional(),
+  hasToppings: z.boolean().default(false),
+  quantity: z.number().int().min(1).max(500),
+  unitPrice: z.number().min(0),
+});
+
+const createOrderSchema = z.object({
+  customerLabel: z.string().trim().max(120).optional(),
+  terminalId: z.string().trim().min(1).max(64).default('WEB-POS-1'),
+  status: z.enum(['OPEN', 'HELD']).default('HELD'),
+  items: z.array(orderItemSchema).min(1),
+  discountAmount: z.number().min(0).default(0),
+  discountReason: z.string().trim().max(240).optional(),
+  discountAuthorizedBy: z.string().uuid().nullable().optional(),
+});
+
+ordersRouter.get('/', async (req, res, next) => {
+  try {
+    const isCashier = req.user!.role === 'CASHIER';
+    const statusParam = typeof req.query.status === 'string' ? req.query.status : null;
+
+    const conditions: string[] = [];
+    const params: any[] = [];
+
+    if (statusParam) {
+      params.push(statusParam);
+      conditions.push(`o.status = $${params.length}`);
+    } else {
+      conditions.push(`o.status IN ('OPEN', 'HELD')`);
+    }
+
+    if (isCashier) {
+      params.push(req.user!.id);
+      conditions.push(`o.cashier_id = $${params.length}`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await getDb().query(
+      `SELECT o.*, u.full_name AS cashier_name, u.username AS cashier_username
+       FROM open_orders o
+       JOIN users u ON u.id = o.cashier_id
+       ${where}
+       ORDER BY o.updated_at DESC
+       LIMIT 100`,
+      params
+    );
+
+    res.json({
+      orders: result.rows.map((o) => ({
+        ...o,
+        subtotal: Number(o.subtotal),
+        discount_amount: Number(o.discount_amount),
+        total_amount: Number(o.total_amount),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+ordersRouter.post('/', async (req, res, next) => {
+  try {
+    const parsed = createOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid open order payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const d = parsed.data;
+    const subtotal = Number(
+      d.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0).toFixed(2)
+    );
+    const totalAmount = Math.max(0, Number((subtotal - d.discountAmount).toFixed(2)));
+    const termPrefix = d.terminalId.replace(/[^A-Z0-9]/gi, '').slice(0, 4).toUpperCase() || 'POS';
+    const orderRef = `ORD-${termPrefix}-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const result = await getDb().query(
+      `INSERT INTO open_orders (
+        order_reference, customer_label, terminal_id, cashier_id, status,
+        items, subtotal, discount_amount, discount_reason, discount_authorized_by, total_amount
+      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
+      RETURNING *`,
+      [
+        orderRef,
+        d.customerLabel || null,
+        d.terminalId,
+        req.user!.id,
+        d.status,
+        JSON.stringify(d.items),
+        subtotal,
+        d.discountAmount,
+        d.discountReason ?? null,
+        d.discountAuthorizedBy ?? null,
+        totalAmount,
+      ]
+    );
+
+    const created = result.rows[0];
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'OPEN_ORDER_CREATED',
+      entityType: 'open_order',
+      entityId: created.id,
+      details: { order_reference: orderRef, status: d.status, total_amount: totalAmount },
+      terminalId: d.terminalId,
+    });
+
+    res.status(201).json({
+      order: {
+        ...created,
+        subtotal: Number(created.subtotal),
+        discount_amount: Number(created.discount_amount),
+        total_amount: Number(created.total_amount),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const updateOrderSchema = z.object({
+  customerLabel: z.string().trim().max(120).nullable().optional(),
+  status: z.enum(['OPEN', 'HELD']).optional(),
+  items: z.array(orderItemSchema).min(1).optional(),
+  discountAmount: z.number().min(0).optional(),
+  discountReason: z.string().trim().max(240).nullable().optional(),
+  discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  expectedVersion: z.number().int().positive().optional(),
+});
+
+ordersRouter.patch('/:id', async (req, res, next) => {
+  try {
+    const parsed = updateOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid order update', details: parsed.error.flatten() });
+      return;
+    }
+
+    const orderId = String(req.params.id);
+    const d = parsed.data;
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const existingRes = await tx.query('SELECT * FROM open_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const existing = existingRes.rows[0];
+      if (!existing) return { status: 404, error: 'Order not found' };
+
+      if (existing.status !== 'OPEN' && existing.status !== 'HELD') {
+        return { status: 400, error: `Cannot modify order in status ${existing.status}` };
+      }
+
+      if (req.user!.role === 'CASHIER' && existing.cashier_id !== req.user!.id) {
+        return { status: 403, error: 'Cannot overwrite another cashier active order' };
+      }
+
+      if (d.expectedVersion !== undefined && Number(existing.version) !== d.expectedVersion) {
+        return { status: 409, error: 'Order was updated elsewhere. Refresh order queue and retry.' };
+      }
+
+      const nextItems = d.items ?? existing.items;
+      const subtotal = Number(
+        (nextItems as Array<{ unitPrice: number; quantity: number }>)
+          .reduce((s, i) => s + Number(i.unitPrice) * Number(i.quantity), 0)
+          .toFixed(2)
+      );
+      const nextDiscount = d.discountAmount ?? Number(existing.discount_amount);
+      const totalAmount = Math.max(0, Number((subtotal - nextDiscount).toFixed(2)));
+
+      const updatedRes = await tx.query(
+        `UPDATE open_orders SET
+          customer_label = $1,
+          status = $2,
+          items = $3::jsonb,
+          subtotal = $4,
+          discount_amount = $5,
+          discount_reason = $6,
+          discount_authorized_by = $7,
+          total_amount = $8,
+          version = version + 1,
+          updated_at = NOW()
+         WHERE id = $9
+         RETURNING *`,
+        [
+          d.customerLabel === undefined ? existing.customer_label : d.customerLabel,
+          d.status ?? existing.status,
+          JSON.stringify(nextItems),
+          subtotal,
+          nextDiscount,
+          d.discountReason === undefined ? existing.discount_reason : d.discountReason,
+          d.discountAuthorizedBy === undefined ? existing.discount_authorized_by : d.discountAuthorizedBy,
+          totalAmount,
+          orderId,
+        ]
+      );
+
+      return { status: 200, order: updatedRes.rows[0] };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const o = outcome.order;
+    res.json({
+      order: {
+        ...o,
+        subtotal: Number(o.subtotal),
+        discount_amount: Number(o.discount_amount),
+        total_amount: Number(o.total_amount),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const cancelOrderSchema = z.object({
+  reason: z.string().trim().min(3).max(240),
+});
+
+ordersRouter.post('/:id/cancel', async (req, res, next) => {
+  try {
+    const parsed = cancelOrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Cancellation reason (min 3 characters) is required' });
+      return;
+    }
+
+    if (req.user!.role === 'CASHIER') {
+      res.status(403).json({ error: 'Admin or Manager authorization is required to cancel an open order' });
+      return;
+    }
+
+    const orderId = String(req.params.id);
+    const outcome = await getDb().transaction(async (tx) => {
+      const existingRes = await tx.query('SELECT * FROM open_orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const existing = existingRes.rows[0];
+      if (!existing) return { status: 404, error: 'Order not found' };
+      if (existing.status !== 'OPEN' && existing.status !== 'HELD') {
+        return { status: 400, error: `Order is already ${existing.status}` };
+      }
+
+      await tx.query(
+        `UPDATE open_orders SET
+          status = 'CANCELLED',
+          cancelled_by = $1,
+          cancel_reason = $2,
+          version = version + 1,
+          updated_at = NOW()
+         WHERE id = $3`,
+        [req.user!.id, parsed.data.reason, orderId]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'OPEN_ORDER_CANCELLED',
+          entityType: 'open_order',
+          entityId: orderId,
+          details: { order_reference: existing.order_reference, reason: parsed.data.reason },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return { status: 200 };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({ message: 'Order cancelled' });
+  } catch (err) {
+    next(err);
+  }
+});

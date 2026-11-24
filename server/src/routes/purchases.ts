@@ -310,3 +310,179 @@ purchasesRouter.post('/orders/:id/receive', async (req, res, next) => {
     next(err);
   }
 });
+
+// Product Stock Purchases (Packet-to-Scoop Conversion)
+purchasesRouter.get('/product-stock', async (_req, res, next) => {
+  try {
+    const result = await getDb().query(
+      `SELECT pp.*, p.name AS product_name, c.name AS category_name,
+              p.purchase_unit, p.consumption_unit,
+              s.name AS supplier_name, u.full_name AS actor_name
+       FROM product_purchases pp
+       JOIN products p ON p.id = pp.product_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN suppliers s ON s.id = pp.supplier_id
+       LEFT JOIN users u ON u.id = pp.actor_id
+       ORDER BY pp.purchase_date DESC, pp.created_at DESC
+       LIMIT 200`
+    );
+
+    res.json({
+      purchases: result.rows.map((r) => ({
+        ...r,
+        packets_purchased: Number(r.packets_purchased),
+        scoops_per_packet_snapshot: Number(r.scoops_per_packet_snapshot),
+        total_scoops_received: Number(r.total_scoops_received),
+        total_cost: Number(r.total_cost),
+        cost_per_scoop: Number(r.cost_per_scoop),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const productStockPurchaseSchema = z.object({
+  productId: z.string().uuid(),
+  supplierId: z.string().uuid().nullable().optional(),
+  packetsPurchased: z.number().finite().positive(),
+  scoopsPerPacket: z.number().finite().positive().optional(),
+  totalCost: z.number().finite().min(0),
+  purchaseDate: z.string().optional(),
+  notes: z.string().trim().max(400).optional(),
+  clientPurchaseId: z.string().uuid().optional(),
+});
+
+purchasesRouter.post('/product-stock', async (req, res, next) => {
+  try {
+    if (!canManagePurchasing(req.user)) {
+      res.status(403).json({ error: 'Not authorized to record product purchases' });
+      return;
+    }
+
+    const parsed = productStockPurchaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid product purchase payload', details: parsed.error.flatten() });
+      return;
+    }
+
+    const d = parsed.data;
+    const outcome = await getDb().transaction(async (tx) => {
+      if (d.clientPurchaseId) {
+        const dupRes = await tx.query<{ id: string }>(
+          'SELECT id FROM product_purchases WHERE client_purchase_id = $1',
+          [d.clientPurchaseId]
+        );
+        if (dupRes.rows.length > 0) {
+          return {
+            status: 409,
+            error: 'Duplicate stock purchase submission ignored. This purchase was already recorded.',
+          };
+        }
+      }
+
+      const prodRes = await tx.query<{
+        id: string;
+        name: string;
+        flavour_id: string | null;
+        scoops_per_packet: string;
+      }>('SELECT id, name, flavour_id, scoops_per_packet FROM products WHERE id = $1 FOR UPDATE', [
+        d.productId,
+      ]);
+      const prod = prodRes.rows[0];
+      if (!prod) return { status: 404, error: 'Product not found' };
+
+      const conversionRate = d.scoopsPerPacket ?? Number(prod.scoops_per_packet || 1);
+      const totalScoopsReceived = Math.round(d.packetsPurchased * conversionRate);
+      if (totalScoopsReceived <= 0) {
+        return { status: 400, error: 'Total equivalent scoops must be at least 1' };
+      }
+
+      const costPerScoop = Number((d.totalCost / totalScoopsReceived).toFixed(4));
+
+      const insRes = await tx.query(
+        `INSERT INTO product_purchases (
+          product_id, supplier_id, packets_purchased, scoops_per_packet_snapshot,
+          total_scoops_received, total_cost, cost_per_scoop, purchase_date, notes, actor_id,
+          client_purchase_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        RETURNING *`,
+        [
+          prod.id,
+          d.supplierId ?? null,
+          d.packetsPurchased,
+          conversionRate,
+          totalScoopsReceived,
+          d.totalCost,
+          costPerScoop,
+          d.purchaseDate ? new Date(d.purchaseDate) : new Date(),
+          d.notes ?? null,
+          req.user!.id,
+          d.clientPurchaseId ?? null,
+        ]
+      );
+
+      await tx.query(
+        `UPDATE products SET
+          stock_units = stock_units + $1,
+          scoops_per_packet = $2,
+          last_purchase_cost = $3,
+          updated_at = NOW()
+         WHERE id = $4`,
+        [totalScoopsReceived, conversionRate, d.totalCost, prod.id]
+      );
+
+      if (prod.flavour_id) {
+        await tx.query(
+          'UPDATE flavours SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2',
+          [totalScoopsReceived, prod.flavour_id]
+        );
+      }
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PRODUCT_PURCHASE_RECORDED',
+          entityType: 'product_purchase',
+          entityId: insRes.rows[0].id,
+          details: {
+            product: prod.name,
+            packets_purchased: d.packetsPurchased,
+            scoops_per_packet: conversionRate,
+            total_scoops_received: totalScoopsReceived,
+            total_cost: d.totalCost,
+            cost_per_scoop: costPerScoop,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 201, purchase: insRes.rows[0] };
+    });
+
+    if (outcome.status !== 201) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const p = outcome.purchase;
+    res.status(201).json({
+      purchase: {
+        ...p,
+        packets_purchased: Number(p.packets_purchased),
+        scoops_per_packet_snapshot: Number(p.scoops_per_packet_snapshot),
+        total_scoops_received: Number(p.total_scoops_received),
+        total_cost: Number(p.total_cost),
+        cost_per_scoop: Number(p.cost_per_scoop),
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Duplicate stock purchase submission ignored. This purchase was already recorded.' });
+      return;
+    }
+    console.error('Stock purchase recording failed:', err);
+    res.status(500).json({ error: 'Database error while recording stock purchase. No stock was updated.' });
+  }
+});

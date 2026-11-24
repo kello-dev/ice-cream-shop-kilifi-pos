@@ -24,7 +24,8 @@ export function setAuthToken(token: string | null): void {
 export class ApiError extends Error {
   constructor(
     public status: number,
-    message: string
+    message: string,
+    public code?: string
   ) {
     super(message);
   }
@@ -44,20 +45,69 @@ export async function apiRequest<T = any>(
   }
   headers.set('X-Terminal-Id', getTerminalId());
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new ApiError(
+        0,
+        'You appear to be offline. Please reconnect to the network and try again.'
+      );
+    }
+    throw new ApiError(
+      0,
+      'Unable to reach the POS server. Check that the backend is running and network/CORS settings allow access.'
+    );
+  }
 
   if (!res.ok) {
-    let errorMessage = `Request failed (${res.status})`;
+    let serverMessage = '';
+    let serverCode: string | undefined;
     try {
       const data = await res.json();
-      if (data?.error) errorMessage = data.error;
+      if (data?.error) serverMessage = data.error;
+      if (data?.code) serverCode = String(data.code);
     } catch {
       // ignore json parse error
     }
-    throw new ApiError(res.status, errorMessage);
+
+    if (res.status === 401) {
+      throw new ApiError(401, serverMessage || 'Your session has expired. Please sign in again.', serverCode);
+    }
+    if (res.status === 403) {
+      throw new ApiError(
+        403,
+        serverMessage || 'Permission denied. Your account is not authorised for this action.',
+        serverCode
+      );
+    }
+    if (res.status === 400 || res.status === 422) {
+      throw new ApiError(
+        res.status,
+        serverMessage || 'Invalid request details. Please check your input and try again.',
+        serverCode
+      );
+    }
+    if (res.status === 409) {
+      throw new ApiError(
+        409,
+        serverMessage || 'Duplicate or conflicting request. Please refresh and verify.',
+        serverCode
+      );
+    }
+    if (res.status >= 500) {
+      throw new ApiError(
+        res.status,
+        serverMessage || 'A server or database error occurred. Please try again.',
+        serverCode
+      );
+    }
+
+    throw new ApiError(res.status, serverMessage || `Request failed (${res.status})`, serverCode);
   }
 
   const contentType = res.headers.get('content-type') || '';

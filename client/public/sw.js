@@ -1,5 +1,39 @@
-const CACHE_NAME = 'kilifi-pos-v2';
-const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/logo.svg'];
+const CACHE_NAME = 'kilifi-pos-v3';
+const APP_SHELL = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/logo.svg',
+  '/images/client-logo.jpg',
+  '/images/products/vanilla.jpg',
+  '/images/products/strawberry.jpg',
+  '/images/products/chocolate.jpg',
+  '/images/products/mango.jpg',
+  '/images/products/banana.jpg',
+  '/images/products/coconut.jpg',
+  '/images/products/peach-melba.jpg',
+  '/images/products/mint.svg',
+  '/images/products/coffee.svg',
+  '/images/products/pistachio.jpg',
+  '/images/products/blueberry.jpg',
+  '/images/products/pinacolada.jpg',
+  '/images/products/caramel-with-nuts.jpg',
+  '/images/products/kulfi.jpg',
+  '/images/products/hazelnut.svg',
+  '/images/products/biskoti.svg',
+  '/images/products/vanilla-chocoflakes.svg',
+  '/images/products/butter-scotch.svg',
+  '/images/products/salted-caramel.svg',
+  '/images/products/tutti-fruity.svg',
+  '/images/products/banana-split.svg',
+  '/images/products/sundae-twist.svg',
+  '/images/products/tutti-fruity-dessert.svg',
+  '/images/products/big-sundae.svg',
+  '/images/products/orange.svg',
+  '/images/products/lemon.svg',
+  '/images/products/pineapple.svg',
+  '/images/products/medium-milkshake.svg',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

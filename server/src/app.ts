@@ -17,6 +17,7 @@ import { ingredientsRouter } from './routes/ingredients.js';
 import { recipesRouter } from './routes/recipes.js';
 import { purchasesRouter } from './routes/purchases.js';
 import { shiftsRouter } from './routes/shifts.js';
+import { ordersRouter } from './routes/orders.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -52,6 +53,7 @@ export function createApp() {
   app.use('/api/recipes', recipesRouter);
   app.use('/api/purchases', purchasesRouter);
   app.use('/api/shifts', shiftsRouter);
+  app.use('/api/orders', ordersRouter);
 
   // Serve built frontend in single-container production if available
   const clientDist = path.resolve(__dirname, '../../client/dist');

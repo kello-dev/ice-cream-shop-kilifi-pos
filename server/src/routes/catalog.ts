@@ -40,6 +40,9 @@ catalogRouter.get('/', async (_req, res, next) => {
         ...p,
         base_price: Number(p.base_price),
         toppings_price: p.toppings_price !== null ? Number(p.toppings_price) : null,
+        scoops_per_packet: Number(p.scoops_per_packet || 1),
+        last_purchase_cost: p.last_purchase_cost !== null ? Number(p.last_purchase_cost) : 0,
+        in_stock: Number(p.stock_units) > 0,
         has_recipe: Boolean(p.recipe_id),
         recipe_cost_per_serving:
           p.recipe_cost_per_serving !== null && p.recipe_cost_per_serving !== undefined
@@ -127,6 +130,9 @@ const updateProductSchema = z.object({
   toppings_price: z.number().min(0).nullable().optional(),
   stock_units: z.number().int().min(0).optional(),
   low_stock_threshold: z.number().int().min(0).optional(),
+  purchase_unit: z.string().trim().min(1).max(32).optional(),
+  consumption_unit: z.string().trim().min(1).max(32).optional(),
+  scoops_per_packet: z.number().positive().optional(),
   is_active: z.boolean().optional(),
 });
 
@@ -145,6 +151,9 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
       d.image_url !== undefined ||
       d.base_price !== undefined ||
       d.toppings_price !== undefined ||
+      d.purchase_unit !== undefined ||
+      d.consumption_unit !== undefined ||
+      d.scoops_per_packet !== undefined ||
       d.is_active !== undefined;
 
     const isInventoryChange = d.stock_units !== undefined || d.low_stock_threshold !== undefined;
@@ -179,9 +188,12 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
         toppings_price = $5,
         stock_units = $6,
         low_stock_threshold = $7,
-        is_active = $8,
+        purchase_unit = $8,
+        consumption_unit = $9,
+        scoops_per_packet = $10,
+        is_active = $11,
         updated_at = NOW()
-       WHERE id = $9
+       WHERE id = $12
        RETURNING *`,
       [
         d.name ?? existing.name,
@@ -191,6 +203,9 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
         d.toppings_price === undefined ? existing.toppings_price : d.toppings_price,
         d.stock_units ?? existing.stock_units,
         d.low_stock_threshold ?? existing.low_stock_threshold,
+        d.purchase_unit ?? existing.purchase_unit,
+        d.consumption_unit ?? existing.consumption_unit,
+        d.scoops_per_packet ?? existing.scoops_per_packet,
         d.is_active ?? existing.is_active,
         req.params.id,
       ]

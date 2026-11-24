@@ -1,28 +1,74 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Lock, User as UserIcon } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Lock, Mail, User as UserIcon } from 'lucide-react';
+import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { BrandLogo } from '../components/BrandLogo';
 
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, logout } = useAuth();
   const navigate = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const [verificationRequired, setVerificationRequired] = useState(false);
+  const [resendEmail, setResendEmail] = useState('');
+  const [resending, setResending] = useState(false);
+  const [resendNotice, setResendNotice] = useState('');
+  const [resendError, setResendError] = useState('');
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setVerificationRequired(false);
+    setResendNotice('');
+    setResendError('');
     setSubmitting(true);
     try {
-      await login(username, password);
+      const signedInUser = await login(username, password);
+      if (signedInUser.role === 'ADMIN' && signedInUser.email_verified === false) {
+        logout();
+        setVerificationRequired(true);
+        setResendEmail(signedInUser.email || '');
+        setError('Administrator email verification is required before accessing protected functions.');
+        return;
+      }
       navigate('/');
     } catch (err: any) {
+      if (err?.code === 'EMAIL_VERIFICATION_REQUIRED') {
+        setVerificationRequired(true);
+      }
       setError(err?.message || 'Sign in failed');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResendNotice('');
+    setResendError('');
+    const trimmed = resendEmail.trim();
+    if (!trimmed) {
+      setResendError('Please enter your administrator email address.');
+      return;
+    }
+    setResending(true);
+    try {
+      const res = await apiRequest<{ message: string }>('/auth/resend-verification', {
+        method: 'POST',
+        body: JSON.stringify({ email: trimmed }),
+      });
+      setResendNotice(
+        res.message ||
+          'If an unverified active account exists for that email, a verification link has been sent.'
+      );
+    } catch (err: any) {
+      setResendError(err?.message || 'Unable to resend verification email.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -88,7 +134,51 @@ export function LoginPage() {
           >
             {submitting ? 'Signing in...' : 'Open POS Terminal'}
           </button>
+
+          <div className="text-center pt-1">
+            <Link
+              to="/forgot-password"
+              className="text-xs font-medium text-kilifi-pink hover:underline"
+            >
+              Forgot Password?
+            </Link>
+          </div>
         </form>
+
+        {verificationRequired && (
+          <form
+            onSubmit={handleResendVerification}
+            className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-3"
+          >
+            <div className="text-xs font-semibold text-amber-900">
+              Email Verification Required
+            </div>
+            <p className="text-xs text-amber-800">
+              Your administrator email address must be verified before signing in to protected POS
+              functions. Request a fresh verification link below:
+            </p>
+            <div className="relative">
+              <Mail className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
+              <input
+                type="email"
+                required
+                value={resendEmail}
+                onChange={(e) => setResendEmail(e.target.value)}
+                placeholder="admin@icecreamshopkilifi.co.ke"
+                className="w-full rounded-xl border border-amber-300 bg-white pl-9 pr-3 py-2 text-xs focus:border-kilifi-pink focus:outline-none"
+              />
+            </div>
+            {resendError && <div className="text-xs text-red-700">{resendError}</div>}
+            {resendNotice && <div className="text-xs text-emerald-800">{resendNotice}</div>}
+            <button
+              type="submit"
+              disabled={resending}
+              className="w-full rounded-xl bg-kilifi-chocolate py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-60"
+            >
+              {resending ? 'Sending...' : 'Resend Verification Email'}
+            </button>
+          </form>
+        )}
       </div>
     </div>
   );

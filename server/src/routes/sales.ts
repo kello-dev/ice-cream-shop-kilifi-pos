@@ -18,28 +18,31 @@ const saleItemSchema = z.object({
 });
 
 const paymentLegSchema = z.object({
-  method: z.enum(['CASH', 'MPESA', 'CARD']),
+  method: z.enum(['CASH', 'MPESA', 'CARD', 'IN_HOUSE']),
   amount: z.number().positive(),
   amountTendered: z.number().min(0).optional(),
   transactionReference: z.string().trim().max(120).optional(),
   mpesaPhone: z.string().trim().max(24).optional(),
   mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
+  inHousePerson: z.string().trim().max(140).optional(),
 });
 
 const createSaleSchema = z.object({
   clientTxId: z.string().uuid().optional(),
   receiptNumber: z.string().trim().max(64).optional(),
+  openOrderId: z.string().uuid().optional(),
   terminalId: z.string().trim().min(1).max(64).default('WEB-POS-1'),
   items: z.array(saleItemSchema).min(1),
   discountAmount: z.number().min(0).optional(),
   discountReason: z.string().trim().max(240).optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
   payments: z.array(paymentLegSchema).min(1).optional(),
-  paymentMethod: z.enum(['CASH', 'MPESA', 'CARD']).optional(),
+  paymentMethod: z.enum(['CASH', 'MPESA', 'CARD', 'IN_HOUSE']).optional(),
   mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
   amountTendered: z.number().min(0).optional(),
   transactionReference: z.string().trim().max(120).optional(),
   mpesaPhone: z.string().trim().max(24).optional(),
+  inHousePerson: z.string().trim().max(140).optional(),
 });
 
 salesRouter.post('/', async (req, res, next) => {
@@ -91,7 +94,8 @@ salesRouter.get('/', async (req, res, next) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = Math.min(Number(req.query.limit || 100), 500);
+    const parsedLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(Math.floor(parsedLimit), 500) : 100;
 
     const salesRes = await getDb().query(
       `SELECT s.*, u.full_name AS cashier_name, u.username AS cashier_username
@@ -163,7 +167,12 @@ salesRouter.get('/', async (req, res, next) => {
 
 salesRouter.get('/:id/payment-status', async (req, res, next) => {
   try {
-    const saleId = String(req.params.id);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid sale ID' });
+      return;
+    }
+    const saleId = idCheck.data;
     const saleRes = await getDb().query(
       'SELECT id, receipt_number, total_amount, status, cashier_id FROM sales WHERE id = $1',
       [saleId]
@@ -215,7 +224,12 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
       return;
     }
 
-    const saleId = String(req.params.id);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid sale ID' });
+      return;
+    }
+    const saleId = idCheck.data;
     const saleRes = await getDb().query('SELECT * FROM sales WHERE id = $1', [saleId]);
     const sale = saleRes.rows[0];
     if (!sale) {

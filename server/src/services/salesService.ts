@@ -18,17 +18,19 @@ export interface SaleItemInput {
 export type MpesaMode = 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
 
 export interface PaymentLegInput {
-  method: 'CASH' | 'MPESA' | 'CARD';
+  method: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
   amount: number;
   amountTendered?: number;
   transactionReference?: string;
   mpesaPhone?: string;
   mpesaMode?: MpesaMode;
+  inHousePerson?: string;
 }
 
 export interface CreateSaleInput {
   clientTxId?: string;
   receiptNumber?: string;
+  openOrderId?: string;
   terminalId: string;
   items: SaleItemInput[];
   discountAmount?: number;
@@ -36,11 +38,12 @@ export interface CreateSaleInput {
   discountAuthorizedBy?: string | null;
   // Support either split payments array OR legacy single paymentMethod
   payments?: PaymentLegInput[];
-  paymentMethod?: 'CASH' | 'MPESA' | 'CARD';
+  paymentMethod?: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
   mpesaMode?: MpesaMode;
   amountTendered?: number;
   transactionReference?: string;
   mpesaPhone?: string;
+  inHousePerson?: string;
   createdOffline?: boolean;
   soldAt?: string;
 }
@@ -90,6 +93,7 @@ export async function processSale(
             transactionReference: input.transactionReference,
             mpesaPhone: input.mpesaPhone,
             mpesaMode: input.mpesaMode,
+            inHousePerson: input.inHousePerson,
           },
         ]
       : [];
@@ -100,6 +104,12 @@ export async function processSale(
 
   if (input.createdOffline && paymentLegs.some((p) => p.method !== 'CASH')) {
     throw new ServiceError(400, 'Offline sales only support CASH payments');
+  }
+
+  for (const leg of paymentLegs) {
+    if (leg.method === 'IN_HOUSE' && (!leg.inHousePerson || !leg.inHousePerson.trim())) {
+      throw new ServiceError(400, 'Person responsible name is required for IN-HOUSE consumption');
+    }
   }
 
   // Validate & normalize Kenyan phone numbers before opening DB transaction
@@ -159,6 +169,24 @@ export async function processSale(
 
   // 4. Execute transactional sale creation
   const result = await db.transaction(async (tx) => {
+    if (input.openOrderId) {
+      const ordRes = await tx.query<{ id: string; status: string; cashier_id: string }>(
+        'SELECT id, status, cashier_id FROM open_orders WHERE id = $1 FOR UPDATE',
+        [input.openOrderId]
+      );
+      const ord = ordRes.rows[0];
+      if (!ord) throw new ServiceError(404, 'Open order not found');
+      if (ord.status === 'COMPLETED') {
+        throw new ServiceError(409, 'This open order has already been completed and paid');
+      }
+      if (ord.status === 'CANCELLED') {
+        throw new ServiceError(400, 'Cannot complete a cancelled order');
+      }
+      if (actor.role === 'CASHIER' && ord.cashier_id !== actor.id) {
+        throw new ServiceError(403, 'Cannot complete another cashier active order');
+      }
+    }
+
     let subtotal = 0;
     const syncNotes: string[] = [];
     const resolvedItems: Array<{
@@ -201,6 +229,14 @@ export async function processSale(
       const prod = prodRes.rows[0];
       if (!prod) {
         throw new ServiceError(400, `Product not found: ${item.productId}`);
+      }
+      if (!input.createdOffline && prod.stock_units < item.quantity) {
+        throw new ServiceError(
+          400,
+          prod.stock_units <= 0
+            ? `${prod.name} is OUT OF STOCK`
+            : `${prod.name} has insufficient stock`
+        );
       }
 
       const hasToppings = Boolean(item.hasToppings && prod.has_toppings_option && prod.toppings_price !== null);
@@ -324,13 +360,13 @@ export async function processSale(
       input.receiptNumber ||
       `KLF-${input.terminalId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase() || 'POS'}-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const settledCash = Number(
+    const settledImmediate = Number(
       paymentLegs
-        .filter((p) => p.method === 'CASH')
+        .filter((p) => p.method === 'CASH' || p.method === 'IN_HOUSE')
         .reduce((s, p) => s + Number(p.amount), 0)
         .toFixed(2)
     );
-    const saleStatus = settledCash >= totalAmount ? 'COMPLETED' : 'PENDING_PAYMENT';
+    const saleStatus = settledImmediate >= totalAmount ? 'COMPLETED' : 'PENDING_PAYMENT';
     const syncStatus = syncNotes.length > 0 ? 'CONFLICT' : 'SYNCED';
 
     for (const leg of paymentLegs) {
@@ -411,6 +447,8 @@ export async function processSale(
 
     for (const leg of paymentLegs) {
       const isCash = leg.method === 'CASH';
+      const isInHouse = leg.method === 'IN_HOUSE';
+      const isImmediate = isCash || isInHouse;
       const amountTendered = isCash ? (leg.amountTendered ?? leg.amount) : null;
       const changeGiven =
         isCash && amountTendered !== null ? Number((amountTendered - leg.amount).toFixed(2)) : null;
@@ -418,12 +456,13 @@ export async function processSale(
       const isPaybill = leg.method === 'MPESA' && (leg.mpesaMode === 'PAYBILL_MANUAL' || leg.mpesaMode === 'PAYBILL_STK');
       const accountRef = isPaybill ? paybillAccountRef : null;
 
-      const paymentStatus = isCash ? 'PAID' : 'PENDING';
+      const paymentStatus = isImmediate ? 'PAID' : 'PENDING';
       const paymentRes = await tx.query(
         `INSERT INTO payments (
           sale_id, method, amount, status, transaction_reference,
-          amount_tendered, change_given, mpesa_mode, account_reference, payer_phone, verified_by, verified_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          amount_tendered, change_given, mpesa_mode, account_reference, payer_phone,
+          in_house_person, in_house_settled, verified_by, verified_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, $13)
         RETURNING *`,
         [
           sale.id,
@@ -436,8 +475,9 @@ export async function processSale(
           leg.method === 'MPESA' ? (leg.mpesaMode ?? 'PAYBILL_MANUAL') : null,
           accountRef,
           leg.mpesaPhone ?? null,
-          isCash ? actor.id : null,
-          isCash ? new Date() : null,
+          isInHouse ? leg.inHousePerson!.trim() : null,
+          isImmediate ? actor.id : null,
+          isImmediate ? new Date() : null,
         ]
       );
       const insertedPay = paymentRes.rows[0];
@@ -464,6 +504,18 @@ export async function processSale(
     // Deduct recipe ingredients only when sale is COMPLETED
     if (saleStatus === 'COMPLETED') {
       await deductRecipeIngredientsForSale(sale.id, actor.id, input.terminalId, tx);
+    }
+
+    if (input.openOrderId) {
+      await tx.query(
+        `UPDATE open_orders SET
+          status = 'COMPLETED',
+          completed_sale_id = $1,
+          version = version + 1,
+          updated_at = NOW()
+         WHERE id = $2`,
+        [sale.id, input.openOrderId]
+      );
     }
 
     await recordAudit(

@@ -78,6 +78,22 @@ export function TransactionsPage() {
     }
   };
 
+  const handleSettleInHouse = async (paymentId: string) => {
+    const method = window.prompt('Settle IN-HOUSE consumption with CASH or MPESA?', 'CASH');
+    if (!method) return;
+    const upper = method.trim().toUpperCase();
+    if (upper !== 'CASH' && upper !== 'MPESA') return;
+    try {
+      await apiRequest(`/payments/${paymentId}/settle-in-house`, {
+        method: 'POST',
+        body: JSON.stringify({ settledMethod: upper }),
+      });
+      await loadSales();
+    } catch (err: any) {
+      setActionError(err?.message || 'Settlement failed');
+    }
+  };
+
   const handleRefund = async () => {
     if (!refundTarget) return;
     setActionError('');
@@ -340,6 +356,14 @@ export function TransactionsPage() {
                         Ref: {s.transaction_reference}
                       </div>
                     )}
+                    {(s.payments || [])
+                      .filter((p: any) => p.method === 'IN_HOUSE')
+                      .map((p: any) => (
+                        <div key={p.id} className="text-[11px] text-amber-800">
+                          Person: <strong>{p.in_house_person}</strong> •{' '}
+                          {p.in_house_settled ? `Settled (${p.in_house_settled_method})` : 'Outstanding'}
+                        </div>
+                      ))}
                   </td>
                   <td className="px-4 py-3 font-bold">
                     KSh {s.total_amount.toLocaleString()}
@@ -413,6 +437,21 @@ export function TransactionsPage() {
                         <CheckCircle className="h-3.5 w-3.5" /> Verify
                       </button>
                     )}
+
+                    {canManagePayments &&
+                      (s.payments || []).some((p: any) => p.method === 'IN_HOUSE' && !p.in_house_settled) && (
+                        <button
+                          onClick={() => {
+                            const ih = (s.payments || []).find(
+                              (p: any) => p.method === 'IN_HOUSE' && !p.in_house_settled
+                            );
+                            if (ih) handleSettleInHouse(ih.id);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+                        >
+                          Settle In-House
+                        </button>
+                      )}
 
                     {canManagePayments && s.status === 'COMPLETED' && (
                       <button

@@ -1,11 +1,29 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
 import { requireAuth, signAuthToken, UserRole } from '../middleware/auth.js';
-import { verifyPassword } from '../utils/password.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import {
+  generateSecureEmailToken,
+  hashEmailToken,
+  sendTransactionalEmail,
+} from '../services/emailService.js';
+import { hashPassword, verifyPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
 
 export const authRouter = Router();
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 20,
+  keyGenerator: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const user = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    return `${ip}:${user}`;
+  },
+  message: 'Too many authentication attempts. Please wait 15 minutes and try again.',
+});
 
 const loginSchema = z.object({
   username: z.string().trim().min(1).max(64),
@@ -14,7 +32,7 @@ const loginSchema = z.object({
   terminalName: z.string().trim().max(100).optional(),
 });
 
-authRouter.post('/login', async (req, res, next) => {
+authRouter.post('/login', authRateLimiter, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -28,6 +46,7 @@ authRouter.post('/login', async (req, res, next) => {
       username: string;
       full_name: string;
       email: string | null;
+      email_verified: boolean;
       password_hash: string;
       role: UserRole;
       is_active: boolean;
@@ -38,7 +57,7 @@ authRouter.post('/login', async (req, res, next) => {
       can_manage_suppliers_purchases: boolean;
       can_manage_shifts: boolean;
     }>(
-      `SELECT id, username, full_name, email, password_hash, role, is_active,
+      `SELECT id, username, full_name, email, email_verified, password_hash, role, is_active,
               can_manage_products, can_manage_inventory, can_authorize_discounts,
               can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
        FROM users WHERE LOWER(username) = LOWER($1)`,
@@ -47,11 +66,27 @@ authRouter.post('/login', async (req, res, next) => {
 
     const user = result.rows[0];
     if (!user || !(await verifyPassword(password, user.password_hash))) {
+      await recordAudit({
+        actorId: user?.id ?? null,
+        action: 'USER_LOGIN_FAILED',
+        entityType: 'user',
+        entityId: user?.id ?? null,
+        details: { username, reason: 'invalid_credentials' },
+        terminalId: terminalId ?? null,
+      }).catch(() => {});
       res.status(401).json({ error: 'Invalid username or password' });
       return;
     }
 
     if (!user.is_active) {
+      await recordAudit({
+        actorId: user.id,
+        action: 'USER_LOGIN_FAILED',
+        entityType: 'user',
+        entityId: user.id,
+        details: { username, reason: 'account_deactivated' },
+        terminalId: terminalId ?? null,
+      }).catch(() => {});
       res.status(403).json({ error: 'Account is deactivated. Contact an administrator.' });
       return;
     }
@@ -91,7 +126,7 @@ const authorizeDiscountSchema = z.object({
   password: z.string().min(1),
 });
 
-authRouter.post('/authorize-discount', requireAuth, async (req, res, next) => {
+authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req, res, next) => {
   try {
     const parsed = authorizeDiscountSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -133,6 +168,278 @@ authRouter.post('/authorize-discount', requireAuth, async (req, res, next) => {
         role: authorizer.role,
       },
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const emailActionRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 5,
+  keyGenerator: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return `${ip}:${email}`;
+  },
+  message: 'Too many email verification or recovery requests. Please wait 15 minutes and try again.',
+});
+
+const tokenVerifySchema = z.object({
+  token: z.string().trim().min(16).max(256),
+});
+
+authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
+  try {
+    const parsed = tokenVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid verification token format' });
+      return;
+    }
+
+    const tokenHash = hashEmailToken(parsed.data.token);
+    const outcome = await getDb().transaction(async (tx) => {
+      const tokRes = await tx.query<{
+        id: string;
+        user_id: string;
+        expires_at: string;
+        used_at: string | null;
+      }>(
+        `SELECT id, user_id, expires_at, used_at
+         FROM email_tokens
+         WHERE token_hash = $1 AND purpose = 'EMAIL_VERIFICATION'
+         FOR UPDATE`,
+        [tokenHash]
+      );
+      const row = tokRes.rows[0];
+      if (!row || row.used_at || new Date(row.expires_at).getTime() <= Date.now()) {
+        return { ok: false as const };
+      }
+
+      await tx.query('UPDATE email_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
+      await tx.query(
+        `UPDATE users SET email_verified = TRUE, email_verified_at = NOW(), updated_at = NOW()
+         WHERE id = $1`,
+        [row.user_id]
+      );
+
+      await recordAudit(
+        {
+          actorId: row.user_id,
+          action: 'EMAIL_VERIFIED',
+          entityType: 'user',
+          entityId: row.user_id,
+        },
+        tx
+      );
+      return { ok: true as const };
+    });
+
+    if (!outcome.ok) {
+      res.status(400).json({ error: 'Verification link is invalid, expired, or has already been used.' });
+      return;
+    }
+
+    res.json({ message: 'Email verified successfully. You may now access protected POS functions.' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const emailOnlySchema = z.object({
+  email: z.string().trim().email().max(160),
+});
+
+authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res, next) => {
+  try {
+    const parsed = emailOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email address' });
+      return;
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const userRes = await getDb().query<{
+      id: string;
+      full_name: string;
+      email: string;
+      email_verified: boolean;
+      is_active: boolean;
+    }>(
+      `SELECT id, full_name, email, email_verified, is_active
+       FROM users
+       WHERE LOWER(email) = $1
+       LIMIT 1`,
+      [normalizedEmail]
+    );
+
+    const user = userRes.rows[0];
+    if (user && user.is_active && !user.email_verified) {
+      const { rawToken, tokenHash } = generateSecureEmailToken();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+      await getDb().transaction(async (tx) => {
+        await tx.query(
+          `UPDATE email_tokens SET used_at = NOW()
+           WHERE user_id = $1 AND purpose = 'EMAIL_VERIFICATION' AND used_at IS NULL`,
+          [user.id]
+        );
+        await tx.query(
+          `INSERT INTO email_tokens (user_id, purpose, token_hash, expires_at)
+           VALUES ($1, 'EMAIL_VERIFICATION', $2, $3)`,
+          [user.id, tokenHash, expiresAt]
+        );
+      });
+
+      const verifyUrl = `${env.email.appBaseUrl}/verify-email?token=${encodeURIComponent(rawToken)}`;
+      await sendTransactionalEmail({
+        to: user.email,
+        subject: 'Verify your Ice Cream Shop Kilifi POS email',
+        text: `Hello ${user.full_name},\n\nVerify your POS account email (valid for 24 hours):\n${verifyUrl}\n`,
+        html: `<p>Hello ${user.full_name},</p><p>Verify your POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+        meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
+      });
+
+      await recordAudit({
+        actorId: user.id,
+        action: 'EMAIL_VERIFICATION_RESENT',
+        entityType: 'user',
+        entityId: user.id,
+      });
+    }
+
+    // Generic non-enumerating response
+    res.json({
+      message: 'If an unverified active account exists for that email, a verification link has been sent.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+authRouter.post('/forgot-password', emailActionRateLimiter, async (req, res, next) => {
+  try {
+    const parsed = emailOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email address' });
+      return;
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const userRes = await getDb().query<{
+      id: string;
+      full_name: string;
+      email: string;
+      email_verified: boolean;
+      is_active: boolean;
+    }>(
+      `SELECT id, full_name, email, email_verified, is_active
+       FROM users
+       WHERE LOWER(email) = $1
+       LIMIT 1`,
+      [normalizedEmail]
+    );
+
+    const user = userRes.rows[0];
+    if (user && user.is_active && user.email_verified) {
+      const { rawToken, tokenHash } = generateSecureEmailToken();
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+      await getDb().transaction(async (tx) => {
+        await tx.query(
+          `UPDATE email_tokens SET used_at = NOW()
+           WHERE user_id = $1 AND purpose = 'PASSWORD_RESET' AND used_at IS NULL`,
+          [user.id]
+        );
+        await tx.query(
+          `INSERT INTO email_tokens (user_id, purpose, token_hash, expires_at)
+           VALUES ($1, 'PASSWORD_RESET', $2, $3)`,
+          [user.id, tokenHash, expiresAt]
+        );
+      });
+
+      const resetUrl = `${env.email.appBaseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      await sendTransactionalEmail({
+        to: user.email,
+        subject: 'Password Recovery - Ice Cream Shop Kilifi POS',
+        text: `Hello ${user.full_name},\n\nReset your POS password using this link (valid for 30 minutes):\n${resetUrl}\n`,
+        html: `<p>Hello ${user.full_name},</p><p>Reset your POS password (valid for 30 minutes): <a href="${resetUrl}">Reset Password</a></p>`,
+        meta: { purpose: 'PASSWORD_RESET', rawToken },
+      });
+
+      await recordAudit({
+        actorId: user.id,
+        action: 'PASSWORD_RESET_REQUESTED',
+        entityType: 'user',
+        entityId: user.id,
+      });
+    }
+
+    // Generic non-enumerating response
+    res.json({
+      message: 'If a verified active account exists for that email, a password recovery link has been sent.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(16).max(256),
+  newPassword: z.string().min(8).max(128),
+});
+
+authRouter.post('/reset-password', authRateLimiter, async (req, res, next) => {
+  try {
+    const parsed = resetPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid token and password (minimum 8 characters) are required.' });
+      return;
+    }
+
+    const tokenHash = hashEmailToken(parsed.data.token);
+    const nextHash = await hashPassword(parsed.data.newPassword);
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const tokRes = await tx.query<{
+        id: string;
+        user_id: string;
+        expires_at: string;
+        used_at: string | null;
+      }>(
+        `SELECT id, user_id, expires_at, used_at
+         FROM email_tokens
+         WHERE token_hash = $1 AND purpose = 'PASSWORD_RESET'
+         FOR UPDATE`,
+        [tokenHash]
+      );
+      const row = tokRes.rows[0];
+      if (!row || row.used_at || new Date(row.expires_at).getTime() <= Date.now()) {
+        return { ok: false as const };
+      }
+
+      await tx.query('UPDATE email_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
+      await tx.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [
+        nextHash,
+        row.user_id,
+      ]);
+      await recordAudit(
+        {
+          actorId: row.user_id,
+          action: 'PASSWORD_RESET_COMPLETED',
+          entityType: 'user',
+          entityId: row.user_id,
+        },
+        tx
+      );
+      return { ok: true as const };
+    });
+
+    if (!outcome.ok) {
+      res.status(400).json({ error: 'Password recovery link is invalid, expired, or has already been used.' });
+      return;
+    }
+
+    res.json({ message: 'Password updated successfully. You may now sign in.' });
   } catch (err) {
     next(err);
   }

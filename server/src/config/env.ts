@@ -52,6 +52,16 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
       apiSecret: source.CARD_PROVIDER_API_SECRET || '',
       webhookSecret: source.CARD_PROVIDER_WEBHOOK_SECRET || '',
     },
+    email: {
+      provider: source.EMAIL_PROVIDER || (source.RESEND_API_KEY ? 'resend' : 'disabled'),
+      from: source.EMAIL_FROM || 'noreply@icecreamshopkilifi.co.ke',
+      appBaseUrl: source.APP_BASE_URL || 'http://localhost:5173',
+      resendApiKey: source.RESEND_API_KEY || '',
+      smtpHost: source.SMTP_HOST || '',
+      smtpPort: Number(source.SMTP_PORT || 587),
+      smtpUser: source.SMTP_USER || '',
+      smtpPass: source.SMTP_PASS || '',
+    },
   };
 }
 
