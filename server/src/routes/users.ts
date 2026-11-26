@@ -123,7 +123,10 @@ usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
     res.status(201).json({ user: created, verificationEmailSent });
   } catch (err: any) {
     if (err?.code === '23505') {
-      res.status(409).json({ error: 'Username already exists' });
+      const msg = String(err?.constraint || '').includes('email')
+        ? 'Email address is already in use'
+        : 'Username already exists';
+      res.status(409).json({ error: msg });
       return;
     }
     next(err);
@@ -175,6 +178,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
 
     const nextRole = data.role ?? existing.role;
     const nextPasswordHash = data.password ? await hashPassword(data.password) : existing.password_hash;
+    const passwordChanged = Boolean(data.password);
 
     const canManageProducts = nextRole === 'ADMIN' ? true : (data.can_manage_products ?? existing.can_manage_products);
     const canManageInventory = nextRole === 'ADMIN' ? true : (data.can_manage_inventory ?? existing.can_manage_inventory);
@@ -208,6 +212,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         full_name = $1,
         email = $2,
         password_hash = $3,
+        token_version = CASE WHEN $13::boolean THEN COALESCE(token_version, 1) + 1 ELSE COALESCE(token_version, 1) END,
         role = $4,
         is_active = $5,
         can_manage_products = $6,
@@ -218,7 +223,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         can_manage_shifts = $11,
         updated_at = NOW()
        WHERE id = $12
-       RETURNING id, username, full_name, email, role, is_active,
+       RETURNING id, username, full_name, email, email_verified, role, is_active,
                  can_manage_products, can_manage_inventory, can_authorize_discounts,
                  can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, updated_at`,
       [
@@ -234,19 +239,99 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         canManageSuppliers,
         canManageShifts,
         targetId,
+        passwordChanged,
       ]
     );
 
     await recordAudit({
       actorId: req.user!.id,
-      action: 'USER_UPDATED',
+      action: passwordChanged ? 'ADMIN_PASSWORD_CHANGED' : 'USER_UPDATED',
       entityType: 'user',
       entityId: targetId,
-      details: { role: nextRole, is_active: data.is_active ?? existing.is_active },
+      details: { role: nextRole, is_active: data.is_active ?? existing.is_active, password_changed: passwordChanged },
       terminalId: req.terminalId,
     });
 
+    if (passwordChanged && updatedRes.rows[0].email && updatedRes.rows[0].email_verified) {
+      await sendTransactionalEmail({
+        to: updatedRes.rows[0].email,
+        subject: 'Password Changed - Ice Cream Shop Kilifi POS',
+        text: `Hello ${updatedRes.rows[0].full_name},\n\nAn administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.\n`,
+        html: `<p>Hello ${updatedRes.rows[0].full_name},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
+      }).catch(() => {});
+    }
+
     res.json({ user: updatedRes.rows[0] });
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'Email address is already in use' });
+      return;
+    }
+    next(err);
+  }
+});
+
+const adminChangePasswordSchema = z.object({
+  newPassword: z.string().min(8).max(128),
+  confirm: z.literal(true),
+});
+
+usersRouter.post('/:id/change-password', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const parsed = adminChangePasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Password (min 8 characters) and explicit confirmation are required.' });
+      return;
+    }
+
+    const targetId = String(req.params.id);
+    const existingRes = await getDb().query<{
+      id: string;
+      username: string;
+      full_name: string;
+      email: string | null;
+      email_verified: boolean;
+    }>('SELECT id, username, full_name, email, email_verified FROM users WHERE id = $1', [targetId]);
+    const target = existingRes.rows[0];
+    if (!target) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    const nextHash = await hashPassword(parsed.data.newPassword);
+    await getDb().query(
+      `UPDATE users
+       SET password_hash = $1,
+           token_version = COALESCE(token_version, 1) + 1,
+           updated_at = NOW()
+       WHERE id = $2`,
+      [nextHash, targetId]
+    );
+
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'ADMIN_PASSWORD_CHANGED',
+      entityType: 'user',
+      entityId: targetId,
+      details: { username: target.username, sessions_invalidated: true },
+      terminalId: req.terminalId,
+    });
+
+    let notified = false;
+    if (target.email && target.email_verified) {
+      const resEmail = await sendTransactionalEmail({
+        to: target.email,
+        subject: 'Password Changed - Ice Cream Shop Kilifi POS',
+        text: `Hello ${target.full_name},\n\nAn administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.\n`,
+        html: `<p>Hello ${target.full_name},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
+      }).catch(() => ({ delivered: false }));
+      notified = resEmail.delivered;
+    }
+
+    res.json({
+      message: 'Password updated and active sessions invalidated.',
+      notified,
+    });
   } catch (err) {
     next(err);
   }

@@ -11,6 +11,7 @@ export interface AuthenticatedUser {
   full_name: string;
   email: string | null;
   email_verified: boolean;
+  token_version: number;
   role: UserRole;
   is_active: boolean;
   can_manage_products: boolean;
@@ -30,8 +31,8 @@ declare global {
   }
 }
 
-export function signAuthToken(user: { id: string; role: UserRole }): string {
-  return jwt.sign({ sub: user.id, role: user.role }, env.jwtSecret, {
+export function signAuthToken(user: { id: string; role: UserRole; token_version?: number }): string {
+  return jwt.sign({ sub: user.id, role: user.role, tv: user.token_version ?? 1 }, env.jwtSecret, {
     expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'],
   });
 }
@@ -45,14 +46,14 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
 
     const token = authHeader.slice(7).trim();
-    const payload = jwt.verify(token, env.jwtSecret) as { sub?: string };
+    const payload = jwt.verify(token, env.jwtSecret) as { sub?: string; tv?: number };
     if (!payload.sub) {
       res.status(401).json({ error: 'Invalid authentication token' });
       return;
     }
 
     const result = await getDb().query<AuthenticatedUser>(
-      `SELECT id, username, full_name, email, email_verified, role, is_active,
+      `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version, role, is_active,
               can_manage_products, can_manage_inventory, can_authorize_discounts,
               can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
        FROM users WHERE id = $1`,
@@ -65,9 +66,15 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
+    if (payload.tv !== undefined && Number(payload.tv) !== Number(user.token_version)) {
+      res.status(401).json({ error: 'Session invalidated. Please sign in again.' });
+      return;
+    }
+
     const isVerificationBypassRoute =
-      req.baseUrl === '/api/auth' && (req.path === '/me' || req.path === '/resend-verification');
-    if (user.role === 'ADMIN' && !user.email_verified && !isVerificationBypassRoute) {
+      req.baseUrl === '/api/auth' &&
+      (req.path === '/me' || req.path === '/resend-verification' || req.path === '/register-email');
+    if (user.role === 'ADMIN' && user.email && !user.email_verified && !isVerificationBypassRoute) {
       res.status(403).json({
         error: 'Administrator email verification is required before accessing protected functions.',
         code: 'EMAIL_VERIFICATION_REQUIRED',

@@ -37,7 +37,7 @@ function ProtectedRoute({
     );
   }
   if (!user) return <Navigate to="/login" replace />;
-  if (user.role === 'ADMIN' && user.email_verified === false) {
+  if (user.role === 'ADMIN' && user.email && user.email_verified === false) {
     return <Navigate to="/verify-email?pending=1" replace />;
   }
   if (roles && !roles.includes(user.role)) return <Navigate to="/" replace />;

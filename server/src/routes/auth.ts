@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
-import { requireAuth, signAuthToken, UserRole } from '../middleware/auth.js';
+import { requireAuth, requireRole, signAuthToken, UserRole } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
   generateSecureEmailToken,
@@ -47,6 +47,7 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
       full_name: string;
       email: string | null;
       email_verified: boolean;
+      token_version: number;
       password_hash: string;
       role: UserRole;
       is_active: boolean;
@@ -57,7 +58,7 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
       can_manage_suppliers_purchases: boolean;
       can_manage_shifts: boolean;
     }>(
-      `SELECT id, username, full_name, email, email_verified, password_hash, role, is_active,
+      `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version, password_hash, role, is_active,
               can_manage_products, can_manage_inventory, can_authorize_discounts,
               can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
        FROM users WHERE LOWER(username) = LOWER($1)`,
@@ -100,7 +101,7 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
       );
     }
 
-    const token = signAuthToken({ id: user.id, role: user.role });
+    const token = signAuthToken({ id: user.id, role: user.role, token_version: user.token_version });
 
     await recordAudit({
       actorId: user.id,
@@ -110,7 +111,7 @@ authRouter.post('/login', authRateLimiter, async (req, res, next) => {
       terminalId: terminalId ?? null,
     });
 
-    const { password_hash: _, ...safeUser } = user;
+    const { password_hash: _, token_version: _tv, ...safeUser } = user;
     res.json({ token, user: safeUser });
   } catch (err) {
     next(err);
@@ -201,10 +202,11 @@ authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
       const tokRes = await tx.query<{
         id: string;
         user_id: string;
+        pending_email: string | null;
         expires_at: string;
         used_at: string | null;
       }>(
-        `SELECT id, user_id, expires_at, used_at
+        `SELECT id, user_id, pending_email, expires_at, used_at
          FROM email_tokens
          WHERE token_hash = $1 AND purpose = 'EMAIL_VERIFICATION'
          FOR UPDATE`,
@@ -215,12 +217,30 @@ authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
         return { ok: false as const };
       }
 
+      if (row.pending_email) {
+        const dup = await tx.query<{ id: string }>(
+          'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id != $2 LIMIT 1',
+          [row.pending_email, row.user_id]
+        );
+        if (dup.rows[0]) {
+          return { ok: false as const, conflict: true as const };
+        }
+      }
+
       await tx.query('UPDATE email_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
-      await tx.query(
-        `UPDATE users SET email_verified = TRUE, email_verified_at = NOW(), updated_at = NOW()
-         WHERE id = $1`,
-        [row.user_id]
-      );
+      if (row.pending_email) {
+        await tx.query(
+          `UPDATE users SET email = $1, email_verified = TRUE, email_verified_at = NOW(), updated_at = NOW()
+           WHERE id = $2`,
+          [row.pending_email, row.user_id]
+        );
+      } else {
+        await tx.query(
+          `UPDATE users SET email_verified = TRUE, email_verified_at = NOW(), updated_at = NOW()
+           WHERE id = $1`,
+          [row.user_id]
+        );
+      }
 
       await recordAudit(
         {
@@ -228,6 +248,7 @@ authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
           action: 'EMAIL_VERIFIED',
           entityType: 'user',
           entityId: row.user_id,
+          details: row.pending_email ? { email: row.pending_email } : null,
         },
         tx
       );
@@ -235,6 +256,10 @@ authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
     });
 
     if (!outcome.ok) {
+      if ('conflict' in outcome && outcome.conflict) {
+        res.status(409).json({ error: 'That email address is already registered to another account.' });
+        return;
+      }
       res.status(400).json({ error: 'Verification link is invalid, expired, or has already been used.' });
       return;
     }
@@ -247,6 +272,71 @@ authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
 
 const emailOnlySchema = z.object({
   email: z.string().trim().email().max(160),
+});
+
+authRouter.post('/register-email', requireAuth, requireRole('ADMIN'), emailActionRateLimiter, async (req, res, next) => {
+  try {
+    const parsed = emailOnlySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid email address' });
+      return;
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const dupRes = await getDb().query<{ id: string }>(
+      'SELECT id FROM users WHERE LOWER(email) = $1 AND id != $2 LIMIT 1',
+      [normalizedEmail, req.user!.id]
+    );
+    if (dupRes.rows[0]) {
+      res.status(409).json({ error: 'This email address is already associated with another account.' });
+      return;
+    }
+
+    const { rawToken, tokenHash } = generateSecureEmailToken();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+    await getDb().transaction(async (tx) => {
+      await tx.query(
+        `UPDATE email_tokens SET used_at = NOW()
+         WHERE user_id = $1 AND purpose = 'EMAIL_VERIFICATION' AND used_at IS NULL`,
+        [req.user!.id]
+      );
+      await tx.query(
+        `INSERT INTO email_tokens (user_id, purpose, token_hash, pending_email, expires_at)
+         VALUES ($1, 'EMAIL_VERIFICATION', $2, $3, $4)`,
+        [req.user!.id, tokenHash, normalizedEmail, expiresAt]
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'ADMIN_EMAIL_REGISTRATION_REQUESTED',
+          entityType: 'user',
+          entityId: req.user!.id,
+          details: { pending_email: normalizedEmail },
+          terminalId: req.terminalId ?? null,
+        },
+        tx
+      );
+    });
+
+    const verifyUrl = `${env.email.appBaseUrl}/verify-email?token=${encodeURIComponent(rawToken)}`;
+    const delivery = await sendTransactionalEmail({
+      to: normalizedEmail,
+      subject: 'Verify your Owner Email - Ice Cream Shop Kilifi POS',
+      text: `Hello ${req.user!.full_name},\n\nConfirm this email address for your Ice Cream Shop Kilifi POS Administrator account (valid for 24 hours):\n${verifyUrl}\n`,
+      html: `<p>Hello ${req.user!.full_name},</p><p>Confirm this email address for your Ice Cream Shop Kilifi POS Administrator account (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+      meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
+    });
+
+    res.json({
+      message: delivery.delivered
+        ? 'Verification link sent. Open the link in your inbox to complete one-time email registration.'
+        : 'Verification token generated, but email delivery is not configured on this server.',
+      delivered: delivery.delivered,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res, next) => {
@@ -418,10 +508,10 @@ authRouter.post('/reset-password', authRateLimiter, async (req, res, next) => {
       }
 
       await tx.query('UPDATE email_tokens SET used_at = NOW() WHERE id = $1', [row.id]);
-      await tx.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [
-        nextHash,
-        row.user_id,
-      ]);
+      await tx.query(
+        'UPDATE users SET password_hash = $1, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = $2',
+        [nextHash, row.user_id]
+      );
       await recordAudit(
         {
           actorId: row.user_id,
