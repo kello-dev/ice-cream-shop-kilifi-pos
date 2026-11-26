@@ -1,9 +1,11 @@
-const CACHE_NAME = 'kilifi-pos-v3';
+const CACHE_NAME = 'kilifi-pos-v5';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
   '/logo.svg',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
   '/images/client-logo.jpg',
   '/images/products/vanilla.jpg',
   '/images/products/strawberry.jpg',
@@ -57,6 +59,11 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
+  // Skip cross-origin requests (e.g., Google Fonts) so offline mode never throws in SW
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
   // Never cache API calls in the Service Worker; IndexedDB handles offline data
   if (url.pathname.startsWith('/api/')) {
     return;
@@ -66,16 +73,31 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for HTML navigation, cache-first for static assets
+  // Network-first with fast 2.5s timeout for HTML navigation, falling back to cached app shell
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
+      (async () => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        try {
+          const response = await fetch(request, { signal: controller.signal });
+          clearTimeout(timeoutId);
+          if (response && response.ok) {
+            const clone = response.clone();
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put('/index.html', clone);
+          }
           return response;
-        })
-        .catch(() => caches.match('/index.html'))
+        } catch {
+          clearTimeout(timeoutId);
+          const cached = await caches.match('/index.html');
+          if (cached) return cached;
+          return new Response('Offline — please reconnect to load Ice Cream Shop Kilifi POS.', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          });
+        }
+      })()
     );
     return;
   }
@@ -83,13 +105,15 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-        }
-        return response;
-      });
+      return fetch(request)
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return response;
+        })
+        .catch(() => caches.match('/index.html') || new Response('', { status: 503 }));
     })
   );
 });

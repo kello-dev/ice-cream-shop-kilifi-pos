@@ -467,20 +467,22 @@ export async function processSale(
       const inHouseMethodVal = inHousePaidNow ? (leg.inHousePaidMethod ?? 'CASH') : null;
 
       const paymentStatus = isImmediate ? 'PAID' : 'PENDING';
+      const verificationStatus = isImmediate ? 'CONFIRMED' : 'NOT_CONFIRMED';
       const paymentRes = await tx.query(
         `INSERT INTO payments (
-          sale_id, method, amount, status, transaction_reference,
+          sale_id, method, amount, status, verification_status, transaction_reference,
           amount_tendered, change_given, mpesa_mode, account_reference, payer_phone,
           in_house_person, in_house_settled, in_house_status, in_house_amount_paid,
           in_house_settled_at, in_house_settled_method, in_house_settled_by,
           verified_by, verified_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         RETURNING *`,
         [
           sale.id,
           leg.method,
           leg.amount,
           paymentStatus,
+          verificationStatus,
           leg.transactionReference ?? null,
           amountTendered,
           changeGiven,

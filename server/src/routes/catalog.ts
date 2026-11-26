@@ -8,8 +8,9 @@ export const catalogRouter = Router();
 
 catalogRouter.use(requireAuth);
 
-catalogRouter.get('/', async (_req, res, next) => {
+catalogRouter.get('/', async (req, res, next) => {
   try {
+    const isCashier = req.user?.role === 'CASHIER';
     const [categoriesRes, flavoursRes, productsRes, settingsRes] = await Promise.all([
       getDb().query('SELECT * FROM categories ORDER BY sort_order ASC, name ASC'),
       getDb().query('SELECT * FROM flavours ORDER BY name ASC'),
@@ -41,11 +42,13 @@ catalogRouter.get('/', async (_req, res, next) => {
         base_price: Number(p.base_price),
         toppings_price: p.toppings_price !== null ? Number(p.toppings_price) : null,
         scoops_per_packet: Number(p.scoops_per_packet || 1),
-        last_purchase_cost: p.last_purchase_cost !== null ? Number(p.last_purchase_cost) : 0,
+        last_purchase_cost: isCashier ? undefined : (p.last_purchase_cost !== null ? Number(p.last_purchase_cost) : 0),
         in_stock: Number(p.stock_units) > 0,
         has_recipe: Boolean(p.recipe_id),
         recipe_cost_per_serving:
-          p.recipe_cost_per_serving !== null && p.recipe_cost_per_serving !== undefined
+          isCashier
+            ? null
+            : p.recipe_cost_per_serving !== null && p.recipe_cost_per_serving !== undefined
             ? Number(p.recipe_cost_per_serving)
             : null,
       })),

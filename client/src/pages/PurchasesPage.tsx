@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Plus, Truck } from 'lucide-react';
+import { Pencil, Plus, Truck } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useSync } from '../context/SyncContext';
+
+type VatTreatment = 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
 
 export function PurchasesPage() {
   const { products, refreshCatalog } = useSync();
@@ -12,13 +14,17 @@ export function PurchasesPage() {
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
 
-  // Product Packet-to-Scoop purchase form
+  // Product Packet-to-Scoop purchase form (create + edit)
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
+  const [editingPurchaseId, setEditingPurchaseId] = useState<string | null>(null);
+  const [editReason, setEditReason] = useState('');
   const [productId, setProductId] = useState('');
   const [supplierId, setSupplierId] = useState('');
   const [packetsPurchased, setPacketsPurchased] = useState('1');
   const [scoopsPerPacket, setScoopsPerPacket] = useState('23');
-  const [totalCost, setTotalCost] = useState('');
+  const [purchaseUnit, setPurchaseUnit] = useState('Packet');
+  const [vatTreatment, setVatTreatment] = useState<VatTreatment>('EXCLUSIVE');
+  const [enteredAmount, setEnteredAmount] = useState('');
   const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [notes, setNotes] = useState('');
   const [clientPurchaseId, setClientPurchaseId] = useState('');
@@ -55,14 +61,45 @@ export function PurchasesPage() {
     setError('');
     setModalError('');
     setSuccessMessage('');
+    setEditingPurchaseId(null);
+    setEditReason('');
     const first = products[0];
     setProductId(first?.id || '');
     setScoopsPerPacket(String(first?.scoops_per_packet || 1));
+    setPurchaseUnit(first?.purchase_unit || 'Packet');
     setSupplierId('');
     setPacketsPurchased('1');
-    setTotalCost('');
+    setVatTreatment('EXCLUSIVE');
+    setEnteredAmount('');
+    setPurchaseDate(new Date().toISOString().slice(0, 10));
     setNotes('');
     setClientPurchaseId(uuidv4());
+    setShowPurchaseModal(true);
+  };
+
+  const openEditPurchaseModal = (p: any) => {
+    setError('');
+    setModalError('');
+    setSuccessMessage('');
+    setEditingPurchaseId(p.id);
+    setEditReason('');
+    setProductId(p.product_id);
+    setSupplierId(p.supplier_id || '');
+    setPacketsPurchased(String(p.packets_purchased));
+    setScoopsPerPacket(String(p.scoops_per_packet_snapshot));
+    setPurchaseUnit(p.purchase_unit || 'Packet');
+    const treatment: VatTreatment =
+      p.vat_treatment === 'EXCLUSIVE' || p.vat_treatment === 'INCLUSIVE' || p.vat_treatment === 'EXEMPT'
+        ? p.vat_treatment
+        : 'EXEMPT';
+    setVatTreatment(treatment);
+    setEnteredAmount(
+      treatment === 'EXCLUSIVE'
+        ? String(p.subtotal ?? p.total_cost)
+        : String(p.total_cost)
+    );
+    setPurchaseDate(new Date(p.purchase_date).toISOString().slice(0, 10));
+    setNotes(p.notes || '');
     setShowPurchaseModal(true);
   };
 
@@ -71,11 +108,29 @@ export function PurchasesPage() {
     const prod = products.find((p) => p.id === id);
     if (prod) {
       setScoopsPerPacket(String(prod.scoops_per_packet || 1));
+      setPurchaseUnit(prod.purchase_unit || 'Packet');
     }
   };
 
   const eqScoops = Math.round(Number(packetsPurchased || 0) * Number(scoopsPerPacket || 0));
-  const costPerScoop = eqScoops > 0 && Number(totalCost) > 0 ? Number(totalCost) / eqScoops : 0;
+  const rawAmt = Number(enteredAmount || 0);
+  const calcSubtotal =
+    vatTreatment === 'EXCLUSIVE'
+      ? Number(rawAmt.toFixed(2))
+      : vatTreatment === 'INCLUSIVE'
+      ? Number((rawAmt / 1.16).toFixed(2))
+      : Number(rawAmt.toFixed(2));
+  const calcVat =
+    vatTreatment === 'EXCLUSIVE'
+      ? Number((calcSubtotal * 0.16).toFixed(2))
+      : vatTreatment === 'INCLUSIVE'
+      ? Number((rawAmt - calcSubtotal).toFixed(2))
+      : 0;
+  const calcTotalCost =
+    vatTreatment === 'EXCLUSIVE'
+      ? Number((calcSubtotal + calcVat).toFixed(2))
+      : Number(rawAmt.toFixed(2));
+  const costPerScoop = eqScoops > 0 && calcTotalCost > 0 ? calcTotalCost / eqScoops : 0;
 
   const handleSavePurchase = async () => {
     if (submitting) return;
@@ -85,7 +140,7 @@ export function PurchasesPage() {
 
     const pkt = Number(packetsPurchased);
     const rate = Number(scoopsPerPacket);
-    const cost = totalCost.trim() === '' ? 0 : Number(totalCost);
+    const amt = enteredAmount.trim() === '' ? 0 : Number(enteredAmount);
 
     if (!productId) {
       setModalError('Please select a product.');
@@ -103,31 +158,54 @@ export function PurchasesPage() {
       setModalError('Total equivalent scoops must be at least 1.');
       return;
     }
-    if (!Number.isFinite(cost) || cost < 0) {
-      setModalError('Total purchase cost must be 0 or greater.');
+    if (!Number.isFinite(amt) || amt < 0) {
+      setModalError('Purchase amount must be 0 or greater.');
+      return;
+    }
+    if (editingPurchaseId && editReason.trim().length < 3) {
+      setModalError('An edit reason (at least 3 characters) is required for audit trail.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ purchase: any }>('/purchases/product-stock', {
-        method: 'POST',
-        body: JSON.stringify({
-          productId,
-          supplierId: supplierId || null,
-          packetsPurchased: pkt,
-          scoopsPerPacket: rate,
-          totalCost: cost,
-          purchaseDate: purchaseDate ? new Date(purchaseDate).toISOString() : undefined,
-          notes: notes || undefined,
-          clientPurchaseId: clientPurchaseId || undefined,
-        }),
-      });
+      const payload = {
+        productId,
+        supplierId: supplierId || null,
+        packetsPurchased: pkt,
+        scoopsPerPacket: rate,
+        purchaseUnit: purchaseUnit.trim() || 'Packet',
+        vatTreatment,
+        vatRate: vatTreatment === 'EXEMPT' ? 0 : 0.16,
+        subtotal: vatTreatment === 'EXCLUSIVE' ? calcSubtotal : undefined,
+        totalCost: vatTreatment === 'EXCLUSIVE' ? undefined : calcTotalCost,
+        purchaseDate: purchaseDate ? new Date(purchaseDate).toISOString() : undefined,
+        notes: notes || undefined,
+      };
+
       const prodName = products.find((p) => p.id === productId)?.name || 'Product';
-      setShowPurchaseModal(false);
-      setSuccessMessage(
-        `Saved purchase: ${pkt} packets (${res.purchase?.total_scoops_received ?? Math.round(pkt * rate)} scoops) added to ${prodName}.`
-      );
+      if (editingPurchaseId) {
+        const res = await apiRequest<{ purchase: any }>(
+          `/purchases/product-stock/${editingPurchaseId}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ ...payload, editReason: editReason.trim() }),
+          }
+        );
+        setShowPurchaseModal(false);
+        setSuccessMessage(
+          `Updated purchase for ${prodName}: ${res.purchase?.total_scoops_received ?? eqScoops} scoops (Total incl. VAT: KSh ${(res.purchase?.total_cost ?? calcTotalCost).toLocaleString()}).`
+        );
+      } else {
+        const res = await apiRequest<{ purchase: any }>('/purchases/product-stock', {
+          method: 'POST',
+          body: JSON.stringify({ ...payload, clientPurchaseId: clientPurchaseId || undefined }),
+        });
+        setShowPurchaseModal(false);
+        setSuccessMessage(
+          `Saved purchase: ${pkt} ${purchaseUnit}(s) (${res.purchase?.total_scoops_received ?? eqScoops} scoops) added to ${prodName}.`
+        );
+      }
       await loadData();
       await refreshCatalog();
     } catch (err: any) {
@@ -201,29 +279,39 @@ export function PurchasesPage() {
               <th className="px-4 py-3">Product / Flavour</th>
               <th className="px-4 py-3">Packets</th>
               <th className="px-4 py-3">Scoops / Packet</th>
-              <th className="px-4 py-3">Total Scoops Added</th>
+              <th className="px-4 py-3">Total Scoops</th>
+              <th className="px-4 py-3">Subtotal (excl. VAT)</th>
+              <th className="px-4 py-3">VAT (16%)</th>
               <th className="px-4 py-3">Total Cost</th>
               <th className="px-4 py-3">Cost / Scoop</th>
               <th className="px-4 py-3">Supplier</th>
+              <th className="px-4 py-3 text-right">Action</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-kilifi-cream-border text-xs">
             {loading ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                <td colSpan={11} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
                   Loading purchase history...
                 </td>
               </tr>
             ) : purchases.length === 0 ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
+                <td colSpan={11} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
                   No stock purchases recorded yet.
                 </td>
               </tr>
             ) : (
               purchases.map((p) => (
                 <tr key={p.id} className="hover:bg-kilifi-cream-warm/40">
-                  <td className="px-4 py-3">{new Date(p.purchase_date).toLocaleDateString()}</td>
+                  <td className="px-4 py-3">
+                    <div>{new Date(p.purchase_date).toLocaleDateString()}</div>
+                    {p.edited_at && (
+                      <div className="text-[10px] text-amber-700 font-medium">
+                        Edited {new Date(p.edited_at).toLocaleDateString()}
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-3 font-semibold">
                     {p.product_name}{' '}
                     <span className="font-normal text-kilifi-chocolate-soft">({p.category_name})</span>
@@ -235,11 +323,26 @@ export function PurchasesPage() {
                   <td className="px-4 py-3 font-bold text-emerald-700">
                     +{p.total_scoops_received} {p.consumption_unit}(s)
                   </td>
+                  <td className="px-4 py-3">KSh {(p.subtotal ?? p.total_cost).toLocaleString()}</td>
+                  <td className="px-4 py-3">
+                    KSh {(p.vat_amount ?? 0).toLocaleString()}
+                    <span className="ml-1 text-[10px] text-kilifi-chocolate-soft">
+                      ({p.vat_treatment || 'EXEMPT'})
+                    </span>
+                  </td>
                   <td className="px-4 py-3 font-semibold">KSh {p.total_cost.toLocaleString()}</td>
                   <td className="px-4 py-3 font-semibold text-kilifi-pink">
                     KSh {p.cost_per_scoop.toFixed(2)}
                   </td>
                   <td className="px-4 py-3">{p.supplier_name || '—'}</td>
+                  <td className="px-4 py-3 text-right">
+                    <button
+                      onClick={() => openEditPurchaseModal(p)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-[11px] font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
+                    >
+                      <Pencil className="h-3 w-3" /> Edit
+                    </button>
+                  </td>
                 </tr>
               ))
             )}
@@ -250,9 +353,11 @@ export function PurchasesPage() {
       {/* Record Packet-to-Scoop Purchase Modal */}
       {showPurchaseModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl space-y-4">
             <h3 className="font-bold text-lg text-kilifi-chocolate">
-              Record Stock Purchase (Packet → Scoop)
+              {editingPurchaseId
+                ? 'Edit Stock Purchase (Audit Logged)'
+                : 'Record Stock Purchase (Packet → Scoop)'}
             </h3>
             {modalError && (
               <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
@@ -274,9 +379,9 @@ export function PurchasesPage() {
                   ))}
                 </select>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Packets Purchased</label>
+                  <label className="block text-xs font-semibold mb-1">Units Purchased</label>
                   <input
                     type="number"
                     step="0.5"
@@ -287,7 +392,16 @@ export function PurchasesPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Scoops per Packet</label>
+                  <label className="block text-xs font-semibold mb-1">Purchase Unit</label>
+                  <input
+                    type="text"
+                    value={purchaseUnit}
+                    onChange={(e) => setPurchaseUnit(e.target.value)}
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Scoops / Unit</label>
                   <input
                     type="number"
                     step="0.5"
@@ -299,7 +413,51 @@ export function PurchasesPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">VAT Treatment</label>
+                  <select
+                    value={vatTreatment}
+                    onChange={(e) => setVatTreatment(e.target.value as VatTreatment)}
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  >
+                    <option value="EXCLUSIVE">VAT-Exclusive (+16% VAT)</option>
+                    <option value="INCLUSIVE">VAT-Inclusive (16% Included)</option>
+                    <option value="EXEMPT">VAT-Exempt / Non-VAT (0%)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">
+                    {vatTreatment === 'EXCLUSIVE'
+                      ? 'Subtotal Before VAT (KSh)'
+                      : vatTreatment === 'INCLUSIVE'
+                      ? 'Invoice Total incl. VAT (KSh)'
+                      : 'Total Cost (KSh, No VAT)'}
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={enteredAmount}
+                    onChange={(e) => setEnteredAmount(e.target.value)}
+                    placeholder="e.g. 1000"
+                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                  />
+                </div>
+              </div>
+
               <div className="rounded-xl bg-kilifi-cream-warm p-3 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span>Subtotal (excl. VAT):</span>
+                  <strong>KSh {calcSubtotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span>VAT ({vatTreatment === 'EXEMPT' ? '0%' : '16%'}):</span>
+                  <strong>KSh {calcVat.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                </div>
+                <div className="flex justify-between border-t border-kilifi-cream-border pt-1">
+                  <span>Total Cost (incl. VAT):</span>
+                  <strong className="text-kilifi-chocolate">KSh {calcTotalCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                </div>
                 <div className="flex justify-between">
                   <span>Total Equivalent Scoops:</span>
                   <strong className="text-emerald-700 text-sm">{eqScoops} scoops</strong>
@@ -310,28 +468,30 @@ export function PurchasesPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Total Purchase Cost (KSh)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={totalCost}
-                    onChange={(e) => setTotalCost(e.target.value)}
-                    placeholder="e.g. 3220"
-                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Purchase Date</label>
-                  <input
-                    type="date"
-                    value={purchaseDate}
-                    onChange={(e) => setPurchaseDate(e.target.value)}
-                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Purchase Date</label>
+                <input
+                  type="date"
+                  value={purchaseDate}
+                  onChange={(e) => setPurchaseDate(e.target.value)}
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
               </div>
+
+              {editingPurchaseId && (
+                <div>
+                  <label className="block text-xs font-semibold mb-1 text-amber-900">
+                    Reason for Edit (Required for Audit Trail)
+                  </label>
+                  <input
+                    type="text"
+                    value={editReason}
+                    onChange={(e) => setEditReason(e.target.value)}
+                    placeholder="e.g. Corrected supplier invoice packet count"
+                    className="w-full rounded-xl border border-amber-300 bg-amber-50/40 px-3 py-2"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-semibold mb-1">Supplier (Optional)</label>

@@ -255,7 +255,22 @@ export function ReportsPage() {
                 {data.summary.completed_orders}
               </div>
               <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
-                Avg Value: KSh {data.summary.average_transaction_value.toLocaleString()}
+                Avg: KSh {data.summary.average_transaction_value.toLocaleString()} • Unconfirmed M-Pesa:{' '}
+                {data.summary.unconfirmed_mpesa_count ?? 0} (KSh{' '}
+                {(data.summary.unconfirmed_mpesa_amount ?? 0).toLocaleString()})
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
+              <div className="text-xs font-semibold text-kilifi-chocolate-soft">
+                Approved Expenditure &amp; Stock VAT
+              </div>
+              <div className="mt-1 text-xl font-bold text-kilifi-chocolate">
+                KSh {(data.summary.approved_expenditure_total ?? 0).toLocaleString()}
+              </div>
+              <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
+                Pending Exp: KSh {(data.summary.pending_expenditure_total ?? 0).toLocaleString()} • Stock VAT: KSh{' '}
+                {(data.summary.stock_purchase_vat ?? 0).toLocaleString()}
               </div>
             </div>
 

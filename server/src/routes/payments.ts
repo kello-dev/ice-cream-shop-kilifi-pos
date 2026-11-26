@@ -152,6 +152,7 @@ paymentsRouter.post('/webhooks/daraja', async (req, res, next) => {
         await tx.query(
           `UPDATE payments SET
             status = 'PAID',
+            verification_status = 'CONFIRMED',
             mpesa_receipt_number = $1,
             transaction_reference = $1,
             payer_phone = COALESCE($2, payer_phone),
@@ -319,6 +320,7 @@ paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
           await tx.query(
             `UPDATE payments SET
               status = 'PAID',
+              verification_status = 'CONFIRMED',
               mpesa_receipt_number = $1,
               transaction_reference = $1,
               payer_phone = COALESCE(payer_phone, $2),
@@ -469,6 +471,7 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
       await tx.query(
         `UPDATE payments SET
           status = 'PAID',
+          verification_status = 'CONFIRMED',
           mpesa_receipt_number = $1,
           transaction_reference = $1,
           verified_by = $2,
@@ -521,23 +524,28 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
   }
 });
 
-const verifyPaymentSchema = z.object({
-  transactionReference: z.string().trim().min(3).max(120),
-  receivedAmount: z.number().positive().optional(),
-  payerPhone: z.string().trim().max(24).optional(),
-  transTime: z.string().datetime().optional(),
-});
+const verifyPaymentSchema = z
+  .object({
+    transactionReference: z.string().trim().min(3).max(120).optional(),
+    confirmShopPhone: z.boolean().optional(),
+    receivedAmount: z.number().positive().optional(),
+    payerPhone: z.string().trim().max(24).optional(),
+    transTime: z.string().datetime().optional(),
+  })
+  .refine((d) => Boolean(d.transactionReference) || d.confirmShopPhone === true, {
+    message: 'Confirm payment on shop M-Pesa phone or provide a transaction reference',
+  });
 
 paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
     const parsed = verifyPaymentSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'A verified transaction reference is required' });
+      res.status(400).json({ error: 'Confirm payment on shop M-Pesa phone or provide a valid transaction reference' });
       return;
     }
 
     const paymentId = String(req.params.id);
-    const { transactionReference, receivedAmount, payerPhone, transTime } = parsed.data;
+    const { transactionReference, confirmShopPhone, receivedAmount, payerPhone, transTime } = parsed.data;
     let normalizedPayerPhone: string | null = null;
     if (payerPhone) {
       try {
@@ -553,8 +561,8 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
       const paymentRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
       const payment = paymentRes.rows[0];
       if (!payment) return { status: 404, error: 'Payment not found' };
-      if (payment.status === 'PAID') {
-        return { status: 400, error: 'Payment is already verified as PAID' };
+      if (payment.status === 'PAID' || payment.verification_status === 'CONFIRMED') {
+        return { status: 400, error: 'Payment is already confirmed as PAID' };
       }
 
       if (receivedAmount !== undefined && Math.abs(receivedAmount - Number(payment.amount)) > 0.01) {
@@ -565,7 +573,7 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
       }
 
       // Prevent reuse of an M-Pesa transaction code across payments
-      if (payment.method === 'MPESA') {
+      if (payment.method === 'MPESA' && transactionReference) {
         const dupCode = await tx.query(
           'SELECT id FROM payments WHERE mpesa_receipt_number = $1 AND id != $2',
           [transactionReference, paymentId]
@@ -581,14 +589,15 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
       await tx.query(
         `UPDATE payments SET
           status = 'PAID',
-          transaction_reference = $1,
-          mpesa_receipt_number = CASE WHEN method = 'MPESA' THEN $1 ELSE mpesa_receipt_number END,
+          verification_status = 'CONFIRMED',
+          transaction_reference = COALESCE($1, transaction_reference),
+          mpesa_receipt_number = CASE WHEN method = 'MPESA' AND $1 IS NOT NULL THEN $1 ELSE mpesa_receipt_number END,
           payer_phone = COALESCE($2, payer_phone),
           mpesa_trans_time = COALESCE($3::timestamptz, mpesa_trans_time),
           verified_by = $4,
           verified_at = NOW()
          WHERE id = $5`,
-        [transactionReference, normalizedPayerPhone, transTime ?? null, req.user!.id, paymentId]
+        [transactionReference ?? null, normalizedPayerPhone, transTime ?? null, req.user!.id, paymentId]
       );
       const saleCompleted = await settleSaleIfFullyPaid(
         payment.sale_id,
@@ -605,9 +614,9 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
           details: {
             method: payment.method,
             mpesa_mode: payment.mpesa_mode,
-            transaction_reference: transactionReference,
+            confirm_shop_phone: Boolean(confirmShopPhone),
+            transaction_reference: transactionReference ?? null,
             received_amount: receivedAmount ?? Number(payment.amount),
-            payer_phone: normalizedPayerPhone,
             sale_completed: saleCompleted,
           },
           terminalId: req.terminalId,

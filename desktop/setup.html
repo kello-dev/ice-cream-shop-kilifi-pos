@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Ice Cream Shop Kilifi POS – Server Setup</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #FFFDF7; color: #3B2314; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #fff; border: 1px solid #F0E6D6; border-radius: 20px; padding: 32px; max-width: 460px; width: 90%; box-shadow: 0 12px 30px rgba(59,35,20,0.08); }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #6E4F3A; line-height: 1.5; margin: 0 0 18px; }
+    label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #D9CBB8; border-radius: 10px; font-size: 14px; margin-bottom: 14px; }
+    button { width: 100%; background: #D81B60; color: #fff; border: none; border-radius: 10px; padding: 11px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #B81450; }
+    .err { color: #B91C1C; font-size: 12px; margin-bottom: 10px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Ice Cream Shop Kilifi POS</h1>
+    <p>Enter your shop's POS server URL (for example, your Render URL <code>https://your-pos.onrender.com</code> or local <code>http://127.0.0.1:4000</code>). No passwords or database credentials are stored here.</p>
+    <div id="err" class="err"></div>
+    <label for="url">POS Server URL</label>
+    <input id="url" type="url" placeholder="https://kilifi-pos.onrender.com" />
+    <button id="save">Connect to POS</button>
+  </div>
+  <script>
+    (async () => {
+      const input = document.getElementById('url');
+      const err = document.getElementById('err');
+      const current = await window.kilifiDesktop.getServerUrl();
+      if (current) input.value = current;
+      document.getElementById('save').addEventListener('click', async () => {
+        const val = input.value.trim();
+        if (!val.startsWith('http://') && !val.startsWith('https://')) {
+          err.textContent = 'Please enter a valid http:// or https:// URL.';
+          err.style.display = 'block';
+          return;
+        }
+        await window.kilifiDesktop.saveServerUrl(val);
+      });
+    })();
+  </script>
+</body>
+</html>

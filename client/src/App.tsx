@@ -1,23 +1,25 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
-import { VerifyEmailPage } from './pages/VerifyEmailPage';
-import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
-import { ResetPasswordPage } from './pages/ResetPasswordPage';
 import { PosPage } from './pages/PosPage';
-import { TransactionsPage } from './pages/TransactionsPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { CatalogPage } from './pages/CatalogPage';
-import { UsersPage } from './pages/UsersPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { IngredientsPage } from './pages/IngredientsPage';
-import { RecipesPage } from './pages/RecipesPage';
-import { PurchasesPage } from './pages/PurchasesPage';
-import { ShiftsPage } from './pages/ShiftsPage';
 import { UserRole } from './types';
+
+const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })));
+const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })));
+const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })));
+const TransactionsPage = lazy(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })));
+const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const CatalogPage = lazy(() => import('./pages/CatalogPage').then((m) => ({ default: m.CatalogPage })));
+const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const IngredientsPage = lazy(() => import('./pages/IngredientsPage').then((m) => ({ default: m.IngredientsPage })));
+const RecipesPage = lazy(() => import('./pages/RecipesPage').then((m) => ({ default: m.RecipesPage })));
+const PurchasesPage = lazy(() => import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage })));
+const ShiftsPage = lazy(() => import('./pages/ShiftsPage').then((m) => ({ default: m.ShiftsPage })));
+const ExpendituresPage = lazy(() => import('./pages/ExpendituresPage').then((m) => ({ default: m.ExpendituresPage })));
 
 function ProtectedRoute({
   children,
@@ -47,7 +49,14 @@ export function App() {
     <AuthProvider>
       <SyncProvider>
         <BrowserRouter>
-          <Routes>
+          <Suspense
+            fallback={
+              <div className="min-h-screen flex items-center justify-center text-sm text-kilifi-chocolate-soft">
+                Loading Ice Cream Shop Kilifi POS...
+              </div>
+            }
+          >
+            <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
@@ -65,6 +74,14 @@ export function App() {
               element={
                 <ProtectedRoute>
                   <TransactionsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/expenditures"
+              element={
+                <ProtectedRoute>
+                  <ExpendituresPage />
                 </ProtectedRoute>
               }
             />
@@ -133,7 +150,8 @@ export function App() {
               }
             />
             <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+            </Routes>
+          </Suspense>
         </BrowserRouter>
       </SyncProvider>
     </AuthProvider>

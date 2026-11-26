@@ -316,13 +316,15 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
   try {
     const result = await getDb().query(
       `SELECT pp.*, p.name AS product_name, c.name AS category_name,
-              p.purchase_unit, p.consumption_unit,
-              s.name AS supplier_name, u.full_name AS actor_name
+              COALESCE(pp.purchase_unit, p.purchase_unit) AS purchase_unit, p.consumption_unit,
+              s.name AS supplier_name, u.full_name AS actor_name,
+              eu.full_name AS edited_by_name
        FROM product_purchases pp
        JOIN products p ON p.id = pp.product_id
        JOIN categories c ON c.id = p.category_id
        LEFT JOIN suppliers s ON s.id = pp.supplier_id
        LEFT JOIN users u ON u.id = pp.actor_id
+       LEFT JOIN users eu ON eu.id = pp.edited_by
        ORDER BY pp.purchase_date DESC, pp.created_at DESC
        LIMIT 200`
     );
@@ -333,6 +335,10 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
         packets_purchased: Number(r.packets_purchased),
         scoops_per_packet_snapshot: Number(r.scoops_per_packet_snapshot),
         total_scoops_received: Number(r.total_scoops_received),
+        subtotal: Number(r.subtotal ?? r.total_cost),
+        vat_rate: Number(r.vat_rate ?? 0),
+        vat_amount: Number(r.vat_amount ?? 0),
+        vat_treatment: r.vat_treatment || 'EXEMPT',
         total_cost: Number(r.total_cost),
         cost_per_scoop: Number(r.cost_per_scoop),
       })),
@@ -342,16 +348,49 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
   }
 });
 
-const productStockPurchaseSchema = z.object({
-  productId: z.string().uuid(),
-  supplierId: z.string().uuid().nullable().optional(),
-  packetsPurchased: z.number().finite().positive(),
-  scoopsPerPacket: z.number().finite().positive().optional(),
-  totalCost: z.number().finite().min(0),
-  purchaseDate: z.string().optional(),
-  notes: z.string().trim().max(400).optional(),
-  clientPurchaseId: z.string().uuid().optional(),
-});
+type VatTreatment = 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
+
+function computeVatBreakdown(input: {
+  vatTreatment: VatTreatment;
+  vatRate?: number;
+  subtotal?: number;
+  totalCost?: number;
+}) {
+  const rate = input.vatTreatment === 'EXEMPT' ? 0 : Number(input.vatRate ?? 0.16);
+  if (input.vatTreatment === 'EXCLUSIVE') {
+    const sub = Number((input.subtotal ?? input.totalCost ?? 0).toFixed(2));
+    const vat = Number((sub * rate).toFixed(2));
+    const tot = Number((sub + vat).toFixed(2));
+    return { subtotal: sub, vatRate: rate, vatAmount: vat, totalCost: tot };
+  }
+  if (input.vatTreatment === 'INCLUSIVE') {
+    const tot = Number((input.totalCost ?? input.subtotal ?? 0).toFixed(2));
+    const sub = Number((tot / (1 + rate)).toFixed(2));
+    const vat = Number((tot - sub).toFixed(2));
+    return { subtotal: sub, vatRate: rate, vatAmount: vat, totalCost: tot };
+  }
+  const tot = Number((input.totalCost ?? input.subtotal ?? 0).toFixed(2));
+  return { subtotal: tot, vatRate: 0, vatAmount: 0, totalCost: tot };
+}
+
+const productStockPurchaseSchema = z
+  .object({
+    productId: z.string().uuid(),
+    supplierId: z.string().uuid().nullable().optional(),
+    packetsPurchased: z.number().finite().positive(),
+    scoopsPerPacket: z.number().finite().positive().optional(),
+    purchaseUnit: z.string().trim().min(1).max(32).optional(),
+    subtotal: z.number().finite().min(0).optional(),
+    totalCost: z.number().finite().min(0).optional(),
+    vatTreatment: z.enum(['EXCLUSIVE', 'INCLUSIVE', 'EXEMPT']).default('EXEMPT'),
+    vatRate: z.number().finite().min(0).max(1).optional(),
+    purchaseDate: z.string().optional(),
+    notes: z.string().trim().max(400).optional(),
+    clientPurchaseId: z.string().uuid().optional(),
+  })
+  .refine((d) => d.subtotal !== undefined || d.totalCost !== undefined, {
+    message: 'Either subtotal or totalCost is required',
+  });
 
 purchasesRouter.post('/product-stock', async (req, res, next) => {
   try {
@@ -367,6 +406,13 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
     }
 
     const d = parsed.data;
+    const vatCalc = computeVatBreakdown({
+      vatTreatment: d.vatTreatment,
+      vatRate: d.vatRate,
+      subtotal: d.subtotal,
+      totalCost: d.totalCost,
+    });
+
     const outcome = await getDb().transaction(async (tx) => {
       if (d.clientPurchaseId) {
         const dupRes = await tx.query<{ id: string }>(
@@ -386,7 +432,8 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         name: string;
         flavour_id: string | null;
         scoops_per_packet: string;
-      }>('SELECT id, name, flavour_id, scoops_per_packet FROM products WHERE id = $1 FOR UPDATE', [
+        purchase_unit: string;
+      }>('SELECT id, name, flavour_id, scoops_per_packet, purchase_unit FROM products WHERE id = $1 FOR UPDATE', [
         d.productId,
       ]);
       const prod = prodRes.rows[0];
@@ -398,22 +445,28 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         return { status: 400, error: 'Total equivalent scoops must be at least 1' };
       }
 
-      const costPerScoop = Number((d.totalCost / totalScoopsReceived).toFixed(4));
+      const costPerScoop = Number((vatCalc.totalCost / totalScoopsReceived).toFixed(4));
+      const purchaseUnit = d.purchaseUnit || prod.purchase_unit || 'Packet';
 
       const insRes = await tx.query(
         `INSERT INTO product_purchases (
-          product_id, supplier_id, packets_purchased, scoops_per_packet_snapshot,
-          total_scoops_received, total_cost, cost_per_scoop, purchase_date, notes, actor_id,
-          client_purchase_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          product_id, supplier_id, packets_purchased, scoops_per_packet_snapshot, purchase_unit,
+          total_scoops_received, subtotal, vat_rate, vat_amount, vat_treatment,
+          total_cost, cost_per_scoop, purchase_date, notes, actor_id, client_purchase_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         RETURNING *`,
         [
           prod.id,
           d.supplierId ?? null,
           d.packetsPurchased,
           conversionRate,
+          purchaseUnit,
           totalScoopsReceived,
-          d.totalCost,
+          vatCalc.subtotal,
+          vatCalc.vatRate,
+          vatCalc.vatAmount,
+          d.vatTreatment,
+          vatCalc.totalCost,
           costPerScoop,
           d.purchaseDate ? new Date(d.purchaseDate) : new Date(),
           d.notes ?? null,
@@ -426,10 +479,11 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         `UPDATE products SET
           stock_units = stock_units + $1,
           scoops_per_packet = $2,
-          last_purchase_cost = $3,
+          purchase_unit = $3,
+          last_purchase_cost = $4,
           updated_at = NOW()
-         WHERE id = $4`,
-        [totalScoopsReceived, conversionRate, d.totalCost, prod.id]
+         WHERE id = $5`,
+        [totalScoopsReceived, conversionRate, purchaseUnit, vatCalc.totalCost, prod.id]
       );
 
       if (prod.flavour_id) {
@@ -448,9 +502,13 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
           details: {
             product: prod.name,
             packets_purchased: d.packetsPurchased,
+            purchase_unit: purchaseUnit,
             scoops_per_packet: conversionRate,
             total_scoops_received: totalScoopsReceived,
-            total_cost: d.totalCost,
+            subtotal: vatCalc.subtotal,
+            vat_amount: vatCalc.vatAmount,
+            vat_treatment: d.vatTreatment,
+            total_cost: vatCalc.totalCost,
             cost_per_scoop: costPerScoop,
           },
           terminalId: req.terminalId,
@@ -473,6 +531,9 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         packets_purchased: Number(p.packets_purchased),
         scoops_per_packet_snapshot: Number(p.scoops_per_packet_snapshot),
         total_scoops_received: Number(p.total_scoops_received),
+        subtotal: Number(p.subtotal ?? p.total_cost),
+        vat_rate: Number(p.vat_rate ?? 0),
+        vat_amount: Number(p.vat_amount ?? 0),
         total_cost: Number(p.total_cost),
         cost_per_scoop: Number(p.cost_per_scoop),
       },
@@ -484,5 +545,250 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
     }
     console.error('Stock purchase recording failed:', err);
     res.status(500).json({ error: 'Database error while recording stock purchase. No stock was updated.' });
+  }
+});
+
+const editProductPurchaseSchema = z.object({
+  productId: z.string().uuid().optional(),
+  supplierId: z.string().uuid().nullable().optional(),
+  packetsPurchased: z.number().finite().positive().optional(),
+  scoopsPerPacket: z.number().finite().positive().optional(),
+  purchaseUnit: z.string().trim().min(1).max(32).optional(),
+  subtotal: z.number().finite().min(0).optional(),
+  totalCost: z.number().finite().min(0).optional(),
+  vatTreatment: z.enum(['EXCLUSIVE', 'INCLUSIVE', 'EXEMPT']).optional(),
+  vatRate: z.number().finite().min(0).max(1).optional(),
+  purchaseDate: z.string().optional(),
+  notes: z.string().trim().max(400).nullable().optional(),
+  editReason: z.string().trim().min(3).max(240),
+});
+
+purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
+  try {
+    if (!canManagePurchasing(req.user)) {
+      res.status(403).json({ error: 'Not authorized to edit stock purchases' });
+      return;
+    }
+
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid purchase ID' });
+      return;
+    }
+
+    const parsed = editProductPurchaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Valid correction values and an edit reason (min 3 characters) are required',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const purchaseId = idCheck.data;
+    const d = parsed.data;
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const existingRes = await tx.query('SELECT * FROM product_purchases WHERE id = $1 FOR UPDATE', [
+        purchaseId,
+      ]);
+      const orig = existingRes.rows[0];
+      if (!orig) return { status: 404, error: 'Stock purchase record not found' };
+
+      const targetProductId = d.productId ?? orig.product_id;
+      const newPackets = d.packetsPurchased ?? Number(orig.packets_purchased);
+      const newRate = d.scoopsPerPacket ?? Number(orig.scoops_per_packet_snapshot);
+      const newTotalScoops = Math.round(newPackets * newRate);
+      if (newTotalScoops <= 0) {
+        return { status: 400, error: 'Total equivalent scoops must be at least 1' };
+      }
+
+      const oldTotalScoops = Number(orig.total_scoops_received);
+      const oldProdRes = await tx.query<{
+        id: string;
+        name: string;
+        flavour_id: string | null;
+        stock_units: string;
+        purchase_unit: string;
+      }>('SELECT id, name, flavour_id, stock_units, purchase_unit FROM products WHERE id = $1 FOR UPDATE', [
+        orig.product_id,
+      ]);
+      const oldProd = oldProdRes.rows[0];
+      if (!oldProd) return { status: 404, error: 'Original product not found' };
+
+      let newProd = oldProd;
+      if (targetProductId !== orig.product_id) {
+        const newProdRes = await tx.query<{
+          id: string;
+          name: string;
+          flavour_id: string | null;
+          stock_units: string;
+          purchase_unit: string;
+        }>('SELECT id, name, flavour_id, stock_units, purchase_unit FROM products WHERE id = $1 FOR UPDATE', [
+          targetProductId,
+        ]);
+        if (!newProdRes.rows[0]) return { status: 404, error: 'Target product not found' };
+        newProd = newProdRes.rows[0];
+
+        if (Number(oldProd.stock_units) - oldTotalScoops < 0) {
+          return {
+            status: 400,
+            error: `Cannot change product: ${oldProd.name} has already consumed part of this purchase.`,
+          };
+        }
+
+        await tx.query('UPDATE products SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2', [
+          oldTotalScoops,
+          oldProd.id,
+        ]);
+        if (oldProd.flavour_id) {
+          await tx.query(
+            'UPDATE flavours SET stock_units = GREATEST(0, stock_units - $1), updated_at = NOW() WHERE id = $2',
+            [oldTotalScoops, oldProd.flavour_id]
+          );
+        }
+
+        await tx.query('UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2', [
+          newTotalScoops,
+          newProd.id,
+        ]);
+        if (newProd.flavour_id) {
+          await tx.query(
+            'UPDATE flavours SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2',
+            [newTotalScoops, newProd.flavour_id]
+          );
+        }
+      } else {
+        const deltaScoops = newTotalScoops - oldTotalScoops;
+        if (Number(oldProd.stock_units) + deltaScoops < 0) {
+          return {
+            status: 400,
+            error: `Cannot reduce purchase by ${Math.abs(deltaScoops)} scoops: only ${oldProd.stock_units} scoops remain in stock (already partially consumed).`,
+          };
+        }
+        if (deltaScoops !== 0) {
+          await tx.query(
+            'UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2',
+            [deltaScoops, oldProd.id]
+          );
+          if (oldProd.flavour_id) {
+            await tx.query(
+              'UPDATE flavours SET stock_units = GREATEST(0, stock_units + $1), updated_at = NOW() WHERE id = $2',
+              [deltaScoops, oldProd.flavour_id]
+            );
+          }
+        }
+      }
+
+      const nextVatTreatment: VatTreatment =
+        d.vatTreatment ?? (orig.vat_treatment as VatTreatment) ?? 'EXEMPT';
+      const vatCalc = computeVatBreakdown({
+        vatTreatment: nextVatTreatment,
+        vatRate: d.vatRate ?? (orig.vat_rate !== undefined ? Number(orig.vat_rate) : 0.16),
+        subtotal: d.subtotal ?? (d.totalCost === undefined ? Number(orig.subtotal ?? orig.total_cost) : undefined),
+        totalCost: d.totalCost ?? (d.subtotal === undefined ? Number(orig.total_cost) : undefined),
+      });
+      const newCostPerScoop = Number((vatCalc.totalCost / newTotalScoops).toFixed(4));
+      const newPurchaseUnit = d.purchaseUnit ?? orig.purchase_unit ?? newProd.purchase_unit ?? 'Packet';
+
+      const updatedRes = await tx.query(
+        `UPDATE product_purchases SET
+          product_id = $1,
+          supplier_id = $2,
+          packets_purchased = $3,
+          scoops_per_packet_snapshot = $4,
+          purchase_unit = $5,
+          total_scoops_received = $6,
+          subtotal = $7,
+          vat_rate = $8,
+          vat_amount = $9,
+          vat_treatment = $10,
+          total_cost = $11,
+          cost_per_scoop = $12,
+          purchase_date = $13,
+          notes = $14,
+          edited_by = $15,
+          edited_at = NOW(),
+          edit_reason = $16
+         WHERE id = $17
+         RETURNING *`,
+        [
+          targetProductId,
+          d.supplierId === undefined ? orig.supplier_id : d.supplierId,
+          newPackets,
+          newRate,
+          newPurchaseUnit,
+          newTotalScoops,
+          vatCalc.subtotal,
+          vatCalc.vatRate,
+          vatCalc.vatAmount,
+          nextVatTreatment,
+          vatCalc.totalCost,
+          newCostPerScoop,
+          d.purchaseDate ? new Date(d.purchaseDate) : orig.purchase_date,
+          d.notes === undefined ? orig.notes : d.notes,
+          req.user!.id,
+          d.editReason,
+          purchaseId,
+        ]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PRODUCT_PURCHASE_EDITED',
+          entityType: 'product_purchase',
+          entityId: purchaseId,
+          details: {
+            edit_reason: d.editReason,
+            before: {
+              product_id: orig.product_id,
+              packets_purchased: Number(orig.packets_purchased),
+              scoops_per_packet: Number(orig.scoops_per_packet_snapshot),
+              total_scoops_received: oldTotalScoops,
+              subtotal: Number(orig.subtotal ?? orig.total_cost),
+              vat_amount: Number(orig.vat_amount ?? 0),
+              total_cost: Number(orig.total_cost),
+            },
+            after: {
+              product_id: targetProductId,
+              packets_purchased: newPackets,
+              scoops_per_packet: newRate,
+              total_scoops_received: newTotalScoops,
+              subtotal: vatCalc.subtotal,
+              vat_amount: vatCalc.vatAmount,
+              total_cost: vatCalc.totalCost,
+            },
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200, purchase: updatedRes.rows[0] };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const p = outcome.purchase;
+    res.json({
+      purchase: {
+        ...p,
+        packets_purchased: Number(p.packets_purchased),
+        scoops_per_packet_snapshot: Number(p.scoops_per_packet_snapshot),
+        total_scoops_received: Number(p.total_scoops_received),
+        subtotal: Number(p.subtotal ?? p.total_cost),
+        vat_rate: Number(p.vat_rate ?? 0),
+        vat_amount: Number(p.vat_amount ?? 0),
+        total_cost: Number(p.total_cost),
+        cost_per_scoop: Number(p.cost_per_scoop),
+      },
+    });
+  } catch (err) {
+    console.error('Stock purchase edit failed:', err);
+    res.status(500).json({ error: 'Database error while updating stock purchase. No stock was altered.' });
   }
 });

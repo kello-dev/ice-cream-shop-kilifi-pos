@@ -22,11 +22,15 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
   const db = getDb();
 
   const settlementDateFilter = dateFilter.replace(/s\.sold_at/g, 'ihs.settled_at');
+  const expDateFilter = dateFilter.replace(/s\.sold_at/g, 'de.submitted_at');
+  const purDateFilter = dateFilter.replace(/s\.sold_at/g, 'pp.purchase_date');
 
   const [
     summaryRes,
     paymentTotalsRes,
     inHouseSettleTotalsRes,
+    expenditureTotalsRes,
+    purchaseTotalsRes,
     dailyRes,
     weeklyRes,
     monthlyRes,
@@ -59,6 +63,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       `SELECT
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'CASH' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS actual_cash_collected,
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'MPESA' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS actual_mpesa_collected,
+         COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'MPESA' AND p.status != 'PAID' AND s.status != 'REFUNDED'), 0)::float AS unconfirmed_mpesa_amount,
+         COUNT(*) FILTER (WHERE p.method = 'MPESA' AND p.status != 'PAID' AND s.status != 'REFUNDED')::int AS unconfirmed_mpesa_count,
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'CARD' AND p.status = 'PAID' AND s.status != 'REFUNDED'), 0)::float AS other_collections,
          COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_consumption_value,
          COALESCE(SUM(p.in_house_amount_paid) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_amount_paid,
@@ -75,6 +81,24 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
        FROM in_house_settlements ihs
        JOIN sales s ON s.id = ihs.sale_id
        WHERE 1=1 ${settlementDateFilter}`,
+      params
+    ),
+    db.query(
+      `SELECT
+         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'APPROVED'), 0)::float AS approved_expenditure_total,
+         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'PENDING_APPROVAL'), 0)::float AS pending_expenditure_total,
+         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'REJECTED'), 0)::float AS rejected_expenditure_total
+       FROM daily_expenditures de
+       WHERE 1=1 ${expDateFilter}`,
+      params
+    ),
+    db.query(
+      `SELECT
+         COALESCE(SUM(COALESCE(NULLIF(pp.subtotal, 0), pp.total_cost)), 0)::float AS stock_purchase_subtotal,
+         COALESCE(SUM(pp.vat_amount), 0)::float AS stock_purchase_vat,
+         COALESCE(SUM(pp.total_cost), 0)::float AS stock_purchase_total
+       FROM product_purchases pp
+       WHERE 1=1 ${purDateFilter}`,
       params
     ),
     db.query(
@@ -185,6 +209,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
   const rawSummary = summaryRes.rows[0];
   const payTotals = paymentTotalsRes.rows[0];
   const ihSettleTotals = inHouseSettleTotalsRes.rows[0];
+  const expTotals = expenditureTotalsRes.rows[0];
+  const purTotals = purchaseTotalsRes.rows[0];
   const actualCashCollected = Number(
     (payTotals.actual_cash_collected + ihSettleTotals.settled_cash).toFixed(2)
   );
@@ -274,6 +300,14 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       in_house_consumption_value: payTotals.in_house_consumption_value,
       in_house_amount_paid: payTotals.in_house_amount_paid,
       in_house_outstanding_value: payTotals.in_house_outstanding_value,
+      unconfirmed_mpesa_amount: payTotals.unconfirmed_mpesa_amount,
+      unconfirmed_mpesa_count: payTotals.unconfirmed_mpesa_count,
+      approved_expenditure_total: expTotals.approved_expenditure_total,
+      pending_expenditure_total: expTotals.pending_expenditure_total,
+      rejected_expenditure_total: expTotals.rejected_expenditure_total,
+      stock_purchase_subtotal: purTotals.stock_purchase_subtotal,
+      stock_purchase_vat: purTotals.stock_purchase_vat,
+      stock_purchase_total: purTotals.stock_purchase_total,
     },
     dailySales: dailyRes.rows,
     weeklySales: weeklyRes.rows,

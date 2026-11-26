@@ -47,6 +47,7 @@ function ProductThumbnail({ src, alt }: { src?: string | null; alt: string }) {
         src={src}
         alt={alt}
         loading="lazy"
+        decoding="async"
         onError={() => setHasError(true)}
         className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
       />
@@ -220,9 +221,28 @@ export function PosPage() {
     });
   }, [products, selectedCategoryId, search]);
 
+  useEffect(() => {
+    if (!isOnline) return;
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') {
+        refreshCatalog();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshCatalog();
+      }
+    }, 60000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(interval);
+    };
+  }, [isOnline, refreshCatalog]);
+
   const addToCart = (product: Product, hasToppings: boolean, chosenFlavour?: Flavour) => {
-    const isInStock = product.in_stock ?? product.stock_units > 0;
-    if (!isInStock) return;
+    const available = Number(product.stock_units ?? 0);
+    if (available <= 0) return;
     const flavourId = chosenFlavour?.id ?? product.flavour_id ?? null;
     const flavourName = chosenFlavour?.name ?? product.flavour_name ?? null;
     const unitPrice =
@@ -232,6 +252,14 @@ export function PosPage() {
     const key = `${product.id}_${flavourId || 'none'}_${hasToppings ? 'top' : 'plain'}`;
 
     setCart((prev) => {
+      const totalForProduct = prev
+        .filter((i) => i.productId === product.id)
+        .reduce((s, i) => s + i.quantity, 0);
+      if (totalForProduct + 1 > available) {
+        setCheckoutError(`Only ${available} remaining for ${product.name}.`);
+        return prev;
+      }
+      setCheckoutError('');
       const existing = prev.find((i) => i.key === key);
       if (existing) {
         return prev.map((i) => (i.key === key ? { ...i, quantity: i.quantity + 1 } : i));
@@ -254,7 +282,7 @@ export function PosPage() {
   };
 
   const handleProductClick = (product: Product, hasToppings: boolean) => {
-    const isInStock = product.in_stock ?? product.stock_units > 0;
+    const isInStock = Number(product.stock_units ?? 0) > 0;
     if (!isInStock) return;
     if (product.requires_flavour && !product.flavour_id) {
       setFlavourPickerProduct(product);
@@ -264,11 +292,25 @@ export function PosPage() {
   };
 
   const updateQty = (key: string, delta: number) => {
-    setCart((prev) =>
-      prev
+    setCart((prev) => {
+      const target = prev.find((i) => i.key === key);
+      if (!target) return prev;
+      if (delta > 0) {
+        const prod = products.find((p) => p.id === target.productId);
+        const available = Number(prod?.stock_units ?? 0);
+        const totalForProduct = prev
+          .filter((i) => i.productId === target.productId)
+          .reduce((s, i) => s + i.quantity, 0);
+        if (totalForProduct + delta > available) {
+          setCheckoutError(`Only ${available} remaining for ${target.productName}.`);
+          return prev;
+        }
+      }
+      setCheckoutError('');
+      return prev
         .map((i) => (i.key === key ? { ...i, quantity: i.quantity + delta } : i))
-        .filter((i) => i.quantity > 0)
-    );
+        .filter((i) => i.quantity > 0);
+    });
   };
 
   const resetActiveCart = () => {
@@ -698,13 +740,13 @@ export function PosPage() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
             value={customerLabel}
             onChange={(e) => setCustomerLabel(e.target.value)}
             placeholder="Customer label (e.g. Table 2 / Ali)"
-            className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-3 py-1.5 text-xs focus:border-kilifi-pink focus:outline-none"
+            className="w-full sm:w-auto rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-3 py-1.5 text-xs focus:border-kilifi-pink focus:outline-none"
           />
           <button
             type="button"
@@ -837,16 +879,25 @@ export function PosPage() {
                       <span className="inline-block rounded-full bg-kilifi-pink-light px-2.5 py-0.5 text-[11px] font-semibold text-kilifi-pink">
                         {product.category_name}
                       </span>
-                      {/* Requirement 1: Binary IN STOCK / OUT OF STOCK only (no numerical qty) */}
-                      <span
-                        className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                          isInStock
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-red-100 text-red-700'
-                        }`}
-                      >
-                        {isInStock ? 'IN STOCK' : 'OUT OF STOCK'}
-                      </span>
+                      {/* Remaining available scoops / consumption units */}
+                      {(() => {
+                        const qty = Math.max(0, Number(product.stock_units ?? 0));
+                        const baseUnit = (product.consumption_unit || 'scoop').toLowerCase();
+                        const unitLabel = qty === 1 ? baseUnit : `${baseUnit.endsWith('s') ? baseUnit : `${baseUnit}s`}`;
+                        return (
+                          <span
+                            className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                              qty > 10
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : qty > 0
+                                ? 'bg-amber-100 text-amber-900'
+                                : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            {qty} {unitLabel} remaining
+                          </span>
+                        );
+                      })()}
                     </div>
                     <h3 className="mt-2 font-semibold text-base text-kilifi-chocolate">
                       {product.name}
@@ -1284,12 +1335,10 @@ export function PosPage() {
                           : 'text-red-700'
                       }`}
                     >
-                      {pendingMpesaSale.status === 'PENDING'
-                        ? pendingMpesaSale.mode === 'PAYBILL_STK'
-                          ? 'AWAITING_CUSTOMER'
-                          : 'PENDING'
-                        : pendingMpesaSale.status === 'PAID'
-                        ? `PAID (${pendingMpesaSale.mpesaReceipt || 'Verified'})`
+                      {pendingMpesaSale.status === 'PAID'
+                        ? `CONFIRMED (${pendingMpesaSale.mpesaReceipt || 'Verified'})`
+                        : pendingMpesaSale.status === 'PENDING'
+                        ? 'NOT CONFIRMED'
                         : pendingMpesaSale.status}
                     </span>
                   </div>

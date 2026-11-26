@@ -11,6 +11,7 @@ import {
   ShoppingBag,
   Truck,
   Users,
+  Wallet,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     { to: '/', label: 'POS Terminal', icon: ShoppingBag, show: true },
     { to: '/shifts', label: 'Shifts', icon: Clock, show: true },
     { to: '/transactions', label: 'Transactions', icon: Receipt, show: true },
+    { to: '/expenditures', label: 'Expenditures', icon: Wallet, show: true },
     { to: '/reports', label: 'Reports', icon: BarChart3, show: true },
     {
       to: '/catalog',

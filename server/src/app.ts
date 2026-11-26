@@ -18,11 +18,13 @@ import { recipesRouter } from './routes/recipes.js';
 import { purchasesRouter } from './routes/purchases.js';
 import { shiftsRouter } from './routes/shifts.js';
 import { ordersRouter } from './routes/orders.js';
+import { expendituresRouter } from './routes/expenditures.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(
@@ -54,11 +56,23 @@ export function createApp() {
   app.use('/api/purchases', purchasesRouter);
   app.use('/api/shifts', shiftsRouter);
   app.use('/api/orders', ordersRouter);
+  app.use('/api/expenditures', expendituresRouter);
 
   // Serve built frontend in single-container production if available
   const clientDist = path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {
-    app.use(express.static(clientDist));
+    app.use(
+      express.static(clientDist, {
+        etag: true,
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`) || filePath.includes(`${path.sep}images${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          }
+        },
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       res.sendFile(path.join(clientDist, 'index.html'));

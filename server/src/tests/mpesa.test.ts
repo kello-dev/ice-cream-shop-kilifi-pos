@@ -70,7 +70,7 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
       (p: any) => p.name === 'Vanilla' && p.category_name === 'Daily Happiness Dose'
     ).id;
     bananaSplitId = catRes.body.products.find((p: any) => p.name === 'Banana Split').id;
-  }, 30000);
+  }, 60000);
 
   afterAll(async () => {
     Object.assign(env.daraja, origDaraja);

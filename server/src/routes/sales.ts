@@ -155,6 +155,8 @@ salesRouter.get('/', async (req, res, next) => {
         payment_id: firstPay?.id ?? null,
         payment_method: payList.length > 1 ? payList.map((p) => p.method).join(' + ') : (firstPay?.method ?? null),
         payment_status: firstPay?.status ?? null,
+        verification_status:
+          firstPay?.verification_status ?? (firstPay?.status === 'PAID' ? 'CONFIRMED' : 'NOT_CONFIRMED'),
         transaction_reference: firstPay?.transaction_reference ?? null,
         amount_tendered: firstPay?.amount_tendered ?? null,
         change_given: firstPay?.change_given ?? null,
@@ -192,7 +194,7 @@ salesRouter.get('/:id/payment-status', async (req, res, next) => {
     }
 
     const payRes = await getDb().query(
-      `SELECT id, method, amount, status, mpesa_mode, account_reference, checkout_request_id,
+      `SELECT id, method, amount, status, verification_status, mpesa_mode, account_reference, checkout_request_id,
               mpesa_receipt_number, transaction_reference, payer_phone, mpesa_trans_time, result_code, result_desc, verified_at
        FROM payments WHERE sale_id = $1 ORDER BY created_at ASC`,
       [saleId]

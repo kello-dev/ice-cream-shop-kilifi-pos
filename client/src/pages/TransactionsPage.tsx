@@ -101,17 +101,14 @@ export function TransactionsPage() {
       await apiRequest(`/payments/${verifyTarget.payment_id}/verify`, {
         method: 'POST',
         body: JSON.stringify({
-          transactionReference: verifyRef,
+          confirmShopPhone: true,
+          transactionReference: verifyRef.trim() || undefined,
           receivedAmount: verifyAmount ? Number(verifyAmount) : undefined,
-          payerPhone: verifyPhone || undefined,
-          transTime: verifyTime ? new Date(verifyTime).toISOString() : undefined,
         }),
       });
       setVerifyTarget(null);
       setVerifyRef('');
       setVerifyAmount('');
-      setVerifyPhone('');
-      setVerifyTime('');
       await loadSales();
     } catch (err: any) {
       setActionError(err?.message || 'Verification failed');
@@ -556,7 +553,11 @@ export function TransactionsPage() {
                           : 'text-red-700'
                       }`}
                     >
-                      {s.payment_status}
+                      {s.payment_method?.includes('MPESA')
+                        ? s.payment_status === 'PAID'
+                          ? 'CONFIRMED'
+                          : 'NOT CONFIRMED'
+                        : s.payment_status}
                     </div>
                     {s.transaction_reference && (
                       <div className="text-[11px] text-kilifi-chocolate-soft">
@@ -679,15 +680,18 @@ export function TransactionsPage() {
         </table>
       </div>
 
-      {/* Verify Electronic Payment Modal */}
+      {/* Simplified M-Pesa Payment Confirmation Modal */}
       {verifyTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
-            <h3 className="font-bold text-lg">Verify {verifyTarget.payment_method} Payment</h3>
+            <h3 className="font-bold text-lg">Confirm M-Pesa Payment</h3>
             <p className="text-xs text-kilifi-chocolate-soft">
               Receipt <strong>{verifyTarget.receipt_number}</strong> • Expected:{' '}
               <strong>KSh {(verifyTarget.expected_leg_amount ?? verifyTarget.total_amount).toLocaleString()}</strong>
             </p>
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+              Confirm only after verifying the payment on the shop&apos;s registered M-Pesa receiving phone.
+            </div>
             {actionError && (
               <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{actionError}</div>
             )}
@@ -696,7 +700,7 @@ export function TransactionsPage() {
                 type="text"
                 value={verifyRef}
                 onChange={(e) => setVerifyRef(e.target.value)}
-                placeholder="M-Pesa Transaction Code (e.g. UBK123XYZ)"
+                placeholder="M-Pesa Code (Optional, e.g. UBK123XYZ)"
                 className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
               />
               <input
@@ -704,19 +708,6 @@ export function TransactionsPage() {
                 value={verifyAmount}
                 onChange={(e) => setVerifyAmount(e.target.value)}
                 placeholder="Amount Received (KSh)"
-                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-              />
-              <input
-                type="tel"
-                value={verifyPhone}
-                onChange={(e) => setVerifyPhone(e.target.value)}
-                placeholder="Payer Phone (Optional, e.g. 0712345678)"
-                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-              />
-              <input
-                type="datetime-local"
-                value={verifyTime}
-                onChange={(e) => setVerifyTime(e.target.value)}
                 className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
               />
             </div>
@@ -731,7 +722,7 @@ export function TransactionsPage() {
                 onClick={handleVerifyPayment}
                 className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
               >
-                Confirm Verified PAID
+                Mark CONFIRMED
               </button>
             </div>
           </div>
