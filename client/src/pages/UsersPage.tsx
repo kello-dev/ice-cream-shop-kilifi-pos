@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Edit2, UserPlus } from 'lucide-react';
+import { Edit2, KeyRound, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { PasswordInput } from '../components/PasswordInput';
@@ -25,6 +25,11 @@ export function UsersPage() {
   const [canPurchases, setCanPurchases] = useState(false);
   const [canShifts, setCanShifts] = useState(false);
   const [error, setError] = useState('');
+  const [pwTarget, setPwTarget] = useState<User | null>(null);
+  const [pwValue, setPwValue] = useState('');
+  const [pwConfirm, setPwConfirm] = useState(false);
+  const [pwError, setPwError] = useState('');
+  const [pwSuccess, setPwSuccess] = useState('');
 
   const isAdmin = currentUser?.role === 'ADMIN';
 
@@ -82,6 +87,10 @@ export function UsersPage() {
 
   const handleSave = async () => {
     setError('');
+    if (role !== 'ADMIN' && !email.trim()) {
+      setError('Non-administrator accounts require a unique email address.');
+      return;
+    }
     try {
       if (editing) {
         const body: Record<string, unknown> = {
@@ -123,6 +132,46 @@ export function UsersPage() {
       await loadUsers();
     } catch (err: any) {
       setError(err?.message || 'Failed to save user');
+    }
+  };
+
+  const openPasswordModal = (u: User) => {
+    setPwTarget(u);
+    setPwValue('');
+    setPwConfirm(false);
+    setPwError('');
+    setPwSuccess('');
+  };
+
+  const handleChangePassword = async () => {
+    if (!pwTarget) return;
+    setPwError('');
+    setPwSuccess('');
+    if (pwValue.length < 8) {
+      setPwError('New password must be at least 8 characters.');
+      return;
+    }
+    if (!pwConfirm) {
+      setPwError('Please confirm that active sessions will be signed out.');
+      return;
+    }
+    try {
+      const res = await apiRequest<{ message: string; notified: boolean }>(
+        `/users/${pwTarget.id}/change-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ newPassword: pwValue, confirm: true }),
+        }
+      );
+      setPwSuccess(
+        res.notified
+          ? `${res.message} Notification email sent.`
+          : res.message
+      );
+      setPwValue('');
+      setPwConfirm(false);
+    } catch (err: any) {
+      setPwError(err?.message || 'Failed to change password');
     }
   };
 
@@ -217,12 +266,20 @@ export function UsersPage() {
                   </td>
                   {isAdmin && (
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => openEdit(u)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium hover:bg-kilifi-cream-warm"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" /> Edit
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          onClick={() => openEdit(u)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium hover:bg-kilifi-cream-warm"
+                        >
+                          <Edit2 className="h-3.5 w-3.5" /> Edit
+                        </button>
+                        <button
+                          onClick={() => openPasswordModal(u)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium text-kilifi-chocolate hover:bg-kilifi-cream-warm"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" /> Password
+                        </button>
+                      </div>
                     </td>
                   )}
                 </tr>
@@ -367,6 +424,51 @@ export function UsersPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
               >
                 Save User
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pwTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-kilifi-chocolate">
+              Change Password — {pwTarget.username}
+            </h3>
+            {pwError && <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{pwError}</div>}
+            {pwSuccess && <div className="rounded-xl bg-emerald-50 px-3 py-2 text-xs text-emerald-700">{pwSuccess}</div>}
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold mb-1">New Password (min 8 characters)</label>
+                <PasswordInput
+                  value={pwValue}
+                  onChange={(e) => setPwValue(e.target.value)}
+                  placeholder="Enter new password"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs text-kilifi-chocolate-soft">
+                <input
+                  type="checkbox"
+                  checked={pwConfirm}
+                  onChange={(e) => setPwConfirm(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Confirm password reset for <strong>{pwTarget.full_name}</strong>. This immediately signs out all active sessions and logs an audit event.
+                </span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setPwTarget(null)} className="px-4 py-2 text-sm text-kilifi-chocolate-soft">
+                Close
+              </button>
+              <button
+                onClick={handleChangePassword}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
+              >
+                Confirm Password Change
               </button>
             </div>
           </div>
