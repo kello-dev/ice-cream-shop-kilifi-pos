@@ -445,7 +445,6 @@ export function UsersPage() {
                   value={pwValue}
                   onChange={(e) => setPwValue(e.target.value)}
                   placeholder="Enter new password"
-                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
                 />
               </div>
               <label className="flex items-start gap-2 text-xs text-kilifi-chocolate-soft">
