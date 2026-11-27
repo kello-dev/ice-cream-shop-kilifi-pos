@@ -4,7 +4,8 @@ import { AuthenticatedUser } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 import { deductRecipeIngredientsForSale } from './inventoryService.js';
-import { initiateDarajaStkPush } from './payments/daraja.js';
+import { initiateDarajaStkPush, isDarajaConfigured } from './payments/daraja.js';
+import { initiatePaystackMpesaStkPush, isPaystackConfigured } from './payments/paystack.js';
 import { initiateCardPayment } from './payments/card.js';
 
 export interface SaleItemInput {
@@ -581,22 +582,35 @@ export async function processSale(
     };
   });
 
-  // 5. Execute external Daraja / Card network calls OUTSIDE database transaction
+  // 5. Execute external Paystack / Daraja / Card network calls OUTSIDE database transaction
   for (let i = 0; i < result.pendingExternalCalls.length; i++) {
     const ext = result.pendingExternalCalls[i];
     if (ext.method === 'MPESA' && ext.mpesaMode === 'PAYBILL_STK' && ext.mpesaPhone) {
       try {
-        const stkRes = await initiateDarajaStkPush(
-          {
-            phoneNumber: ext.mpesaPhone,
-            amount: ext.amount,
-            accountReference: ext.accountReference || result.sale.receipt_number,
-            transactionDesc: 'IceCreamKilifi',
-          },
-          darajaFetchFn
-        );
+        const usePaystack = isPaystackConfigured();
+        const stkRes = usePaystack
+          ? await initiatePaystackMpesaStkPush(
+              {
+                phoneNumber: ext.mpesaPhone,
+                amount: ext.amount,
+                reference: `${result.sale.receipt_number}-${ext.paymentId.slice(0, 8)}`,
+              },
+              darajaFetchFn
+            )
+          : isDarajaConfigured() || !usePaystack
+          ? await initiateDarajaStkPush(
+              {
+                phoneNumber: ext.mpesaPhone,
+                amount: ext.amount,
+                accountReference: ext.accountReference || result.sale.receipt_number,
+                transactionDesc: 'IceCreamKilifi',
+              },
+              darajaFetchFn
+            )
+          : { configured: false, status: 'PENDING' as const };
 
         const nextStatus = stkRes.status === 'FAILED' ? 'FAILED' : 'PENDING';
+        const merchantRequestId = 'merchantRequestId' in stkRes ? stkRes.merchantRequestId ?? null : null;
         const updatedPayRes = await db.query(
           `UPDATE payments SET
             status = $1,
@@ -609,7 +623,7 @@ export async function processSale(
           [
             nextStatus,
             stkRes.checkoutRequestId ?? null,
-            stkRes.merchantRequestId ?? null,
+            merchantRequestId,
             stkRes.error || stkRes.customerMessage || null,
             JSON.stringify(stkRes),
             ext.paymentId,

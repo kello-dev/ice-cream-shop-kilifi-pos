@@ -46,6 +46,12 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
       sendMoneyPhone: source.MPESA_SEND_MONEY_PHONE || '',
       sendMoneyName: source.MPESA_SEND_MONEY_NAME || 'Ice Cream Shop Kilifi',
     },
+    paystack: {
+      secretKey: source.PAYSTACK_SECRET_KEY?.trim() || '',
+      publicKey: source.PAYSTACK_PUBLIC_KEY?.trim() || '',
+      defaultCustomerEmail:
+        source.PAYSTACK_DEFAULT_EMAIL?.trim() || 'pos-customer@icecreamshopkilifi.co.ke',
+    },
     card: {
       providerName: source.CARD_PROVIDER_NAME || 'pesapal',
       apiKey: source.CARD_PROVIDER_API_KEY || '',

@@ -6,6 +6,11 @@ import { DbExecutor, getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { deductRecipeIngredientsForSale } from '../services/inventoryService.js';
 import { isDarajaConfigured } from '../services/payments/daraja.js';
+import {
+  isPaystackConfigured,
+  verifyPaystackSignature,
+  verifyPaystackTransaction,
+} from '../services/payments/paystack.js';
 import { recordAudit } from '../utils/audit.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 
@@ -400,13 +405,129 @@ paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
   }
 });
 
+// Paystack M-Pesa Charge Webhook (HMAC-SHA512 verified via x-paystack-signature)
+paymentsRouter.post('/webhooks/paystack', async (req, res, next) => {
+  try {
+    const rawBody: Buffer | string | undefined =
+      (req as any).rawBody ?? JSON.stringify(req.body);
+    const sig =
+      typeof req.headers['x-paystack-signature'] === 'string'
+        ? req.headers['x-paystack-signature']
+        : undefined;
+
+    if (!verifyPaystackSignature(rawBody, sig)) {
+      res.status(401).json({ error: 'Unauthorized Paystack signature' });
+      return;
+    }
+
+    const event = String(req.body?.event || '');
+    const data = req.body?.data;
+    const reference = data?.reference ? String(data.reference) : '';
+
+    if (!reference) {
+      res.status(400).json({ error: 'Missing Paystack transaction reference' });
+      return;
+    }
+
+    if (event === 'charge.success' || event === 'charge.failed') {
+      await getDb().transaction(async (tx) => {
+        const paymentRes = await tx.query(
+          `SELECT id, sale_id, amount, status
+           FROM payments
+           WHERE (checkout_request_id = $1 OR transaction_reference = $1) AND method = 'MPESA'
+           FOR UPDATE`,
+          [reference]
+        );
+        const payment = paymentRes.rows[0];
+        if (!payment || payment.status === 'PAID') {
+          return;
+        }
+
+        if (event === 'charge.success' && data?.status === 'success') {
+          const currency = String(data.currency || '').toUpperCase();
+          const amountKes = Number(data.amount || 0) / 100;
+          if (currency !== 'KES' || Math.abs(amountKes - Number(payment.amount)) > 0.01) {
+            await tx.query(
+              `UPDATE payments SET status = 'FAILED', result_desc = $1, provider_payload = $2::jsonb WHERE id = $3`,
+              [
+                `Paystack amount/currency mismatch (${currency} ${amountKes} vs expected KES ${payment.amount})`,
+                JSON.stringify(req.body),
+                payment.id,
+              ]
+            );
+            return;
+          }
+
+          await tx.query(
+            `UPDATE payments SET
+              status = 'PAID',
+              verification_status = 'CONFIRMED',
+              mpesa_receipt_number = $1,
+              transaction_reference = $1,
+              payer_phone = COALESCE($2, payer_phone),
+              mpesa_trans_time = COALESCE($3::timestamptz, NOW()),
+              result_code = 0,
+              result_desc = $4,
+              verified_at = NOW(),
+              provider_payload = $5::jsonb
+             WHERE id = $6`,
+            [
+              reference,
+              data.customer?.phone ? String(data.customer.phone) : null,
+              data.paid_at || null,
+              data.gateway_response ? String(data.gateway_response) : 'Paystack M-Pesa payment confirmed',
+              JSON.stringify(req.body),
+              payment.id,
+            ]
+          );
+
+          const saleCompleted = await settleSaleIfFullyPaid(payment.sale_id, null, null, tx);
+
+          await recordAudit(
+            {
+              actorId: null,
+              action: 'MPESA_STK_CONFIRMED',
+              entityType: 'payment',
+              entityId: payment.id,
+              details: { provider: 'paystack', reference, amountKes, saleCompleted },
+            },
+            tx
+          );
+        } else {
+          await tx.query(
+            `UPDATE payments SET
+              status = 'FAILED',
+              result_desc = $1,
+              provider_payload = $2::jsonb
+             WHERE id = $3`,
+            [
+              String(data?.gateway_response || data?.message || 'Paystack M-Pesa payment failed'),
+              JSON.stringify(req.body),
+              payment.id,
+            ]
+          );
+        }
+      });
+    }
+
+    res.json({ received: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 paymentsRouter.use(requireAuth);
 
 // Public-safe M-Pesa configuration for POS UI (never exposes secrets)
 paymentsRouter.get('/mpesa/config', (_req, res) => {
   res.json({
     paybillNumber: env.daraja.paybillNumber || null,
-    stkPushEnabled: isDarajaConfigured(),
+    stkPushEnabled: isPaystackConfigured() || isDarajaConfigured(),
+    stkProvider: isPaystackConfigured()
+      ? 'paystack'
+      : isDarajaConfigured()
+      ? 'daraja'
+      : 'none',
     sendMoneyPhone: env.daraja.sendMoneyPhone || null,
     sendMoneyName: env.daraja.sendMoneyName || 'Ice Cream Shop Kilifi',
     env: env.daraja.env,
@@ -917,6 +1038,96 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
       res.status(409).json({ error: 'Duplicate settlement submission ignored' });
       return;
     }
+    next(err);
+  }
+});
+
+// Verify a pending Paystack M-Pesa payment on demand (fallback if webhook is delayed)
+paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
+  try {
+    if (!isPaystackConfigured()) {
+      res.status(400).json({ error: 'Paystack is not configured' });
+      return;
+    }
+
+    const paymentId = String(req.params.id);
+    const payRes = await getDb().query(
+      'SELECT id, sale_id, amount, status, checkout_request_id, transaction_reference FROM payments WHERE id = $1',
+      [paymentId]
+    );
+    const existing = payRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    if (existing.status === 'PAID') {
+      res.json({ status: 'PAID', saleCompleted: true });
+      return;
+    }
+
+    const ref = existing.checkout_request_id || existing.transaction_reference;
+    if (!ref) {
+      res.status(400).json({ error: 'Payment has no Paystack reference' });
+      return;
+    }
+
+    const verification = await verifyPaystackTransaction(ref);
+    if (verification.status !== 'success') {
+      res.json({
+        status: verification.status === 'failed' ? 'FAILED' : 'PENDING',
+        gatewayResponse: verification.gatewayResponse || verification.status,
+      });
+      return;
+    }
+
+    if (
+      verification.currency.toUpperCase() !== 'KES' ||
+      Math.abs(verification.amountKes - Number(existing.amount)) > 0.01
+    ) {
+      res.status(400).json({ error: 'Paystack verified amount/currency mismatch' });
+      return;
+    }
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const lockedRes = await tx.query('SELECT id, sale_id, status FROM payments WHERE id = $1 FOR UPDATE', [
+        paymentId,
+      ]);
+      const locked = lockedRes.rows[0];
+      if (!locked) return { status: 404, saleCompleted: false };
+      if (locked.status === 'PAID') return { status: 200, saleCompleted: true };
+
+      await tx.query(
+        `UPDATE payments SET
+          status = 'PAID',
+          verification_status = 'CONFIRMED',
+          mpesa_receipt_number = $1,
+          transaction_reference = $1,
+          result_code = 0,
+          result_desc = $2,
+          verified_by = $3,
+          verified_at = NOW(),
+          provider_payload = $4::jsonb
+         WHERE id = $5`,
+        [
+          verification.reference,
+          verification.gatewayResponse || 'Paystack M-Pesa verified',
+          req.user!.id,
+          JSON.stringify(verification.raw || {}),
+          paymentId,
+        ]
+      );
+
+      const saleCompleted = await settleSaleIfFullyPaid(
+        locked.sale_id,
+        req.user!.id,
+        req.terminalId ?? null,
+        tx
+      );
+      return { status: 200, saleCompleted };
+    });
+
+    res.json({ status: 'PAID', saleCompleted: outcome.saleCompleted });
+  } catch (err) {
     next(err);
   }
 });
