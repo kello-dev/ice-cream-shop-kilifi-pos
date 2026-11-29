@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kilifi-pos-v6';
+const CACHE_NAME = 'kilifi-pos-v7';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -39,7 +39,21 @@ const APP_SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.addAll(APP_SHELL);
+      try {
+        const res = await fetch('/sw-precache-manifest.json', { cache: 'no-store' });
+        if (res.ok) {
+          const assetUrls = await res.json();
+          if (Array.isArray(assetUrls) && assetUrls.length > 0) {
+            await cache.addAll(assetUrls);
+          }
+        }
+      } catch {
+        // Ignore in dev mode where sw-precache-manifest.json is not generated
+      }
+    })()
   );
   self.skipWaiting();
 });
@@ -113,7 +127,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('/index.html') || new Response('', { status: 503 }));
+        .catch(() => new Response('', { status: 503 }));
     })
   );
 });
