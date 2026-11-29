@@ -21,8 +21,22 @@ import {
 import { apiRequest, getTerminalId } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
-import { enqueueOfflineSale } from '../db/indexedDb';
-import { CartItem, Flavour, OpenOrder, Product, ReceiptData } from '../types';
+import {
+  enqueueOfflineSale,
+  getLocalOpenOrders,
+  removeLocalOpenOrder,
+  replaceLocalOpenOrders,
+  saveLocalOpenOrder,
+} from '../db/indexedDb';
+import {
+  CartItem,
+  Flavour,
+  OpenOrder,
+  PendingOfflinePaymentLeg,
+  Product,
+  ReceiptData,
+  SplitAllocationInput,
+} from '../types';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { PasswordInput } from '../components/PasswordInput';
 
@@ -137,21 +151,72 @@ export function PosPage() {
   const [splitCash, setSplitCash] = useState<string>('');
   const [splitPaybill, setSplitPaybill] = useState<string>('');
   const [splitSendMoney, setSplitSendMoney] = useState<string>('');
+  const [splitInHouse, setSplitInHouse] = useState<string>('');
+  const [splitType, setSplitType] = useState<'METHODS' | 'CUSTOMERS'>('METHODS');
+  const [customerSplitMode, setCustomerSplitMode] = useState<'EQUAL' | 'CUSTOM' | 'ITEM_BASED'>('EQUAL');
+  const [customerCount, setCustomerCount] = useState<number>(2);
+  const [customerShares, setCustomerShares] = useState<
+    Array<{
+      label: string;
+      amount: string;
+      method: 'CASH' | 'MPESA' | 'IN_HOUSE';
+      phone: string;
+      inHousePerson: string;
+      itemKeys: string[];
+    }>
+  >([
+    { label: 'Customer 1', amount: '', method: 'CASH', phone: '', inHousePerson: '', itemKeys: [] },
+    { label: 'Customer 2', amount: '', method: 'MPESA', phone: '', inHousePerson: '', itemKeys: [] },
+  ]);
   const [processing, setProcessing] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
 
+  // Persist active cart across offline close/reopen
+  const cartStorageKey = `kilifi_active_cart_${user?.id || 'pos'}`;
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(cartStorageKey);
+      if (saved && cart.length === 0) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) setCart(parsed);
+      }
+    } catch {
+      // ignore
+    }
+  }, [cartStorageKey]);
+
+  useEffect(() => {
+    try {
+      if (cart.length > 0) {
+        localStorage.setItem(cartStorageKey, JSON.stringify(cart));
+      } else {
+        localStorage.removeItem(cartStorageKey);
+      }
+    } catch {
+      // ignore
+    }
+  }, [cart, cartStorageKey]);
+
   const loadOpenOrders = async () => {
-    if (!isOnline) return;
+    if (!navigator.onLine) {
+      const local = await getLocalOpenOrders();
+      setOpenOrders(local);
+      return;
+    }
     try {
       const res = await apiRequest<{ orders: OpenOrder[] }>('/orders');
-      setOpenOrders(res.orders);
+      await replaceLocalOpenOrders(res.orders);
+      const merged = await getLocalOpenOrders();
+      setOpenOrders(merged.length > 0 ? merged : res.orders);
     } catch {
-      // ignore offline
+      const local = await getLocalOpenOrders();
+      setOpenOrders(local);
     }
   };
 
   useEffect(() => {
+    loadOpenOrders();
     if (!isOnline) return;
     apiRequest<{
       paybillNumber: string | null;
@@ -161,7 +226,6 @@ export function PosPage() {
     }>('/payments/mpesa/config')
       .then(setMpesaConfig)
       .catch(() => {});
-    loadOpenOrders();
   }, [isOnline]);
 
   const refreshMpesaStatus = async (saleId: string) => {
@@ -331,15 +395,49 @@ export function PosPage() {
     setSplitCash('');
     setSplitPaybill('');
     setSplitSendMoney('');
+    setSplitInHouse('');
+    setSplitType('METHODS');
+    setCustomerShares([
+      { label: 'Customer 1', amount: '', method: 'CASH', phone: '', inHousePerson: '', itemKeys: [] },
+      { label: 'Customer 2', amount: '', method: 'MPESA', phone: '', inHousePerson: '', itemKeys: [] },
+    ]);
     setCheckoutError('');
   };
 
   const handleHoldOrder = async () => {
-    if (cart.length === 0 || !isOnline) return;
+    if (cart.length === 0) return;
     setOrderSaving(true);
     setCheckoutError('');
     try {
-      if (activeOrderId) {
+      if (!navigator.onLine) {
+        const nowIso = new Date().toISOString();
+        const localId = activeOrderId || `local-${uuidv4()}`;
+        const localOrd: OpenOrder = {
+          id: localId,
+          order_reference: activeOrderRef || `HOLD-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+          customer_label: customerLabel || null,
+          terminal_id: getTerminalId(),
+          cashier_id: user?.id || '',
+          cashier_name: user?.full_name,
+          status: 'HELD',
+          items: cart,
+          subtotal,
+          discount_amount: discountAmount,
+          discount_reason: discountReason || null,
+          discount_authorized_by: discountAuthorizedBy,
+          total_amount: totalAmount,
+          version: (activeOrderVersion || 0) + 1,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        await saveLocalOpenOrder(localOrd);
+        resetActiveCart();
+        await loadOpenOrders();
+        setShowOrderQueue(true);
+        return;
+      }
+
+      if (activeOrderId && !activeOrderId.startsWith('local-')) {
         await apiRequest(`/orders/${activeOrderId}`, {
           method: 'PATCH',
           body: JSON.stringify({
@@ -353,6 +451,9 @@ export function PosPage() {
           }),
         });
       } else {
+        if (activeOrderId?.startsWith('local-')) {
+          await removeLocalOpenOrder(activeOrderId);
+        }
         await apiRequest('/orders', {
           method: 'POST',
           body: JSON.stringify({
@@ -393,10 +494,14 @@ export function PosPage() {
     const reason = window.prompt(`Reason for cancelling ${ord.order_reference}:`);
     if (!reason || reason.trim().length < 3) return;
     try {
-      await apiRequest(`/orders/${ord.id}/cancel`, {
-        method: 'POST',
-        body: JSON.stringify({ reason: reason.trim() }),
-      });
+      if (ord.id.startsWith('local-') || !navigator.onLine) {
+        await removeLocalOpenOrder(ord.id);
+      } else {
+        await apiRequest(`/orders/${ord.id}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: reason.trim() }),
+        });
+      }
       if (activeOrderId === ord.id) resetActiveCart();
       await loadOpenOrders();
     } catch (err: any) {
@@ -479,6 +584,15 @@ export function PosPage() {
     }
   };
 
+  // Compute equal split amounts with cent rounding on Customer 1
+  const computeEqualShares = (count: number, total: number) => {
+    const base = Math.floor((total / count) * 100) / 100;
+    const rem = Number((total - base * count).toFixed(2));
+    return Array.from({ length: count }, (_, idx) =>
+      Number((idx === 0 ? base + rem : base).toFixed(2))
+    );
+  };
+
   const handleCheckout = async () => {
     if (cart.length === 0) return;
     setCheckoutError('');
@@ -491,24 +605,132 @@ export function PosPage() {
       setCheckoutError('Please enter the name of the person responsible for IN-HOUSE consumption.');
       return;
     }
-    if (!isOnline && paymentMethod !== 'CASH') {
-      setCheckoutError('M-Pesa and In-House sales require an online connection. Use Cash offline.');
-      return;
-    }
+
+    let builtSplitLegs: PendingOfflinePaymentLeg[] | undefined;
+    let builtSplitAllocations: SplitAllocationInput[] | undefined;
 
     if (paymentMethod === 'SPLIT') {
-      const legs: Array<{ method: 'CASH' | 'MPESA'; amount: number }> = [];
-      if (Number(splitCash) > 0) legs.push({ method: 'CASH', amount: Number(splitCash) });
-      if (Number(splitPaybill) > 0) legs.push({ method: 'MPESA', amount: Number(splitPaybill) });
-      if (Number(splitSendMoney) > 0) legs.push({ method: 'MPESA', amount: Number(splitSendMoney) });
-      const sum = legs.reduce((s, l) => s + l.amount, 0);
-      if (legs.length < 1 || sum < totalAmount) {
-        setCheckoutError(`Split payment total (KSh ${sum}) must be at least KSh ${totalAmount}.`);
-        return;
-      }
-      if (!isOnline && legs.some((l) => l.method !== 'CASH')) {
-        setCheckoutError('Split payments with M-Pesa require an online connection.');
-        return;
+      if (splitType === 'METHODS') {
+        const legs: PendingOfflinePaymentLeg[] = [];
+        if (Number(splitCash) > 0) {
+          legs.push({
+            clientPaymentId: uuidv4(),
+            method: 'CASH',
+            amount: Number(splitCash),
+            amountTendered: Number(splitCash),
+          });
+        }
+        if (Number(splitPaybill) > 0) {
+          legs.push({
+            clientPaymentId: uuidv4(),
+            method: 'MPESA',
+            amount: Number(splitPaybill),
+            mpesaMode: paybillMode,
+            mpesaPhone: mpesaPhone || undefined,
+          });
+        }
+        if (Number(splitSendMoney) > 0) {
+          legs.push({
+            clientPaymentId: uuidv4(),
+            method: 'MPESA',
+            amount: Number(splitSendMoney),
+            mpesaMode: 'SEND_MONEY',
+            mpesaPhone: mpesaPhone || undefined,
+          });
+        }
+        if (Number(splitInHouse) > 0) {
+          if (!inHousePerson.trim()) {
+            setCheckoutError('Please enter the responsible person for the In-House split portion.');
+            return;
+          }
+          legs.push({
+            clientPaymentId: uuidv4(),
+            method: 'IN_HOUSE',
+            amount: Number(splitInHouse),
+            inHousePerson: inHousePerson.trim(),
+            inHouseStatus,
+            inHousePaidMethod: inHouseStatus === 'PAID' ? inHousePaidMethod : undefined,
+          });
+        }
+        const sum = Number(legs.reduce((s, l) => s + l.amount, 0).toFixed(2));
+        if (legs.length < 1 || Math.abs(sum - totalAmount) > 0.01) {
+          setCheckoutError(
+            `Split payment total (KSh ${sum.toLocaleString()}) must equal KSh ${totalAmount.toLocaleString()}.`
+          );
+          return;
+        }
+        builtSplitLegs = legs;
+      } else {
+        // Multi-Customer Split (Equal, Custom, Item-Based)
+        const equalAmounts = computeEqualShares(customerShares.length, totalAmount);
+        const legs: PendingOfflinePaymentLeg[] = [];
+        const allocs: SplitAllocationInput[] = [];
+
+        for (let i = 0; i < customerShares.length; i++) {
+          const share = customerShares[i];
+          const shareAmount =
+            customerSplitMode === 'EQUAL'
+              ? equalAmounts[i]
+              : customerSplitMode === 'ITEM_BASED'
+              ? Number(
+                  cart
+                    .filter((item) => share.itemKeys.includes(item.key))
+                    .reduce((s, item) => s + item.unitPrice * item.quantity, 0)
+                    .toFixed(2)
+                )
+              : Number(Number(share.amount || 0).toFixed(2));
+
+          if (shareAmount <= 0) {
+            setCheckoutError(`${share.label || `Customer ${i + 1}`} must have an amount greater than 0.`);
+            return;
+          }
+          if (share.method === 'IN_HOUSE' && !share.inHousePerson.trim()) {
+            setCheckoutError(`Enter responsible person for ${share.label || `Customer ${i + 1}`}.`);
+            return;
+          }
+
+          legs.push({
+            clientPaymentId: uuidv4(),
+            method: share.method,
+            amount: shareAmount,
+            amountTendered: share.method === 'CASH' ? shareAmount : undefined,
+            mpesaMode: share.method === 'MPESA' ? paybillMode : undefined,
+            mpesaPhone: share.method === 'MPESA' && share.phone ? share.phone : undefined,
+            inHousePerson: share.method === 'IN_HOUSE' ? share.inHousePerson.trim() : undefined,
+            inHouseStatus: share.method === 'IN_HOUSE' ? 'UNPAID' : undefined,
+          });
+
+          allocs.push({
+            clientAllocationId: uuidv4(),
+            splitMode: customerSplitMode,
+            customerLabel: share.label.trim() || `Customer ${i + 1}`,
+            allocatedAmount: shareAmount,
+            assignedItems:
+              customerSplitMode === 'ITEM_BASED'
+                ? cart
+                    .filter((item) => share.itemKeys.includes(item.key))
+                    .map((item) => ({
+                      productId: item.productId,
+                      productName: item.productName,
+                      flavourId: item.flavourId,
+                      quantity: item.quantity,
+                      unitPrice: item.unitPrice,
+                      lineTotal: Number((item.unitPrice * item.quantity).toFixed(2)),
+                    }))
+                : undefined,
+            paymentLegIndex: i,
+          });
+        }
+
+        const sum = Number(allocs.reduce((s, a) => s + a.allocatedAmount, 0).toFixed(2));
+        if (Math.abs(sum - totalAmount) > 0.01) {
+          setCheckoutError(
+            `Customer split total (KSh ${sum.toLocaleString()}) must equal bill total (KSh ${totalAmount.toLocaleString()}).`
+          );
+          return;
+        }
+        builtSplitLegs = legs;
+        builtSplitAllocations = allocs;
       }
     }
 
@@ -521,34 +743,7 @@ export function PosPage() {
 
     try {
       if (isOnline) {
-        const splitLegs =
-          paymentMethod === 'SPLIT'
-            ? [
-                ...(Number(splitCash) > 0
-                  ? [{ method: 'CASH' as const, amount: Number(splitCash), amountTendered: Number(splitCash) }]
-                  : []),
-                ...(Number(splitPaybill) > 0
-                  ? [
-                      {
-                        method: 'MPESA' as const,
-                        amount: Number(splitPaybill),
-                        mpesaMode: paybillMode,
-                        mpesaPhone: mpesaPhone || undefined,
-                      },
-                    ]
-                  : []),
-                ...(Number(splitSendMoney) > 0
-                  ? [
-                      {
-                        method: 'MPESA' as const,
-                        amount: Number(splitSendMoney),
-                        mpesaMode: 'SEND_MONEY' as const,
-                        mpesaPhone: mpesaPhone || undefined,
-                      },
-                    ]
-                  : []),
-              ]
-            : undefined;
+        const splitLegs = builtSplitLegs;
 
         const singleMpesaMode =
           paymentMethod === 'PAYBILL'
@@ -573,7 +768,8 @@ export function PosPage() {
           body: JSON.stringify({
             clientTxId,
             receiptNumber,
-            openOrderId: activeOrderId || undefined,
+            openOrderId:
+              activeOrderId && !activeOrderId.startsWith('local-') ? activeOrderId : undefined,
             terminalId,
             items: cart.map((i) => ({
               productId: i.productId,
@@ -585,7 +781,10 @@ export function PosPage() {
             discountReason: discountReason || undefined,
             discountAuthorizedBy,
             ...(splitLegs
-              ? { payments: splitLegs }
+              ? {
+                  payments: splitLegs,
+                  ...(builtSplitAllocations ? { splitAllocations: builtSplitAllocations } : {}),
+                }
               : {
                   paymentMethod: singleMethod,
                   mpesaMode: singleMpesaMode,
@@ -649,10 +848,13 @@ export function PosPage() {
           changeGiven: pay.change_given !== null ? Number(pay.change_given) : null,
         });
 
+        if (activeOrderId?.startsWith('local-')) {
+          await removeLocalOpenOrder(activeOrderId);
+        }
         await loadOpenOrders();
         await refreshCatalog();
       } else {
-        // Offline Cash Sale -> IndexedDB
+        // Offline Sale (Cash, In-House, Pending M-Pesa, or Split Bill) -> IndexedDB
         const soldAt = new Date().toISOString();
         const offlineItems = cart.map((i) => ({
           productId: i.productId,
@@ -665,6 +867,44 @@ export function PosPage() {
           unitPrice: i.unitPrice,
           lineTotal: i.unitPrice * i.quantity,
         }));
+
+        const offlineMethod: 'CASH' | 'MPESA' | 'IN_HOUSE' | 'SPLIT' =
+          paymentMethod === 'SPLIT'
+            ? 'SPLIT'
+            : paymentMethod === 'IN_HOUSE'
+            ? 'IN_HOUSE'
+            : paymentMethod === 'CASH'
+            ? 'CASH'
+            : 'MPESA';
+
+        const offlinePayments: PendingOfflinePaymentLeg[] =
+          builtSplitLegs ??
+          [
+            offlineMethod === 'CASH'
+              ? {
+                  clientPaymentId: uuidv4(),
+                  method: 'CASH',
+                  amount: totalAmount,
+                  amountTendered: parsedTendered,
+                }
+              : offlineMethod === 'IN_HOUSE'
+              ? {
+                  clientPaymentId: uuidv4(),
+                  method: 'IN_HOUSE',
+                  amount: totalAmount,
+                  inHousePerson: inHousePerson.trim(),
+                  inHouseStatus,
+                  inHousePaidMethod: inHouseStatus === 'PAID' ? inHousePaidMethod : undefined,
+                  transactionReference: inHouseRef.trim() || undefined,
+                }
+              : {
+                  clientPaymentId: uuidv4(),
+                  method: 'MPESA',
+                  amount: totalAmount,
+                  mpesaMode: paymentMethod === 'SEND_MONEY' ? 'SEND_MONEY' : paybillMode,
+                  mpesaPhone: mpesaPhone || undefined,
+                },
+          ];
 
         await enqueueOfflineSale({
           clientTxId,
@@ -680,15 +920,22 @@ export function PosPage() {
           taxRate,
           taxAmount,
           totalAmount,
-          paymentMethod: 'CASH',
-          amountTendered: parsedTendered,
-          changeGiven: changeDue,
+          paymentMethod: offlineMethod,
+          payments: offlinePayments,
+          splitAllocations: builtSplitAllocations,
+          amountTendered: offlineMethod === 'CASH' ? parsedTendered : totalAmount,
+          changeGiven: offlineMethod === 'CASH' ? changeDue : 0,
           soldAt,
           syncStatus: 'PENDING',
         });
 
+        if (activeOrderId) {
+          await removeLocalOpenOrder(activeOrderId);
+          await loadOpenOrders();
+        }
         await refreshPending();
 
+        const hasOfflineMpesa = offlinePayments.some((p) => p.method === 'MPESA');
         setReceipt({
           receiptNumber,
           soldAt,
@@ -700,10 +947,19 @@ export function PosPage() {
           taxRate,
           taxAmount,
           totalAmount,
-          paymentMethod: 'CASH',
-          paymentStatus: 'PAID',
-          amountTendered: parsedTendered,
-          changeGiven: changeDue,
+          paymentMethod:
+            offlinePayments.length > 1
+              ? offlinePayments.map((p) => p.method).join(' + ')
+              : offlineMethod,
+          paymentStatus: hasOfflineMpesa ? 'PENDING' : 'PAID',
+          inHousePerson: offlineMethod === 'IN_HOUSE' ? inHousePerson.trim() : null,
+          payments: offlinePayments.map((p) => ({
+            method: p.method,
+            amount: p.amount,
+            status: p.method === 'MPESA' ? 'PENDING' : 'PAID',
+          })),
+          amountTendered: offlineMethod === 'CASH' ? parsedTendered : null,
+          changeGiven: offlineMethod === 'CASH' ? changeDue : null,
           createdOffline: true,
         });
       }
@@ -750,7 +1006,7 @@ export function PosPage() {
           />
           <button
             type="button"
-            disabled={cart.length === 0 || !isOnline || orderSaving}
+            disabled={cart.length === 0 || orderSaving}
             onClick={handleHoldOrder}
             className="inline-flex items-center gap-1 rounded-xl border border-kilifi-pink bg-white px-3 py-1.5 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink-light disabled:opacity-40"
           >
@@ -1136,53 +1392,299 @@ export function PosPage() {
               )}
 
               {paymentMethod === 'SPLIT' && (
-                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                  <div className="font-semibold text-kilifi-chocolate">
-                    Split Payment Allocation (Total Due: KSh {totalAmount.toLocaleString()})
-                  </div>
-                  <div className="grid grid-cols-3 gap-2">
-                    <div>
-                      <label className="block text-[11px] mb-0.5">Cash</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={splitCash}
-                        onChange={(e) => setSplitCash(e.target.value)}
-                        placeholder="0"
-                        className="w-full rounded-lg border bg-white px-2 py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] mb-0.5">Paybill</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={splitPaybill}
-                        onChange={(e) => setSplitPaybill(e.target.value)}
-                        placeholder="0"
-                        className="w-full rounded-lg border bg-white px-2 py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] mb-0.5">Send Money</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={splitSendMoney}
-                        onChange={(e) => setSplitSendMoney(e.target.value)}
-                        placeholder="0"
-                        className="w-full rounded-lg border bg-white px-2 py-1.5"
-                      />
+                <div className="space-y-3 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-kilifi-chocolate">
+                      Split Bill (Total: KSh {totalAmount.toLocaleString()})
+                    </span>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setSplitType('METHODS')}
+                        className={`rounded-lg px-2 py-1 font-semibold border ${
+                          splitType === 'METHODS'
+                            ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                            : 'bg-white border-kilifi-cream-border'
+                        }`}
+                      >
+                        By Method
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSplitType('CUSTOMERS')}
+                        className={`rounded-lg px-2 py-1 font-semibold border ${
+                          splitType === 'CUSTOMERS'
+                            ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                            : 'bg-white border-kilifi-cream-border'
+                        }`}
+                      >
+                        By Customer
+                      </button>
                     </div>
                   </div>
-                  {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
-                    <input
-                      type="tel"
-                      value={mpesaPhone}
-                      onChange={(e) => setMpesaPhone(e.target.value)}
-                      placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
-                      className="w-full rounded-lg border bg-white px-2 py-1.5"
-                    />
+
+                  {splitType === 'METHODS' ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] mb-0.5">Cash</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={splitCash}
+                            onChange={(e) => setSplitCash(e.target.value)}
+                            placeholder="0"
+                            className="w-full rounded-lg border bg-white px-2 py-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] mb-0.5">M-Pesa Paybill</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={splitPaybill}
+                            onChange={(e) => setSplitPaybill(e.target.value)}
+                            placeholder="0"
+                            className="w-full rounded-lg border bg-white px-2 py-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] mb-0.5">M-Pesa Send Money</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={splitSendMoney}
+                            onChange={(e) => setSplitSendMoney(e.target.value)}
+                            placeholder="0"
+                            className="w-full rounded-lg border bg-white px-2 py-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] mb-0.5">In-House</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={splitInHouse}
+                            onChange={(e) => setSplitInHouse(e.target.value)}
+                            placeholder="0"
+                            className="w-full rounded-lg border bg-white px-2 py-1.5"
+                          />
+                        </div>
+                      </div>
+                      {(() => {
+                        const allocated =
+                          Number(splitCash || 0) +
+                          Number(splitPaybill || 0) +
+                          Number(splitSendMoney || 0) +
+                          Number(splitInHouse || 0);
+                        const rem = Number((totalAmount - allocated).toFixed(2));
+                        return (
+                          <div
+                            className={`flex justify-between font-bold ${
+                              rem < -0.01 ? 'text-red-700' : rem === 0 ? 'text-emerald-700' : 'text-amber-800'
+                            }`}
+                          >
+                            <span>{rem < 0 ? 'Overpayment:' : 'Remaining Balance:'}</span>
+                            <span>KSh {Math.abs(rem).toLocaleString()}</span>
+                          </div>
+                        );
+                      })()}
+                      {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
+                        <input
+                          type="tel"
+                          value={mpesaPhone}
+                          onChange={(e) => setMpesaPhone(e.target.value)}
+                          placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
+                          className="w-full rounded-lg border bg-white px-2 py-1.5"
+                        />
+                      )}
+                      {Number(splitInHouse) > 0 && (
+                        <input
+                          type="text"
+                          value={inHousePerson}
+                          onChange={(e) => setInHousePerson(e.target.value)}
+                          placeholder="In-House Responsible Person"
+                          className="w-full rounded-lg border bg-white px-2 py-1.5"
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(['EQUAL', 'CUSTOM', 'ITEM_BASED'] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setCustomerSplitMode(m)}
+                            className={`rounded-lg px-2 py-1 text-[11px] font-semibold border ${
+                              customerSplitMode === m
+                                ? 'bg-kilifi-chocolate text-white border-kilifi-chocolate'
+                                : 'bg-white border-kilifi-cream-border'
+                            }`}
+                          >
+                            {m === 'EQUAL' ? 'Equal Split' : m === 'CUSTOM' ? 'Custom Amounts' : 'By Items'}
+                          </button>
+                        ))}
+                        <select
+                          value={customerCount}
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            setCustomerCount(n);
+                            setCustomerShares((prev) =>
+                              Array.from({ length: n }, (_, idx) =>
+                                prev[idx] || {
+                                  label: `Customer ${idx + 1}`,
+                                  amount: '',
+                                  method: 'CASH',
+                                  phone: '',
+                                  inHousePerson: '',
+                                  itemKeys: [],
+                                }
+                              )
+                            );
+                          }}
+                          className="ml-auto rounded-lg border bg-white px-2 py-1 text-[11px]"
+                        >
+                          {[2, 3, 4, 5].map((n) => (
+                            <option key={n} value={n}>
+                              {n} Customers
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {customerShares.map((share, idx) => {
+                        const eq = computeEqualShares(customerShares.length, totalAmount);
+                        const itemSum = Number(
+                          cart
+                            .filter((it) => share.itemKeys.includes(it.key))
+                            .reduce((s, it) => s + it.unitPrice * it.quantity, 0)
+                            .toFixed(2)
+                        );
+                        const displayAmt =
+                          customerSplitMode === 'EQUAL'
+                            ? eq[idx]
+                            : customerSplitMode === 'ITEM_BASED'
+                            ? itemSum
+                            : Number(share.amount || 0);
+
+                        return (
+                          <div key={idx} className="rounded-xl border border-kilifi-cream-border bg-white p-2 space-y-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={share.label}
+                                onChange={(e) =>
+                                  setCustomerShares((prev) =>
+                                    prev.map((s, i) => (i === idx ? { ...s, label: e.target.value } : s))
+                                  )
+                                }
+                                className="w-28 rounded-lg border px-2 py-1 font-semibold"
+                              />
+                              <select
+                                value={share.method}
+                                onChange={(e) =>
+                                  setCustomerShares((prev) =>
+                                    prev.map((s, i) =>
+                                      i === idx ? { ...s, method: e.target.value as any } : s
+                                    )
+                                  )
+                                }
+                                className="rounded-lg border px-2 py-1"
+                              >
+                                <option value="CASH">Cash</option>
+                                <option value="MPESA">M-Pesa</option>
+                                <option value="IN_HOUSE">In-House</option>
+                              </select>
+                              {customerSplitMode === 'CUSTOM' ? (
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={share.amount}
+                                  onChange={(e) =>
+                                    setCustomerShares((prev) =>
+                                      prev.map((s, i) => (i === idx ? { ...s, amount: e.target.value } : s))
+                                    )
+                                  }
+                                  placeholder="Amount"
+                                  className="w-24 ml-auto rounded-lg border px-2 py-1 font-bold"
+                                />
+                              ) : (
+                                <span className="ml-auto font-bold text-kilifi-pink">
+                                  KSh {displayAmt.toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                            {share.method === 'MPESA' && (
+                              <input
+                                type="tel"
+                                value={share.phone}
+                                onChange={(e) =>
+                                  setCustomerShares((prev) =>
+                                    prev.map((s, i) => (i === idx ? { ...s, phone: e.target.value } : s))
+                                  )
+                                }
+                                placeholder="Customer M-Pesa Phone"
+                                className="w-full rounded-lg border px-2 py-1"
+                              />
+                            )}
+                            {share.method === 'IN_HOUSE' && (
+                              <input
+                                type="text"
+                                value={share.inHousePerson}
+                                onChange={(e) =>
+                                  setCustomerShares((prev) =>
+                                    prev.map((s, i) =>
+                                      i === idx ? { ...s, inHousePerson: e.target.value } : s
+                                    )
+                                  )
+                                }
+                                placeholder="Responsible Person"
+                                className="w-full rounded-lg border px-2 py-1"
+                              />
+                            )}
+                            {customerSplitMode === 'ITEM_BASED' && (
+                              <div className="flex flex-wrap gap-1 pt-1">
+                                {cart.map((it) => {
+                                  const checked = share.itemKeys.includes(it.key);
+                                  return (
+                                    <button
+                                      key={it.key}
+                                      type="button"
+                                      onClick={() =>
+                                        setCustomerShares((prev) =>
+                                          prev.map((s, i) => {
+                                            if (i === idx) {
+                                              return {
+                                                ...s,
+                                                itemKeys: checked
+                                                  ? s.itemKeys.filter((k) => k !== it.key)
+                                                  : [...s.itemKeys, it.key],
+                                              };
+                                            }
+                                            return {
+                                              ...s,
+                                              itemKeys: s.itemKeys.filter((k) => k !== it.key),
+                                            };
+                                          })
+                                        )
+                                      }
+                                      className={`rounded-md px-2 py-0.5 text-[10px] border ${
+                                        checked
+                                          ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                                          : 'bg-kilifi-cream border-kilifi-cream-border'
+                                      }`}
+                                    >
+                                      {it.quantity}x {it.productName} (KSh {(it.unitPrice * it.quantity).toLocaleString()})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}
@@ -1345,6 +1847,21 @@ export function PosPage() {
                 </div>
               )}
 
+              {!isOnline &&
+                (paymentMethod === 'PAYBILL' ||
+                  paymentMethod === 'SEND_MONEY' ||
+                  (paymentMethod === 'SPLIT' &&
+                    (Number(splitPaybill) > 0 ||
+                      Number(splitSendMoney) > 0 ||
+                      (splitType === 'CUSTOMERS' &&
+                        customerShares.some((s) => s.method === 'MPESA'))))) && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900">
+                    <strong>PENDING INTERNET CONNECTION:</strong> M-Pesa STK Push cannot run offline. This
+                    M-Pesa portion will be saved as <strong>PENDING</strong> and will not be marked paid until
+                    online STK Push or server verification succeeds.
+                  </div>
+                )}
+
               {checkoutError && (
                 <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
                   {checkoutError}
@@ -1361,7 +1878,7 @@ export function PosPage() {
                   ? 'Processing...'
                   : isOnline
                   ? `Complete Sale • KSh ${totalAmount.toLocaleString()}`
-                  : `Save Offline Cash Sale • KSh ${totalAmount.toLocaleString()}`}
+                  : `Save Offline Sale • KSh ${totalAmount.toLocaleString()}`}
               </button>
             </div>
           </div>

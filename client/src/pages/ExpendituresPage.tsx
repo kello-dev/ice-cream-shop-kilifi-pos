@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { CheckCircle2, Plus, Receipt, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Plus, Receipt, XCircle } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useSync } from '../context/SyncContext';
+import { enqueueOfflineExpenditure, loadDataCache, saveDataCache } from '../db/indexedDb';
+import { exportExpendituresWorkbook } from '../utils/excelExport';
 
 const CATEGORIES = [
   'Packaging',
@@ -16,8 +19,11 @@ const CATEGORIES = [
 
 export function ExpendituresPage() {
   const { user } = useAuth();
+  const { isOnline, pendingExpenditures, lastSyncedAt, refreshPending } = useSync();
   const isAdmin = user?.role === 'ADMIN';
   const isSupervisor = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+  const [isCachedView, setIsCachedView] = useState(false);
+  const [cacheUpdatedAt, setCacheUpdatedAt] = useState<string | null>(null);
 
   const [tab, setTab] = useState<'LIST' | 'REPORTS'>('LIST');
   const [expenditures, setExpenditures] = useState<any[]>([]);
@@ -51,32 +57,77 @@ export function ExpendituresPage() {
     setLoading(true);
     setError('');
     try {
-      const params = new URLSearchParams();
-      if (statusFilter !== 'ALL') params.set('status', statusFilter);
-      if (categoryFilter) params.set('category', categoryFilter);
-      if (personFilter.trim()) params.set('purchasedBy', personFilter.trim());
-      if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
-      if (to) params.set('to', new Date(`${to}T23:59:59`).toISOString());
-      const qs = params.toString();
+      if (navigator.onLine) {
+        const params = new URLSearchParams();
+        if (statusFilter !== 'ALL') params.set('status', statusFilter);
+        if (categoryFilter) params.set('category', categoryFilter);
+        if (personFilter.trim()) params.set('purchasedBy', personFilter.trim());
+        if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+        if (to) params.set('to', new Date(`${to}T23:59:59`).toISOString());
+        const qs = params.toString();
 
-      const [listRes, repRes] = await Promise.all([
-        apiRequest<{ expenditures: any[] }>(`/expenditures${qs ? `?${qs}` : ''}`),
-        isSupervisor
-          ? apiRequest(`/expenditures/reports${qs ? `?${qs}` : ''}`).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      setExpenditures(listRes.expenditures);
-      setReportData(repRes);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load daily expenditures');
+        const [listRes, repRes] = await Promise.all([
+          apiRequest<{ expenditures: any[] }>(`/expenditures${qs ? `?${qs}` : ''}`),
+          isSupervisor
+            ? apiRequest(`/expenditures/reports${qs ? `?${qs}` : ''}`).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        setExpenditures(listRes.expenditures);
+        setReportData(repRes);
+        setIsCachedView(false);
+        setCacheUpdatedAt(new Date().toISOString());
+        await saveDataCache('expenditures', listRes.expenditures);
+        return;
+      }
+    } catch {
+      // Fallback to IndexedDB cache
     } finally {
       setLoading(false);
+    }
+
+    const cached = await loadDataCache<any[]>('expenditures');
+    if (cached) {
+      setExpenditures(cached.data || []);
+      setIsCachedView(true);
+      setCacheUpdatedAt(cached.updatedAt);
+    } else {
+      setExpenditures([]);
+      setIsCachedView(true);
     }
   };
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [isOnline]);
+
+  const displayedExpenditures = useMemo(() => {
+    const offlineRows = pendingExpenditures.map((e) => ({
+      id: e.clientExpenseId,
+      purchased_by_name: e.purchasedByName,
+      description: e.description,
+      category: e.category,
+      quantity: e.quantity,
+      unit_of_measure: e.unitOfMeasure,
+      unit_cost: e.unitCost,
+      total_cost: e.totalCost,
+      receipt_reference: e.receiptReference,
+      notes: e.notes,
+      status: 'PENDING_APPROVAL',
+      submitted_at: e.submittedAt,
+      submitted_by_name: e.submittedByName,
+      is_offline_pending: true,
+    }));
+    return [...offlineRows, ...expenditures];
+  }, [pendingExpenditures, expenditures]);
+
+  const handleExportExcel = async () => {
+    await exportExpendituresWorkbook(displayedExpenditures, {
+      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
+      statusFilterLabel: statusFilter,
+      isOffline: !isOnline || isCachedView,
+      lastSyncedAt: cacheUpdatedAt || lastSyncedAt,
+    });
+  };
 
   const openModal = () => {
     setModalError('');
@@ -115,6 +166,28 @@ export function ExpendituresPage() {
 
     setSubmitting(true);
     try {
+      if (!navigator.onLine) {
+        await enqueueOfflineExpenditure({
+          clientExpenseId,
+          purchasedByName: purchasedByName.trim(),
+          description: description.trim(),
+          category,
+          quantity: qty,
+          unitOfMeasure: unitOfMeasure.trim() || 'pcs',
+          unitCost: cost,
+          totalCost: liveTotal,
+          receiptReference: receiptReference.trim() || undefined,
+          notes: notes.trim() || undefined,
+          submittedAt: new Date().toISOString(),
+          submittedByName: user?.full_name || 'Staff',
+          syncStatus: 'PENDING',
+        });
+        await refreshPending();
+        setShowModal(false);
+        setSuccessMsg('Daily expenditure saved offline (PENDING SYNC — Admin approval still required when online).');
+        return;
+      }
+
       await apiRequest('/expenditures', {
         method: 'POST',
         body: JSON.stringify({
@@ -172,13 +245,29 @@ export function ExpendituresPage() {
             Record shop operating expenses (packaging, KPLC tokens, cleaning) separately from stock inventory
           </p>
         </div>
-        <button
-          onClick={openModal}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
-        >
-          <Plus className="h-4 w-4" /> Record Daily Expense
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={handleExportExcel}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-100"
+          >
+            <Download className="h-4 w-4" /> Download Excel (.xlsx)
+          </button>
+          <button
+            onClick={openModal}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
+          >
+            <Plus className="h-4 w-4" /> Record Daily Expense
+          </button>
+        </div>
       </div>
+
+      {(!isOnline || isCachedView) && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          <strong>OFFLINE DATA:</strong> Showing locally cached expenditures
+          {pendingExpenditures.length > 0 ? ` + ${pendingExpenditures.length} pending sync (unapproved)` : ''}.
+          {cacheUpdatedAt ? ` Last synced: ${new Date(cacheUpdatedAt).toLocaleString()}` : ''}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-sm text-red-700">
@@ -377,14 +466,14 @@ export function ExpendituresPage() {
                     Loading daily expenditures...
                   </td>
                 </tr>
-              ) : expenditures.length === 0 ? (
+              ) : displayedExpenditures.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
                     No expenditure records found.
                   </td>
                 </tr>
               ) : (
-                expenditures.map((e) => (
+                displayedExpenditures.map((e) => (
                   <tr key={e.id} className="hover:bg-kilifi-cream-warm/40">
                     <td className="px-4 py-3">
                       <div>{new Date(e.submitted_at).toLocaleString()}</div>
@@ -422,7 +511,7 @@ export function ExpendituresPage() {
                             : 'bg-amber-100 text-amber-900'
                         }`}
                       >
-                        {e.status.replace('_', ' ')}
+                        {e.is_offline_pending ? 'PENDING SYNC (UNAPPROVED)' : e.status.replace('_', ' ')}
                       </span>
                       {e.reviewed_by_name && (
                         <div className="text-[10px] text-kilifi-chocolate-soft mt-0.5">
@@ -431,7 +520,7 @@ export function ExpendituresPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                      {isAdmin && e.status === 'PENDING_APPROVAL' ? (
+                      {isAdmin && isOnline && !e.is_offline_pending && e.status === 'PENDING_APPROVAL' ? (
                         <>
                           <button
                             onClick={() => handleReview(e.id, 'approve')}

@@ -5,8 +5,9 @@ import { env } from '../config/env.js';
 import { DbExecutor, getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { deductRecipeIngredientsForSale } from '../services/inventoryService.js';
-import { isDarajaConfigured } from '../services/payments/daraja.js';
+import { isDarajaConfigured, initiateDarajaStkPush } from '../services/payments/daraja.js';
 import {
+  initiatePaystackMpesaStkPush,
   isPaystackConfigured,
   verifyPaystackSignature,
   verifyPaystackTransaction,
@@ -52,6 +53,15 @@ async function settleSaleIfFullyPaid(
   );
   const sale = saleRes.rows[0];
   if (!sale) return false;
+
+  await tx.query(
+    `UPDATE sale_split_allocations
+     SET paid_amount = allocated_amount, status = 'PAID', updated_at = NOW()
+     WHERE sale_id = $1
+       AND status != 'PAID'
+       AND payment_id IN (SELECT id FROM payments WHERE sale_id = $1 AND status = 'PAID')`,
+    [saleId]
+  );
 
   const paidRes = await tx.query<{ paid_sum: string }>(
     `SELECT COALESCE(SUM(amount), 0) AS paid_sum FROM payments WHERE sale_id = $1 AND status = 'PAID'`,
@@ -1127,6 +1137,127 @@ paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
     });
 
     res.json({ status: 'PAID', saleCompleted: outcome.saleCompleted });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const initiateStkSchema = z.object({
+  mpesaPhone: z.string().trim().min(9).max(24),
+  confirmCustomerPresent: z.boolean().refine((v) => v === true, {
+    message: 'Fresh confirmation that the customer is present is required before sending STK Push',
+  }),
+  forceRetry: z.boolean().optional(),
+});
+
+// Initiate or retry STK Push on a pending M-Pesa payment portion (e.g. recorded offline or split bill)
+paymentsRouter.post('/:id/initiate-stk', async (req, res, next) => {
+  try {
+    const parsed = initiateStkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Valid M-Pesa phone and fresh confirmation required',
+      });
+      return;
+    }
+
+    if (!isPaystackConfigured() && !isDarajaConfigured()) {
+      res.status(400).json({
+        error: 'No online M-Pesa STK Push provider is configured on the server',
+      });
+      return;
+    }
+
+    const paymentId = String(req.params.id);
+    const normalizedPhone = normalizeKenyanPhone(parsed.data.mpesaPhone);
+
+    const prep = await getDb().transaction(async (tx) => {
+      const payRes = await tx.query(
+        `SELECT p.*, s.receipt_number
+         FROM payments p
+         JOIN sales s ON s.id = p.sale_id
+         WHERE p.id = $1 FOR UPDATE`,
+        [paymentId]
+      );
+      const pay = payRes.rows[0];
+      if (!pay) return { status: 404, error: 'Payment not found' };
+      if (pay.method !== 'MPESA') return { status: 400, error: 'Only M-Pesa payments support STK Push' };
+      if (pay.status === 'PAID' || pay.verification_status === 'CONFIRMED') {
+        return { status: 400, error: 'Payment is already confirmed as PAID' };
+      }
+      if (pay.checkout_request_id && pay.status === 'PENDING' && !parsed.data.forceRetry) {
+        return {
+          status: 409,
+          error: 'An STK Push request is already pending for this payment portion. Confirm retry to resend.',
+        };
+      }
+      return { status: 200, pay };
+    });
+
+    if (prep.status !== 200 || !prep.pay) {
+      res.status(prep.status).json({ error: prep.error });
+      return;
+    }
+
+    const pay = prep.pay;
+    const reference = `${pay.receipt_number}-${String(pay.id).slice(0, 8)}-${Date.now().toString(36).slice(-4)}`;
+    const stkRes = isPaystackConfigured()
+      ? await initiatePaystackMpesaStkPush({
+          phoneNumber: normalizedPhone,
+          amount: Number(pay.amount),
+          reference,
+        })
+      : await initiateDarajaStkPush({
+          phoneNumber: normalizedPhone,
+          amount: Number(pay.amount),
+          accountReference: pay.account_reference || pay.receipt_number,
+          transactionDesc: 'IceCreamKilifi',
+        });
+
+    const nextStatus = stkRes.status === 'FAILED' ? 'FAILED' : 'PENDING';
+    const merchantReqId = 'merchantRequestId' in stkRes ? stkRes.merchantRequestId ?? null : null;
+
+    const updated = await getDb().query(
+      `UPDATE payments SET
+        status = $1,
+        mpesa_mode = 'PAYBILL_STK',
+        payer_phone = $2,
+        checkout_request_id = COALESCE($3, checkout_request_id),
+        merchant_request_id = COALESCE($4, merchant_request_id),
+        transaction_reference = COALESCE($3, transaction_reference),
+        result_desc = $5,
+        provider_payload = $6::jsonb
+       WHERE id = $7
+       RETURNING *`,
+      [
+        nextStatus,
+        normalizedPhone,
+        stkRes.checkoutRequestId ?? null,
+        merchantReqId,
+        stkRes.error || stkRes.customerMessage || 'STK Push initiated',
+        JSON.stringify(stkRes),
+        paymentId,
+      ]
+    );
+
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'MPESA_STK_INITIATED',
+      entityType: 'payment',
+      entityId: paymentId,
+      details: {
+        provider: isPaystackConfigured() ? 'paystack' : 'daraja',
+        phone: normalizedPhone,
+        forceRetry: Boolean(parsed.data.forceRetry),
+        status: nextStatus,
+      },
+      terminalId: req.terminalId,
+    });
+
+    res.json({
+      payment: { ...updated.rows[0], amount: Number(updated.rows[0].amount) },
+      stkResult: stkRes,
+    });
   } catch (err) {
     next(err);
   }

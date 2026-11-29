@@ -19,6 +19,7 @@ export interface SaleItemInput {
 export type MpesaMode = 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
 
 export interface PaymentLegInput {
+  clientPaymentId?: string;
   method: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
   amount: number;
   amountTendered?: number;
@@ -28,6 +29,22 @@ export interface PaymentLegInput {
   inHousePerson?: string;
   inHouseStatus?: 'PAID' | 'UNPAID';
   inHousePaidMethod?: 'CASH' | 'MPESA';
+}
+
+export interface SplitAllocationInput {
+  clientAllocationId?: string;
+  splitMode: 'EQUAL' | 'CUSTOM' | 'ITEM_BASED';
+  customerLabel: string;
+  allocatedAmount: number;
+  assignedItems?: Array<{
+    productId: string;
+    productName?: string;
+    flavourId?: string | null;
+    quantity: number;
+    unitPrice?: number;
+    lineTotal: number;
+  }>;
+  paymentLegIndex?: number;
 }
 
 export interface CreateSaleInput {
@@ -41,6 +58,7 @@ export interface CreateSaleInput {
   discountAuthorizedBy?: string | null;
   // Support either split payments array OR legacy single paymentMethod
   payments?: PaymentLegInput[];
+  splitAllocations?: SplitAllocationInput[];
   paymentMethod?: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
   mpesaMode?: MpesaMode;
   amountTendered?: number;
@@ -109,8 +127,8 @@ export async function processSale(
     throw new ServiceError(400, 'At least one payment method is required');
   }
 
-  if (input.createdOffline && paymentLegs.some((p) => p.method !== 'CASH')) {
-    throw new ServiceError(400, 'Offline sales only support CASH payments');
+  if (input.createdOffline && paymentLegs.some((p) => p.method === 'CARD')) {
+    throw new ServiceError(400, 'Offline sales do not support CARD payments');
   }
 
   for (const leg of paymentLegs) {
@@ -349,11 +367,29 @@ export async function processSale(
     const totalAllocated = Number(
       paymentLegs.reduce((sum, leg) => sum + Number(leg.amount), 0).toFixed(2)
     );
-    if (totalAllocated < totalAmount) {
+    if (totalAllocated < totalAmount - 0.01) {
       throw new ServiceError(
         400,
         `Payment allocation (KSh ${totalAllocated}) is less than total due (KSh ${totalAmount})`
       );
+    }
+    if (totalAllocated > totalAmount + 0.01) {
+      throw new ServiceError(
+        400,
+        `Payment allocation (KSh ${totalAllocated}) exceeds total due (KSh ${totalAmount})`
+      );
+    }
+
+    if (input.splitAllocations && input.splitAllocations.length > 0) {
+      const splitSum = Number(
+        input.splitAllocations.reduce((s, a) => s + Number(a.allocatedAmount), 0).toFixed(2)
+      );
+      if (Math.abs(splitSum - totalAmount) > 0.01) {
+        throw new ServiceError(
+          400,
+          `Customer split allocations (KSh ${splitSum}) must equal sale total (KSh ${totalAmount})`
+        );
+      }
     }
 
     // Attach open shift if cashier has one open
@@ -467,19 +503,33 @@ export async function processSale(
       const inHouseAmountPaidVal = inHousePaidNow ? leg.amount : 0;
       const inHouseMethodVal = inHousePaidNow ? (leg.inHousePaidMethod ?? 'CASH') : null;
 
+      if (leg.clientPaymentId) {
+        const dupPay = await tx.query('SELECT id FROM payments WHERE client_payment_id = $1', [
+          leg.clientPaymentId,
+        ]);
+        if (dupPay.rows[0]) {
+          throw new ServiceError(409, 'Duplicate payment portion submission rejected');
+        }
+      }
+
       const paymentStatus = isImmediate ? 'PAID' : 'PENDING';
       const verificationStatus = isImmediate ? 'CONFIRMED' : 'NOT_CONFIRMED';
+      const offlineMpesaDesc =
+        input.createdOffline && leg.method === 'MPESA'
+          ? 'Recorded offline — awaiting online STK Push or verification'
+          : null;
       const paymentRes = await tx.query(
         `INSERT INTO payments (
-          sale_id, method, amount, status, verification_status, transaction_reference,
+          sale_id, client_payment_id, method, amount, status, verification_status, transaction_reference,
           amount_tendered, change_given, mpesa_mode, account_reference, payer_phone,
           in_house_person, in_house_settled, in_house_status, in_house_amount_paid,
           in_house_settled_at, in_house_settled_method, in_house_settled_by,
-          verified_by, verified_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+          verified_by, verified_at, result_desc
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
         RETURNING *`,
         [
           sale.id,
+          leg.clientPaymentId ?? null,
           leg.method,
           leg.amount,
           paymentStatus,
@@ -499,6 +549,7 @@ export async function processSale(
           inHousePaidNow ? actor.id : null,
           isImmediate ? actor.id : null,
           isImmediate ? new Date() : null,
+          offlineMpesaDesc,
         ]
       );
       const insertedPay = paymentRes.rows[0];
@@ -520,7 +571,7 @@ export async function processSale(
         );
       }
 
-      if (leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_STK' && leg.mpesaPhone) {
+      if (leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_STK' && leg.mpesaPhone && !input.createdOffline) {
         pendingExternalCalls.push({
           paymentId: insertedPay.id,
           method: 'MPESA',
@@ -529,12 +580,43 @@ export async function processSale(
           mpesaPhone: leg.mpesaPhone,
           accountReference: accountRef || receiptNumber,
         });
-      } else if (leg.method === 'CARD') {
+      } else if (leg.method === 'CARD' && !input.createdOffline) {
         pendingExternalCalls.push({
           paymentId: insertedPay.id,
           method: 'CARD',
           amount: leg.amount,
         });
+      }
+    }
+
+    const insertedAllocations = [];
+    if (input.splitAllocations && input.splitAllocations.length > 0) {
+      for (let i = 0; i < input.splitAllocations.length; i++) {
+        const alloc = input.splitAllocations[i];
+        const linkedPay =
+          alloc.paymentLegIndex !== undefined
+            ? insertedPayments[alloc.paymentLegIndex]
+            : insertedPayments[i] ?? null;
+        const isAllocPaid = linkedPay?.status === 'PAID';
+        const allocRes = await tx.query(
+          `INSERT INTO sale_split_allocations (
+            sale_id, client_allocation_id, split_mode, customer_label,
+            allocated_amount, paid_amount, status, assigned_items, payment_id
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+          RETURNING *`,
+          [
+            sale.id,
+            alloc.clientAllocationId ?? null,
+            alloc.splitMode,
+            alloc.customerLabel.trim(),
+            alloc.allocatedAmount,
+            isAllocPaid ? alloc.allocatedAmount : 0,
+            isAllocPaid ? 'PAID' : 'PENDING',
+            JSON.stringify(alloc.assignedItems ?? []),
+            linkedPay?.id ?? null,
+          ]
+        );
+        insertedAllocations.push(allocRes.rows[0]);
       }
     }
 
@@ -577,6 +659,7 @@ export async function processSale(
       sale,
       items: insertedItems,
       payments: insertedPayments,
+      splitAllocations: insertedAllocations,
       pendingExternalCalls,
       deduplicated: false,
     };

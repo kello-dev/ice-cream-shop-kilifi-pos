@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { CheckCircle, Home, Printer, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { CheckCircle, Download, Home, Printer, RefreshCw, RotateCcw, Search, Smartphone } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
+import { loadDataCache, saveDataCache } from '../db/indexedDb';
 import { ReceiptData } from '../types';
 import { ReceiptModal } from '../components/ReceiptModal';
+import { exportSalesReportWorkbook } from '../utils/excelExport';
 
 export function TransactionsPage() {
   const { user } = useAuth();
-  const { isOnline, pendingSales, syncNow, syncing } = useSync();
+  const { isOnline, pendingSales, syncNow, syncing, lastSyncedAt } = useSync();
   const [sales, setSales] = useState<any[]>([]);
   const [unmatched, setUnmatched] = useState<any[]>([]);
   const [allocTarget, setAllocTarget] = useState<any | null>(null);
@@ -17,6 +19,14 @@ export function TransactionsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+  const [isCachedView, setIsCachedView] = useState(false);
+
+  // Resume / Retry STK Push on pending M-Pesa portion
+  const [stkTarget, setStkTarget] = useState<any | null>(null);
+  const [stkPhone, setStkPhone] = useState('');
+  const [stkConfirmPresent, setStkConfirmPresent] = useState(false);
+  const [stkSubmitting, setStkSubmitting] = useState(false);
+  const [stkMessage, setStkMessage] = useState('');
 
   const [verifyTarget, setVerifyTarget] = useState<any | null>(null);
   const [verifyRef, setVerifyRef] = useState('');
@@ -50,7 +60,12 @@ export function TransactionsPage() {
     from = ihFrom,
     to = ihTo
   ) => {
-    if (!isOnline || !canManagePayments) return;
+    if (!canManagePayments) return;
+    if (!navigator.onLine) {
+      const cached = await loadDataCache<any[]>('in_house');
+      if (cached) setInHouseRecords(cached.data || []);
+      return;
+    }
     try {
       const params = new URLSearchParams();
       if (status && status !== 'ALL') params.set('status', status);
@@ -60,34 +75,47 @@ export function TransactionsPage() {
       const qs = params.toString();
       const res = await apiRequest<{ records: any[] }>(`/payments/in-house${qs ? `?${qs}` : ''}`);
       setInHouseRecords(res.records);
+      await saveDataCache('in_house', res.records);
     } catch {
-      // ignore if offline
+      const cached = await loadDataCache<any[]>('in_house');
+      if (cached) setInHouseRecords(cached.data || []);
     }
   };
 
   const loadSales = async () => {
-    if (!isOnline) {
-      setLoading(false);
-      return;
-    }
     setLoading(true);
     try {
-      const [salesRes, unmRes] = await Promise.all([
-        apiRequest<{ sales: any[] }>('/sales?limit=200'),
-        canManagePayments
-          ? apiRequest<{ unmatched: any[] }>('/payments/unmatched').catch(() => ({ unmatched: [] }))
-          : Promise.resolve({ unmatched: [] }),
-      ]);
-      setSales(salesRes.sales);
-      setUnmatched(unmRes.unmatched.filter((u) => u.status === 'UNMATCHED'));
-      if (canManagePayments) {
-        await loadInHouse();
+      if (navigator.onLine) {
+        const [salesRes, unmRes] = await Promise.all([
+          apiRequest<{ sales: any[] }>('/sales?limit=200'),
+          canManagePayments
+            ? apiRequest<{ unmatched: any[] }>('/payments/unmatched').catch(() => ({ unmatched: [] }))
+            : Promise.resolve({ unmatched: [] }),
+        ]);
+        setSales(salesRes.sales);
+        setUnmatched(unmRes.unmatched.filter((u) => u.status === 'UNMATCHED'));
+        setIsCachedView(false);
+        await saveDataCache('sales', salesRes.sales);
+        if (canManagePayments) {
+          await loadInHouse();
+        }
+        return;
       }
     } catch {
-      // ignore if offline
+      // fall back to IndexedDB cache
     } finally {
       setLoading(false);
     }
+
+    const [cachedSales, cachedIh] = await Promise.all([
+      loadDataCache<any[]>('sales'),
+      canManagePayments ? loadDataCache<any[]>('in_house') : Promise.resolve(undefined),
+    ]);
+    if (cachedSales) {
+      setSales(cachedSales.data || []);
+      setIsCachedView(true);
+    }
+    if (cachedIh) setInHouseRecords(cachedIh.data || []);
   };
 
   useEffect(() => {
@@ -225,7 +253,7 @@ export function TransactionsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-kilifi-chocolate-soft" />
             <input
@@ -237,6 +265,36 @@ export function TransactionsPage() {
             />
           </div>
           <button
+            onClick={() =>
+              exportSalesReportWorkbook(
+                [
+                  ...pendingSales.map((p) => ({
+                    receipt_number: p.receiptNumber,
+                    sold_at: p.soldAt,
+                    terminal_id: p.terminalId,
+                    cashier_name: p.cashierName,
+                    subtotal: p.subtotal,
+                    discount_amount: p.discountAmount,
+                    tax_amount: p.taxAmount,
+                    total_amount: p.totalAmount,
+                    status: p.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
+                    payment_method: p.paymentMethod,
+                    sync_status: 'PENDING SYNC',
+                  })),
+                  ...filteredSales,
+                ],
+                {
+                  dateRangeLabel: search ? `Search: ${search}` : 'Recent Transactions',
+                  isOffline: !isOnline || isCachedView,
+                  lastSyncedAt,
+                }
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-100"
+          >
+            <Download className="h-4 w-4" /> Excel (.xlsx)
+          </button>
+          <button
             onClick={loadSales}
             disabled={!isOnline}
             className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-medium hover:bg-kilifi-cream-warm disabled:opacity-50"
@@ -246,6 +304,13 @@ export function TransactionsPage() {
           </button>
         </div>
       </div>
+
+      {(!isOnline || isCachedView) && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          <strong>OFFLINE DATA:</strong> Showing locally cached transactions + {pendingSales.length} pending sync.
+          {lastSyncedAt ? ` Last synced: ${new Date(lastSyncedAt).toLocaleString()}` : ''}
+        </div>
+      )}
 
       {/* In-House Outstanding Payments & Settlement (Admin / Manager) */}
       {canManagePayments && (
@@ -433,7 +498,7 @@ export function TransactionsPage() {
               </p>
             </div>
             <button
-              onClick={syncNow}
+              onClick={() => syncNow(true)}
               disabled={!isOnline || syncing}
               className="rounded-xl bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
             >
@@ -626,6 +691,33 @@ export function TransactionsPage() {
                     >
                       <Printer className="h-3.5 w-3.5" /> Receipt
                     </button>
+
+                    {isOnline &&
+                      (s.payments || []).some(
+                        (p: any) => p.method === 'MPESA' && p.status !== 'PAID'
+                      ) && (
+                        <button
+                          onClick={() => {
+                            const pendingLeg = (s.payments || []).find(
+                              (p: any) => p.method === 'MPESA' && p.status !== 'PAID'
+                            );
+                            if (pendingLeg) {
+                              setStkMessage('');
+                              setActionError('');
+                              setStkPhone(pendingLeg.payer_phone || '');
+                              setStkConfirmPresent(false);
+                              setStkTarget({
+                                saleId: s.id,
+                                receiptNumber: s.receipt_number,
+                                payment: pendingLeg,
+                              });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-kilifi-pink px-2.5 py-1 text-xs font-semibold text-white hover:bg-kilifi-pink-dark"
+                        >
+                          <Smartphone className="h-3.5 w-3.5" /> STK Push
+                        </button>
+                      )}
 
                     {canManagePayments && s.payment_status === 'PENDING' && (
                       <button
@@ -906,6 +998,132 @@ export function TransactionsPage() {
                 className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 {settling ? 'Recording...' : 'Confirm Payment'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {stkTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-kilifi-chocolate">
+              M-Pesa STK Push — {stkTarget.receiptNumber}
+            </h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Amount due: <strong>KSh {Number(stkTarget.payment.amount).toLocaleString()}</strong>
+            </p>
+            {actionError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {actionError}
+              </div>
+            )}
+            {stkMessage && (
+              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800">
+                {stkMessage}
+              </div>
+            )}
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Customer M-Pesa Phone</label>
+                <input
+                  type="tel"
+                  value={stkPhone}
+                  onChange={(e) => setStkPhone(e.target.value)}
+                  placeholder="0712345678"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs text-kilifi-chocolate">
+                <input
+                  type="checkbox"
+                  checked={stkConfirmPresent}
+                  onChange={(e) => setStkConfirmPresent(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  I confirm the customer is present and ready to enter their M-Pesa PIN for KSh{' '}
+                  {Number(stkTarget.payment.amount).toLocaleString()}.
+                </span>
+              </label>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                onClick={() => setStkTarget(null)}
+                disabled={stkSubmitting}
+                className="rounded-xl px-3 py-2 text-xs text-kilifi-chocolate-soft"
+              >
+                Close
+              </button>
+              {stkTarget.payment.checkout_request_id && (
+                <button
+                  onClick={async () => {
+                    setStkSubmitting(true);
+                    setActionError('');
+                    try {
+                      const res = await apiRequest<{ status: string; gatewayResponse?: string }>(
+                        `/payments/${stkTarget.payment.id}/check-paystack`,
+                        { method: 'POST' }
+                      );
+                      if (res.status === 'PAID') {
+                        setStkMessage('Payment confirmed as PAID!');
+                        await loadSales();
+                      } else {
+                        setStkMessage(`Current status: ${res.status} (${res.gatewayResponse || 'awaiting PIN'})`);
+                      }
+                    } catch (err: any) {
+                      setActionError(err?.message || 'Status check failed');
+                    } finally {
+                      setStkSubmitting(false);
+                    }
+                  }}
+                  disabled={stkSubmitting}
+                  className="rounded-xl border border-kilifi-cream-border px-3 py-2 text-xs font-semibold hover:bg-kilifi-cream"
+                >
+                  Check Status
+                </button>
+              )}
+              <button
+                onClick={async () => {
+                  if (!stkConfirmPresent) {
+                    setActionError('Please confirm the customer is present before sending STK Push.');
+                    return;
+                  }
+                  setStkSubmitting(true);
+                  setActionError('');
+                  setStkMessage('');
+                  try {
+                    const res = await apiRequest<{ stkResult: { customerMessage?: string; error?: string } }>(
+                      `/payments/${stkTarget.payment.id}/initiate-stk`,
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          mpesaPhone: stkPhone,
+                          confirmCustomerPresent: true,
+                          forceRetry: Boolean(stkTarget.payment.checkout_request_id),
+                        }),
+                      }
+                    );
+                    setStkMessage(
+                      res.stkResult?.customerMessage ||
+                        res.stkResult?.error ||
+                        'STK Push prompt sent to customer phone.'
+                    );
+                    await loadSales();
+                  } catch (err: any) {
+                    setActionError(err?.message || 'Failed to send STK Push');
+                  } finally {
+                    setStkSubmitting(false);
+                  }
+                }}
+                disabled={stkSubmitting || !stkConfirmPresent}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
+              >
+                {stkSubmitting
+                  ? 'Sending...'
+                  : stkTarget.payment.checkout_request_id
+                  ? 'Retry STK Push'
+                  : 'Send STK Push'}
               </button>
             </div>
           </div>

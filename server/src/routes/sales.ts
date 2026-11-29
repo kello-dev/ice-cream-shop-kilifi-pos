@@ -18,6 +18,7 @@ const saleItemSchema = z.object({
 });
 
 const paymentLegSchema = z.object({
+  clientPaymentId: z.string().uuid().optional(),
   method: z.enum(['CASH', 'MPESA', 'CARD', 'IN_HOUSE']),
   amount: z.number().positive(),
   amountTendered: z.number().min(0).optional(),
@@ -27,6 +28,26 @@ const paymentLegSchema = z.object({
   inHousePerson: z.string().trim().max(140).optional(),
   inHouseStatus: z.enum(['PAID', 'UNPAID']).optional(),
   inHousePaidMethod: z.enum(['CASH', 'MPESA']).optional(),
+});
+
+const splitAllocationSchema = z.object({
+  clientAllocationId: z.string().uuid().optional(),
+  splitMode: z.enum(['EQUAL', 'CUSTOM', 'ITEM_BASED']),
+  customerLabel: z.string().trim().min(1).max(120),
+  allocatedAmount: z.number().positive(),
+  assignedItems: z
+    .array(
+      z.object({
+        productId: z.string().uuid(),
+        productName: z.string().optional(),
+        flavourId: z.string().uuid().nullable().optional(),
+        quantity: z.number().int().min(1),
+        unitPrice: z.number().min(0).optional(),
+        lineTotal: z.number().min(0),
+      })
+    )
+    .optional(),
+  paymentLegIndex: z.number().int().min(0).optional(),
 });
 
 const createSaleSchema = z.object({
@@ -39,6 +60,7 @@ const createSaleSchema = z.object({
   discountReason: z.string().trim().max(240).optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
   payments: z.array(paymentLegSchema).min(1).optional(),
+  splitAllocations: z.array(splitAllocationSchema).optional(),
   paymentMethod: z.enum(['CASH', 'MPESA', 'CARD', 'IN_HOUSE']).optional(),
   mpesaMode: z.enum(['PAYBILL_STK', 'PAYBILL_MANUAL', 'SEND_MONEY']).optional(),
   amountTendered: z.number().min(0).optional(),
@@ -200,6 +222,12 @@ salesRouter.get('/:id/payment-status', async (req, res, next) => {
       [saleId]
     );
 
+    const allocRes = await getDb().query(
+      `SELECT id, split_mode, customer_label, allocated_amount, paid_amount, status, assigned_items, payment_id
+       FROM sale_split_allocations WHERE sale_id = $1 ORDER BY created_at ASC`,
+      [saleId]
+    );
+
     const payments = payRes.rows.map((p) => ({ ...p, amount: Number(p.amount) }));
     const settledAmount = payments
       .filter((p) => p.status === 'PAID')
@@ -212,6 +240,11 @@ salesRouter.get('/:id/payment-status', async (req, res, next) => {
       totalAmount: Number(sale.total_amount),
       settledAmount: Number(settledAmount.toFixed(2)),
       payments,
+      splitAllocations: allocRes.rows.map((a) => ({
+        ...a,
+        allocated_amount: Number(a.allocated_amount),
+        paid_amount: Number(a.paid_amount),
+      })),
     });
   } catch (err) {
     next(err);

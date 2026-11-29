@@ -611,7 +611,7 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
       .send({ transactionReference: 'SM_CODE_001', receivedAmount: 500 });
     expect(dupCodeRes.status).toBe(409);
 
-    // Offline sync rejects non-cash M-Pesa
+    // Offline sync records M-Pesa as PENDING_PAYMENT (never auto-confirmed)
     const offlineMpesa = await request(app)
       .post('/api/sync/transactions')
       .set('Authorization', `Bearer ${cashierToken}`)
@@ -627,6 +627,8 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
           },
         ],
       });
-    expect(offlineMpesa.status).toBe(400);
+    expect(offlineMpesa.status).toBe(200);
+    expect(offlineMpesa.body.results[0].status).toBe('SYNCED');
+    expect(offlineMpesa.body.results[0].saleStatus).toBe('PENDING_PAYMENT');
   });
 });

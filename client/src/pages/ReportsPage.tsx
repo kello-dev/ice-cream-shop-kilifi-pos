@@ -2,9 +2,17 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, Download, Printer, TrendingUp } from 'lucide-react';
 import { apiRequest, getAuthToken } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useSync } from '../context/SyncContext';
+import { loadDataCache, saveDataCache } from '../db/indexedDb';
+import {
+  exportExpendituresWorkbook,
+  exportInHouseWorkbook,
+  exportSalesReportWorkbook,
+} from '../utils/excelExport';
 
 export function ReportsPage() {
   const { user } = useAuth();
+  const { isOnline, pendingSales, pendingExpenditures, lastSyncedAt } = useSync();
   const isSupervisor = user?.role === 'ADMIN' || user?.role === 'MANAGER';
 
   const [tab, setTab] = useState<'SALES' | 'INVENTORY'>('SALES');
@@ -14,29 +22,84 @@ export function ReportsPage() {
   const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [isOfflineReport, setIsOfflineReport] = useState(false);
+  const [reportCachedAt, setReportCachedAt] = useState<string | null>(null);
 
   const loadReports = async (customFrom = from, customTo = to) => {
     setLoading(true);
     setError('');
     try {
-      const qs = new URLSearchParams();
-      if (customFrom) qs.set('from', new Date(`${customFrom}T00:00:00`).toISOString());
-      if (customTo) qs.set('to', new Date(`${customTo}T23:59:59.999`).toISOString());
+      if (navigator.onLine) {
+        const qs = new URLSearchParams();
+        if (customFrom) qs.set('from', new Date(`${customFrom}T00:00:00`).toISOString());
+        if (customTo) qs.set('to', new Date(`${customTo}T23:59:59.999`).toISOString());
 
-      const salesEndpoint = isSupervisor
-        ? `/reports/overview?${qs.toString()}`
-        : `/reports/cashier?${qs.toString()}`;
+        const salesEndpoint = isSupervisor
+          ? `/reports/overview?${qs.toString()}`
+          : `/reports/cashier?${qs.toString()}`;
 
-      const [salesRes, invRes] = await Promise.all([
-        apiRequest(salesEndpoint),
-        isSupervisor ? apiRequest('/reports/inventory-analytics') : Promise.resolve(null),
-      ]);
-      setData(salesRes);
-      setInvData(invRes);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load reports (online connection required)');
+        const [salesRes, invRes] = await Promise.all([
+          apiRequest(salesEndpoint),
+          isSupervisor ? apiRequest('/reports/inventory-analytics') : Promise.resolve(null),
+        ]);
+        setData(salesRes);
+        setInvData(invRes);
+        setIsOfflineReport(false);
+        setReportCachedAt(new Date().toISOString());
+        await saveDataCache(`reports_${isSupervisor ? 'sup' : 'cash'}`, {
+          data: salesRes,
+          invData: invRes,
+        });
+        return;
+      }
+    } catch {
+      // Fall back to local cache + pending offline records
     } finally {
       setLoading(false);
+    }
+
+    const cached = await loadDataCache<{ data: any; invData: any }>(
+      `reports_${isSupervisor ? 'sup' : 'cash'}`
+    );
+    const pendingCashTotal = pendingSales
+      .filter((s) => s.paymentMethod === 'CASH')
+      .reduce((sum, s) => sum + s.totalAmount, 0);
+    const pendingExpTotal = pendingExpenditures.reduce((sum, e) => sum + e.totalCost, 0);
+
+    if (cached) {
+      const base = cached.data.data || {};
+      setData({
+        ...base,
+        summary: {
+          ...(base.summary || {}),
+          total_sales_count: Number(base.summary?.total_sales_count || 0) + pendingSales.length,
+          cash_collected: Number(base.summary?.cash_collected || 0) + pendingCashTotal,
+          total_revenue: Number(base.summary?.total_revenue || 0) + pendingCashTotal,
+        },
+        offlinePendingSalesCount: pendingSales.length,
+        offlinePendingExpTotal: pendingExpTotal,
+      });
+      setInvData(cached.data.invData || null);
+      setIsOfflineReport(true);
+      setReportCachedAt(cached.updatedAt);
+    } else {
+      setData({
+        summary: {
+          total_sales_count: pendingSales.length,
+          total_revenue: pendingCashTotal,
+          cash_collected: pendingCashTotal,
+          mpesa_collected: 0,
+          in_house_total: 0,
+          approved_expenditures: 0,
+          net_revenue: pendingCashTotal,
+        },
+        paymentBreakdown: [],
+        topProducts: [],
+        offlinePendingSalesCount: pendingSales.length,
+        offlinePendingExpTotal: pendingExpTotal,
+      });
+      setIsOfflineReport(true);
+      setReportCachedAt(lastSyncedAt);
     }
   };
 
@@ -86,6 +149,99 @@ export function ReportsPage() {
     a.download = 'kilifi-pos-sales-report.csv';
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportSalesExcel = async () => {
+    let salesRows: any[] = [];
+    if (navigator.onLine) {
+      try {
+        const res = await apiRequest<{ sales: any[] }>('/sales?limit=500');
+        salesRows = res.sales || [];
+      } catch {
+        // fallback below
+      }
+    }
+    if (salesRows.length === 0) {
+      const cached = await loadDataCache<any[]>('sales');
+      salesRows = cached?.data || [];
+    }
+    const merged = [
+      ...pendingSales.map((s) => ({
+        receipt_number: s.receiptNumber,
+        sold_at: s.soldAt,
+        terminal_id: s.terminalId,
+        cashier_name: s.cashierName,
+        subtotal: s.subtotal,
+        discount_amount: s.discountAmount,
+        tax_amount: s.taxAmount,
+        total_amount: s.totalAmount,
+        status: s.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
+        payment_method: s.paymentMethod,
+        sync_status: 'PENDING SYNC',
+      })),
+      ...salesRows,
+    ];
+    await exportSalesReportWorkbook(merged, {
+      dateRangeLabel: `${from || 'Start'} to ${to || 'Today'}`,
+      isOffline: !isOnline || isOfflineReport,
+      lastSyncedAt: reportCachedAt || lastSyncedAt,
+    });
+  };
+
+  const handleExportExpExcel = async () => {
+    let expRows: any[] = [];
+    if (navigator.onLine) {
+      try {
+        const res = await apiRequest<{ expenditures: any[] }>('/expenditures');
+        expRows = res.expenditures || [];
+      } catch {
+        // fallback below
+      }
+    }
+    if (expRows.length === 0) {
+      const cached = await loadDataCache<any[]>('expenditures');
+      expRows = cached?.data || [];
+    }
+    const merged = [
+      ...pendingExpenditures.map((e) => ({
+        submitted_at: e.submittedAt,
+        category: e.category,
+        description: e.description,
+        quantity: e.quantity,
+        unit_of_measure: e.unitOfMeasure,
+        unit_cost: e.unitCost,
+        total_cost: e.totalCost,
+        purchased_by_name: e.purchasedByName,
+        receipt_reference: e.receiptReference,
+        is_offline_pending: true,
+      })),
+      ...expRows,
+    ];
+    await exportExpendituresWorkbook(merged, {
+      dateRangeLabel: `${from || 'Start'} to ${to || 'Today'}`,
+      isOffline: !isOnline || isOfflineReport,
+      lastSyncedAt: reportCachedAt || lastSyncedAt,
+    });
+  };
+
+  const handleExportInHouseExcel = async () => {
+    let inHouseRows: any[] = [];
+    if (navigator.onLine) {
+      try {
+        const res = await apiRequest<{ records: any[] }>('/payments/in-house');
+        inHouseRows = res.records || [];
+      } catch {
+        // fallback below
+      }
+    }
+    if (inHouseRows.length === 0) {
+      const cached = await loadDataCache<any[]>('in_house');
+      inHouseRows = cached?.data || [];
+    }
+    await exportInHouseWorkbook(inHouseRows, {
+      isOffline: !isOnline || isOfflineReport,
+      lastSyncedAt: reportCachedAt || lastSyncedAt,
+    });
   };
 
   const totalPaymentValue =
@@ -155,6 +311,28 @@ export function ReportsPage() {
             </button>
           )}
           <button
+            onClick={handleExportSalesExcel}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+          >
+            <Download className="h-3.5 w-3.5" /> Sales Excel
+          </button>
+          {isSupervisor && (
+            <>
+              <button
+                onClick={handleExportExpExcel}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <Download className="h-3.5 w-3.5" /> Expenses Excel
+              </button>
+              <button
+                onClick={handleExportInHouseExcel}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <Download className="h-3.5 w-3.5" /> In-House Excel
+              </button>
+            </>
+          )}
+          <button
             onClick={() => window.print()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3 py-1.5 text-xs font-semibold hover:bg-kilifi-cream-warm"
           >
@@ -162,6 +340,13 @@ export function ReportsPage() {
           </button>
         </div>
       </div>
+
+      {(!isOnline || isOfflineReport) && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          <strong>OFFLINE DATA:</strong> Showing cached report metrics + {pendingSales.length} pending offline sales.
+          {reportCachedAt ? ` Last synced: ${new Date(reportCachedAt).toLocaleString()}` : ''}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl bg-red-50 border border-red-200 p-4 text-sm text-red-700">

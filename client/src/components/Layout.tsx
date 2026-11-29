@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   BarChart3,
   Clock,
   IceCream,
@@ -18,11 +19,14 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { BrandLogo } from './BrandLogo';
+import { SyncCentreModal } from './SyncCentreModal';
 import { getTerminalId } from '../api/client';
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { user, logout } = useAuth();
-  const { isOnline, pendingSales, syncing, syncNow } = useSync();
+  const { user, authMode, logout } = useAuth();
+  const { isOnline, syncState, totalPendingCount, failedCount, syncing, lastSuccessfulSyncAt } =
+    useSync();
+  const [showSyncCentre, setShowSyncCentre] = useState(false);
   const navigate = useNavigate();
 
   const handleLogout = () => {
@@ -96,33 +100,55 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </nav>
 
           <div className="flex items-center gap-2.5">
-            <div
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
-                isOnline
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+            <button
+              type="button"
+              onClick={() => setShowSyncCentre(true)}
+              title={
+                lastSuccessfulSyncAt
+                  ? `Last sync: ${new Date(lastSuccessfulSyncAt).toLocaleString()} — Click to open Sync Centre`
+                  : 'Click to open Synchronisation Centre'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border transition ${
+                syncState === 'SYNC_FAILED'
+                  ? 'bg-red-50 text-red-700 border-red-200'
+                  : syncState === 'SYNCHRONISING'
+                  ? 'bg-sky-50 text-sky-700 border-sky-200'
+                  : syncState === 'OFFLINE'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                  : syncState === 'PENDING_RECORDS'
+                  ? 'bg-kilifi-pink-light text-kilifi-pink border-kilifi-pink/30'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
               }`}
             >
-              {isOnline ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-              {isOnline ? 'Online' : 'Offline Mode'}
-            </div>
-
-            {pendingSales.length > 0 && (
-              <button
-                onClick={syncNow}
-                disabled={!isOnline || syncing}
-                className="inline-flex items-center gap-1.5 rounded-full bg-kilifi-pink-light px-3 py-1 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition disabled:opacity-50"
-                title="Pending offline transactions awaiting cloud sync"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                {pendingSales.length} Pending Sync
-              </button>
-            )}
+              {syncState === 'SYNCHRONISING' ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : syncState === 'SYNC_FAILED' ? (
+                <AlertTriangle className="h-3.5 w-3.5" />
+              ) : isOnline ? (
+                <Wifi className="h-3.5 w-3.5" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {syncState === 'SYNCHRONISING'
+                  ? 'SYNCHRONISING'
+                  : syncState === 'SYNC_FAILED'
+                  ? `SYNC FAILED (${failedCount})`
+                  : syncState === 'PENDING_RECORDS'
+                  ? `PENDING RECORDS (${totalPendingCount})`
+                  : syncState === 'OFFLINE'
+                  ? totalPendingCount > 0
+                    ? `OFFLINE (${totalPendingCount} Pending)`
+                    : 'OFFLINE'
+                  : 'ONLINE'}
+              </span>
+            </button>
 
             <div className="hidden md:flex flex-col items-end text-xs leading-tight">
               <span className="font-semibold text-kilifi-chocolate">{user?.full_name}</span>
               <span className="text-[11px] text-kilifi-chocolate-soft">
                 {user?.role} • {getTerminalId()}
+                {authMode === 'OFFLINE_CACHED' ? ' • Cached Auth' : ''}
               </span>
             </div>
 
@@ -139,6 +165,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </header>
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 md:p-6">{children}</main>
+      {showSyncCentre && <SyncCentreModal onClose={() => setShowSyncCentre(false)} />}
     </div>
   );
 }

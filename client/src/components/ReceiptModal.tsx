@@ -91,6 +91,23 @@ export function ReceiptModal({
     try {
       const normalized = normalizeKenyanWhatsAppPhone(waPhone);
       const message = formatWhatsAppReceiptText(receipt);
+      if (!navigator.onLine) {
+        try {
+          const key = 'kilifi_prepared_whatsapp_receipts';
+          const existing = JSON.parse(localStorage.getItem(key) || '[]');
+          existing.unshift({
+            receiptNumber: receipt.receiptNumber,
+            phone: normalized,
+            message,
+            preparedAt: new Date().toISOString(),
+          });
+          localStorage.setItem(key, JSON.stringify(existing.slice(0, 30)));
+        } catch {
+          // ignore storage quota errors
+        }
+        setWaNotice('Receipt prepared and saved offline. Reconnect to internet to open WhatsApp.');
+        return;
+      }
       const url = `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
       const win = window.open(url, '_blank', 'noopener,noreferrer');
       if (!win) {

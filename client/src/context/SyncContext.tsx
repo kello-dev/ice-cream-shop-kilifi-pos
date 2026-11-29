@@ -1,28 +1,61 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { apiRequest } from '../api/client';
 import {
   addSyncLog,
+  getPendingOfflineExpenditures,
+  getPendingOfflinePurchases,
   getPendingOfflineSales,
   loadCatalogCache,
+  markOfflineExpenditureError,
+  markOfflinePurchaseError,
   markOfflineSaleError,
+  removePendingOfflineExpenditure,
+  removePendingOfflinePurchase,
   removePendingOfflineSale,
+  resetOfflineExpenditureRetry,
+  resetOfflinePurchaseRetry,
+  resetOfflineSaleRetry,
   saveCatalogCache,
 } from '../db/indexedDb';
-import { Category, Flavour, PendingOfflineSale, Product, ShopSettings } from '../types';
+import {
+  Category,
+  Flavour,
+  PendingOfflineExpenditure,
+  PendingOfflinePurchase,
+  PendingOfflineSale,
+  Product,
+  ShopSettings,
+} from '../types';
 import { useAuth } from './AuthContext';
+
+export type GlobalSyncStatus =
+  | 'ONLINE'
+  | 'OFFLINE'
+  | 'SYNCHRONISING'
+  | 'SYNC_FAILED'
+  | 'PENDING_RECORDS';
 
 interface SyncContextValue {
   isOnline: boolean;
   categories: Category[];
   flavours: Flavour[];
   products: Product[];
+  suppliers: any[];
   settings: ShopSettings;
   pendingSales: PendingOfflineSale[];
+  pendingPurchases: PendingOfflinePurchase[];
+  pendingExpenditures: PendingOfflineExpenditure[];
+  totalPendingCount: number;
+  failedCount: number;
+  syncState: GlobalSyncStatus;
   syncing: boolean;
   lastSyncedAt: string | null;
+  lastSuccessfulSyncAt: string | null;
   refreshCatalog: () => Promise<void>;
   refreshPending: () => Promise<void>;
-  syncNow: () => Promise<void>;
+  syncNow: (forceAll?: boolean) => Promise<void>;
+  retryItem: (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => Promise<void>;
+  discardFailedItem: (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: ShopSettings = {
@@ -40,21 +73,34 @@ const DEFAULT_SETTINGS: ShopSettings = {
 };
 
 const SyncContext = createContext<SyncContextValue | null>(null);
+const LAST_SYNC_OK_KEY = 'kilifi_last_sync_ok';
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [categories, setCategories] = useState<Category[]>([]);
-  const [flavours, setFlavours] = useState<Flavour[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
+  const [rawFlavours, setRawFlavours] = useState<Flavour[]>([]);
+  const [rawProducts, setRawProducts] = useState<Product[]>([]);
+  const [suppliers, setSuppliers] = useState<any[]>([]);
   const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SETTINGS);
   const [pendingSales, setPendingSales] = useState<PendingOfflineSale[]>([]);
+  const [pendingPurchases, setPendingPurchases] = useState<PendingOfflinePurchase[]>([]);
+  const [pendingExpenditures, setPendingExpenditures] = useState<PendingOfflineExpenditure[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastSuccessfulSyncAt, setLastSuccessfulSyncAt] = useState<string | null>(() =>
+    localStorage.getItem(LAST_SYNC_OK_KEY)
+  );
 
   const refreshPending = useCallback(async () => {
-    const list = await getPendingOfflineSales();
-    setPendingSales(list);
+    const [sales, purchases, expenditures] = await Promise.all([
+      getPendingOfflineSales(),
+      getPendingOfflinePurchases(),
+      getPendingOfflineExpenditures(),
+    ]);
+    setPendingSales(sales);
+    setPendingPurchases(purchases);
+    setPendingExpenditures(expenditures);
   }, []);
 
   const refreshCatalog = useCallback(async () => {
@@ -68,13 +114,23 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           settings: Partial<ShopSettings>;
           syncedAt: string;
         }>('/catalog');
+        let cachedSuppliers: any[] = [];
+        if (user.role === 'ADMIN' || (user.role === 'MANAGER' && user.can_manage_suppliers_purchases)) {
+          try {
+            const supRes = await apiRequest<{ suppliers: any[] }>('/purchases/suppliers');
+            cachedSuppliers = supRes.suppliers || [];
+          } catch {
+            // Keep previously cached suppliers if unreachable
+          }
+        }
         const mergedSettings: ShopSettings = {
           shop_info: res.settings.shop_info ?? DEFAULT_SETTINGS.shop_info,
           tax_config: res.settings.tax_config ?? DEFAULT_SETTINGS.tax_config,
         };
         setCategories(res.categories);
-        setFlavours(res.flavours);
-        setProducts(res.products);
+        setRawFlavours(res.flavours);
+        setRawProducts(res.products);
+        if (cachedSuppliers.length > 0) setSuppliers(cachedSuppliers);
         setSettings(mergedSettings);
         setLastSyncedAt(res.syncedAt);
         await saveCatalogCache({
@@ -82,6 +138,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           flavours: res.flavours,
           products: res.products,
           settings: mergedSettings,
+          suppliers: cachedSuppliers.length > 0 ? cachedSuppliers : undefined,
         });
         return;
       }
@@ -92,83 +149,275 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     const cached = await loadCatalogCache();
     if (cached) {
       setCategories(cached.categories);
-      setFlavours(cached.flavours);
-      setProducts(cached.products);
+      setRawFlavours(cached.flavours);
+      setRawProducts(cached.products);
+      setSuppliers(cached.suppliers || []);
       setSettings(cached.settings);
       setLastSyncedAt(cached.updatedAt);
     }
   }, [user]);
 
-  const syncNow = useCallback(async () => {
-    if (!user || !navigator.onLine || syncing) return;
-    const queue = await getPendingOfflineSales();
-    if (queue.length === 0) return;
+  // Apply local provisional stock adjustments from pending offline sales & purchases
+  const products = useMemo(() => {
+    if (pendingSales.length === 0 && pendingPurchases.length === 0) return rawProducts;
+    const deltaByProduct: Record<string, number> = {};
+    for (const s of pendingSales) {
+      for (const item of s.items) {
+        deltaByProduct[item.productId] = (deltaByProduct[item.productId] || 0) - item.quantity;
+      }
+    }
+    for (const p of pendingPurchases) {
+      const scoops = Math.round(p.packetsPurchased * p.scoopsPerPacket);
+      deltaByProduct[p.productId] = (deltaByProduct[p.productId] || 0) + scoops;
+    }
+    return rawProducts.map((prod) => {
+      const delta = deltaByProduct[prod.id] || 0;
+      if (delta === 0) return prod;
+      const nextUnits = Math.max(0, Number(prod.stock_units || 0) + delta);
+      return { ...prod, stock_units: nextUnits, in_stock: nextUnits > 0 };
+    });
+  }, [rawProducts, pendingSales, pendingPurchases]);
 
-    setSyncing(true);
-    try {
-      const payload = {
-        transactions: queue.map((q) => ({
-          clientTxId: q.clientTxId,
-          receiptNumber: q.receiptNumber,
-          terminalId: q.terminalId,
-          items: q.items.map((i) => ({
-            productId: i.productId,
-            flavourId: i.flavourId,
-            hasToppings: i.hasToppings,
-            quantity: i.quantity,
-            unitPrice: i.unitPrice,
-          })),
-          discountAmount: q.discountAmount,
-          discountReason: q.discountReason,
-          discountAuthorizedBy: q.discountAuthorizedBy,
-          paymentMethod: 'CASH' as const,
-          amountTendered: q.amountTendered,
-          soldAt: q.soldAt,
-        })),
-      };
-
-      const res = await apiRequest<{
-        results: Array<{
-          clientTxId: string;
-          status: 'SYNCED' | 'DEDUPLICATED' | 'CONFLICT' | 'ERROR';
-          receiptNumber?: string;
-          syncNotes?: string | null;
-          error?: string;
-        }>;
-      }>('/sync/transactions', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-
-      for (const r of res.results) {
-        if (r.status === 'SYNCED' || r.status === 'DEDUPLICATED') {
-          await removePendingOfflineSale(r.clientTxId);
-          await addSyncLog('SUCCESS', `${r.receiptNumber || r.clientTxId}: ${r.status}`);
-        } else if (r.status === 'CONFLICT') {
-          await removePendingOfflineSale(r.clientTxId);
-          await addSyncLog(
-            'CONFLICT',
-            `${r.receiptNumber || r.clientTxId}: Synced with notice (${r.syncNotes || 'conflict'})`
-          );
-        } else {
-          await markOfflineSaleError(r.clientTxId, r.error || 'Sync failed');
-          await addSyncLog('ERROR', `${r.clientTxId}: ${r.error || 'Sync failed'}`);
+  const flavours = useMemo(() => {
+    if (pendingSales.length === 0) return rawFlavours;
+    const deltaByFlavour: Record<string, number> = {};
+    for (const s of pendingSales) {
+      for (const item of s.items) {
+        if (item.flavourId) {
+          deltaByFlavour[item.flavourId] = (deltaByFlavour[item.flavourId] || 0) - item.quantity;
         }
       }
-
-      await refreshPending();
-      await refreshCatalog();
-    } catch (err: any) {
-      await addSyncLog('ERROR', err?.message || 'Network error during sync');
-    } finally {
-      setSyncing(false);
     }
-  }, [user, syncing, refreshPending, refreshCatalog]);
+    return rawFlavours.map((flav) => {
+      const delta = deltaByFlavour[flav.id] || 0;
+      if (delta === 0) return flav;
+      return { ...flav, stock_units: Math.max(0, Number(flav.stock_units || 0) + delta) };
+    });
+  }, [rawFlavours, pendingSales]);
+
+  const syncNow = useCallback(
+    async (forceAll = false) => {
+      if (!user || !navigator.onLine || syncing) return;
+      const [salesQueue, purchaseQueue, expQueue] = await Promise.all([
+        getPendingOfflineSales(),
+        getPendingOfflinePurchases(),
+        getPendingOfflineExpenditures(),
+      ]);
+
+      const now = Date.now();
+      const dueSales = forceAll
+        ? salesQueue
+        : salesQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+      const duePurchases = forceAll
+        ? purchaseQueue
+        : purchaseQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+      const dueExps = forceAll
+        ? expQueue
+        : expQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+
+      if (dueSales.length === 0 && duePurchases.length === 0 && dueExps.length === 0) return;
+
+      setSyncing(true);
+      let anySuccess = false;
+      try {
+        // 1. Sync Sales (Cash, In-House, Offline Pending M-Pesa, Split Bills)
+        if (dueSales.length > 0) {
+          try {
+            const payload = {
+              transactions: dueSales.map((q) => ({
+                clientTxId: q.clientTxId,
+                receiptNumber: q.receiptNumber,
+                terminalId: q.terminalId,
+                items: q.items.map((i) => ({
+                  productId: i.productId,
+                  flavourId: i.flavourId,
+                  hasToppings: i.hasToppings,
+                  quantity: i.quantity,
+                  unitPrice: i.unitPrice,
+                })),
+                discountAmount: q.discountAmount,
+                discountReason: q.discountReason,
+                discountAuthorizedBy: q.discountAuthorizedBy,
+                paymentMethod:
+                  q.paymentMethod === 'SPLIT' ? undefined : q.paymentMethod,
+                payments: q.payments,
+                splitAllocations: q.splitAllocations,
+                amountTendered: q.amountTendered,
+                soldAt: q.soldAt,
+              })),
+            };
+
+            const res = await apiRequest<{
+              results: Array<{
+                clientTxId: string;
+                status: 'SYNCED' | 'DEDUPLICATED' | 'CONFLICT' | 'ERROR';
+                receiptNumber?: string;
+                syncNotes?: string | null;
+                error?: string;
+              }>;
+            }>('/sync/transactions', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+
+            for (const r of res.results) {
+              if (r.status === 'SYNCED' || r.status === 'DEDUPLICATED') {
+                await removePendingOfflineSale(r.clientTxId);
+                await addSyncLog('SUCCESS', `${r.receiptNumber || r.clientTxId}: ${r.status}`);
+                anySuccess = true;
+              } else if (r.status === 'CONFLICT') {
+                await removePendingOfflineSale(r.clientTxId);
+                await addSyncLog(
+                  'CONFLICT',
+                  `${r.receiptNumber || r.clientTxId}: Synced with stock/price conflict notice (${r.syncNotes || 'conflict'})`
+                );
+                anySuccess = true;
+              } else {
+                await markOfflineSaleError(r.clientTxId, r.error || 'Sync failed');
+                await addSyncLog('ERROR', `${r.clientTxId}: ${r.error || 'Sync failed'}`);
+              }
+            }
+          } catch (err: any) {
+            for (const q of dueSales) {
+              await markOfflineSaleError(q.clientTxId, err?.message || 'Network error');
+            }
+            await addSyncLog('ERROR', `Sales sync batch failed: ${err?.message || 'Network error'}`);
+          }
+        }
+
+        // 2. Sync Purchases
+        if (duePurchases.length > 0) {
+          try {
+            const res = await apiRequest<{
+              results: Array<{
+                clientPurchaseId: string;
+                status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR';
+                error?: string;
+              }>;
+            }>('/sync/purchases', {
+              method: 'POST',
+              body: JSON.stringify({
+                purchases: duePurchases.map((p) => ({
+                  clientPurchaseId: p.clientPurchaseId,
+                  productId: p.productId,
+                  supplierId: p.supplierId,
+                  packetsPurchased: p.packetsPurchased,
+                  scoopsPerPacket: p.scoopsPerPacket,
+                  purchaseUnit: p.purchaseUnit,
+                  subtotal: p.subtotal,
+                  totalCost: p.totalCost,
+                  vatTreatment: p.vatTreatment,
+                  vatRate: p.vatRate,
+                  purchaseDate: p.purchaseDate,
+                  notes: p.notes,
+                })),
+              }),
+            });
+
+            for (const r of res.results) {
+              if (r.status === 'SYNCED' || r.status === 'DEDUPLICATED') {
+                await removePendingOfflinePurchase(r.clientPurchaseId);
+                await addSyncLog('SUCCESS', `Purchase ${r.clientPurchaseId.slice(0, 8)}: ${r.status}`);
+                anySuccess = true;
+              } else {
+                await markOfflinePurchaseError(r.clientPurchaseId, r.error || 'Purchase sync failed');
+                await addSyncLog('ERROR', `Purchase ${r.clientPurchaseId.slice(0, 8)}: ${r.error}`);
+              }
+            }
+          } catch (err: any) {
+            for (const p of duePurchases) {
+              await markOfflinePurchaseError(p.clientPurchaseId, err?.message || 'Network error');
+            }
+            await addSyncLog('ERROR', `Purchases sync batch failed: ${err?.message || 'Network error'}`);
+          }
+        }
+
+        // 3. Sync Daily Expenditures
+        if (dueExps.length > 0) {
+          try {
+            const res = await apiRequest<{
+              results: Array<{
+                clientExpenseId: string;
+                status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR';
+                error?: string;
+              }>;
+            }>('/sync/expenditures', {
+              method: 'POST',
+              body: JSON.stringify({
+                expenditures: dueExps.map((e) => ({
+                  clientExpenseId: e.clientExpenseId,
+                  purchasedByName: e.purchasedByName,
+                  description: e.description,
+                  category: e.category,
+                  quantity: e.quantity,
+                  unitOfMeasure: e.unitOfMeasure,
+                  unitCost: e.unitCost,
+                  receiptReference: e.receiptReference,
+                  notes: e.notes,
+                  submittedAt: e.submittedAt,
+                })),
+              }),
+            });
+
+            for (const r of res.results) {
+              if (r.status === 'SYNCED' || r.status === 'DEDUPLICATED') {
+                await removePendingOfflineExpenditure(r.clientExpenseId);
+                await addSyncLog('SUCCESS', `Expenditure ${r.clientExpenseId.slice(0, 8)}: ${r.status}`);
+                anySuccess = true;
+              } else {
+                await markOfflineExpenditureError(r.clientExpenseId, r.error || 'Expenditure sync failed');
+                await addSyncLog('ERROR', `Expenditure ${r.clientExpenseId.slice(0, 8)}: ${r.error}`);
+              }
+            }
+          } catch (err: any) {
+            for (const e of dueExps) {
+              await markOfflineExpenditureError(e.clientExpenseId, err?.message || 'Network error');
+            }
+            await addSyncLog('ERROR', `Expenditures sync batch failed: ${err?.message || 'Network error'}`);
+          }
+        }
+
+        if (anySuccess) {
+          const ts = new Date().toISOString();
+          setLastSuccessfulSyncAt(ts);
+          localStorage.setItem(LAST_SYNC_OK_KEY, ts);
+        }
+
+        await refreshPending();
+        await refreshCatalog();
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [user, syncing, refreshPending, refreshCatalog]
+  );
+
+  const retryItem = useCallback(
+    async (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => {
+      if (kind === 'SALE') await resetOfflineSaleRetry(id);
+      if (kind === 'PURCHASE') await resetOfflinePurchaseRetry(id);
+      if (kind === 'EXPENDITURE') await resetOfflineExpenditureRetry(id);
+      await refreshPending();
+      await syncNow(true);
+    },
+    [refreshPending, syncNow]
+  );
+
+  const discardFailedItem = useCallback(
+    async (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => {
+      if (kind === 'SALE') await removePendingOfflineSale(id);
+      if (kind === 'PURCHASE') await removePendingOfflinePurchase(id);
+      if (kind === 'EXPENDITURE') await removePendingOfflineExpenditure(id);
+      await addSyncLog('CONFLICT', `Discarded queued ${kind.toLowerCase()} ${id.slice(0, 8)} by user`);
+      await refreshPending();
+    },
+    [refreshPending]
+  );
 
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      syncNow();
+      syncNow(true);
     };
     const handleOffline = () => setIsOnline(false);
 
@@ -181,11 +430,37 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [syncNow]);
 
   useEffect(() => {
+    if (!user) return;
+    const timer = window.setInterval(() => {
+      if (navigator.onLine) {
+        syncNow(false);
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [user, syncNow]);
+
+  useEffect(() => {
     if (user) {
       refreshCatalog();
       refreshPending();
     }
   }, [user, refreshCatalog, refreshPending]);
+
+  const totalPendingCount = pendingSales.length + pendingPurchases.length + pendingExpenditures.length;
+  const failedCount =
+    pendingSales.filter((s) => s.syncStatus === 'ERROR').length +
+    pendingPurchases.filter((p) => p.syncStatus === 'ERROR').length +
+    pendingExpenditures.filter((e) => e.syncStatus === 'ERROR').length;
+
+  const syncState: GlobalSyncStatus = syncing
+    ? 'SYNCHRONISING'
+    : !isOnline
+    ? 'OFFLINE'
+    : failedCount > 0
+    ? 'SYNC_FAILED'
+    : totalPendingCount > 0
+    ? 'PENDING_RECORDS'
+    : 'ONLINE';
 
   return (
     <SyncContext.Provider
@@ -194,13 +469,22 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         categories,
         flavours,
         products,
+        suppliers,
         settings,
         pendingSales,
+        pendingPurchases,
+        pendingExpenditures,
+        totalPendingCount,
+        failedCount,
+        syncState,
         syncing,
         lastSyncedAt,
+        lastSuccessfulSyncAt,
         refreshCatalog,
         refreshPending,
         syncNow,
+        retryItem,
+        discardFailedItem,
       }}
     >
       {children}

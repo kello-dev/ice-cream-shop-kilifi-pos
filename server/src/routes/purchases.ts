@@ -348,6 +348,86 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
   }
 });
 
+// Full filtered export dataset + audit/edit history for genuine XLSX generation
+purchasesRouter.get('/product-stock/export', async (req, res, next) => {
+  try {
+    const fromParam = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
+    const toParam = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const supplierId =
+      typeof req.query.supplierId === 'string' && req.query.supplierId ? req.query.supplierId : null;
+    const productId =
+      typeof req.query.productId === 'string' && req.query.productId ? req.query.productId : null;
+
+    const conditions: string[] = [];
+    const params: any[] = [];
+    if (fromParam) {
+      params.push(fromParam);
+      conditions.push(`pp.purchase_date >= $${params.length}::timestamptz`);
+    }
+    if (toParam) {
+      params.push(toParam);
+      conditions.push(`pp.purchase_date <= $${params.length}::timestamptz`);
+    }
+    if (supplierId) {
+      params.push(supplierId);
+      conditions.push(`pp.supplier_id = $${params.length}`);
+    }
+    if (productId) {
+      params.push(productId);
+      conditions.push(`pp.product_id = $${params.length}`);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const result = await getDb().query(
+      `SELECT pp.*, p.name AS product_name, c.name AS category_name,
+              COALESCE(pp.purchase_unit, p.purchase_unit) AS purchase_unit, p.consumption_unit,
+              s.name AS supplier_name, u.full_name AS actor_name,
+              eu.full_name AS edited_by_name
+       FROM product_purchases pp
+       JOIN products p ON p.id = pp.product_id
+       JOIN categories c ON c.id = p.category_id
+       LEFT JOIN suppliers s ON s.id = pp.supplier_id
+       LEFT JOIN users u ON u.id = pp.actor_id
+       LEFT JOIN users eu ON eu.id = pp.edited_by
+       ${where}
+       ORDER BY pp.purchase_date DESC, pp.created_at DESC`,
+      params
+    );
+
+    const purchaseIds = result.rows.map((r) => r.id);
+    let auditHistory: any[] = [];
+    if (purchaseIds.length > 0) {
+      const auditRes = await getDb().query(
+        `SELECT al.id, al.entity_id, al.action, al.details, al.created_at, u.full_name AS actor_name
+         FROM audit_logs al
+         LEFT JOIN users u ON u.id = al.actor_id
+         WHERE al.entity_type = 'product_purchase' AND al.entity_id = ANY($1::text[])
+         ORDER BY al.created_at DESC`,
+        [purchaseIds]
+      );
+      auditHistory = auditRes.rows;
+    }
+
+    res.json({
+      purchases: result.rows.map((r) => ({
+        ...r,
+        packets_purchased: Number(r.packets_purchased),
+        scoops_per_packet_snapshot: Number(r.scoops_per_packet_snapshot),
+        total_scoops_received: Number(r.total_scoops_received),
+        subtotal: Number(r.subtotal ?? r.total_cost),
+        vat_rate: Number(r.vat_rate ?? 0),
+        vat_amount: Number(r.vat_amount ?? 0),
+        vat_treatment: r.vat_treatment || 'EXEMPT',
+        total_cost: Number(r.total_cost),
+        cost_per_scoop: Number(r.cost_per_scoop),
+      })),
+      auditHistory,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 type VatTreatment = 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
 
 function computeVatBreakdown(input: {

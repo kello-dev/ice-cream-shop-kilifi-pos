@@ -1,18 +1,41 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Pencil, Plus, Truck } from 'lucide-react';
+import { Download, Pencil, Plus, Truck } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
+import { enqueueOfflinePurchase, loadDataCache, saveDataCache } from '../db/indexedDb';
+import { exportPurchasesWorkbook } from '../utils/excelExport';
 
 type VatTreatment = 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
+type DatePreset = 'ALL' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
 
 export function PurchasesPage() {
-  const { products, refreshCatalog } = useSync();
-  const [suppliers, setSuppliers] = useState<any[]>([]);
+  const { user } = useAuth();
+  const {
+    isOnline,
+    products,
+    suppliers: cachedSuppliers,
+    pendingPurchases,
+    lastSyncedAt,
+    refreshCatalog,
+    refreshPending,
+  } = useSync();
+  const [suppliers, setSuppliers] = useState<any[]>(cachedSuppliers);
   const [purchases, setPurchases] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+  const [isCachedView, setIsCachedView] = useState(false);
+  const [cacheUpdatedAt, setCacheUpdatedAt] = useState<string | null>(null);
+
+  // Filters & Excel Export
+  const [datePreset, setDatePreset] = useState<DatePreset>('ALL');
+  const [filterFrom, setFilterFrom] = useState('');
+  const [filterTo, setFilterTo] = useState('');
+  const [filterSupplierId, setFilterSupplierId] = useState('');
+  const [filterProductId, setFilterProductId] = useState('');
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Product Packet-to-Scoop purchase form (create + edit)
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
@@ -39,23 +62,170 @@ export function PurchasesPage() {
 
   const loadData = async () => {
     setLoading(true);
+    setError('');
     try {
-      const [supRes, purRes] = await Promise.all([
-        apiRequest<{ suppliers: any[] }>('/purchases/suppliers'),
-        apiRequest<{ purchases: any[] }>('/purchases/product-stock'),
-      ]);
-      setSuppliers(supRes.suppliers);
-      setPurchases(purRes.purchases);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load purchasing data');
+      if (navigator.onLine) {
+        const [supRes, purRes] = await Promise.all([
+          apiRequest<{ suppliers: any[] }>('/purchases/suppliers'),
+          apiRequest<{ purchases: any[] }>('/purchases/product-stock'),
+        ]);
+        setSuppliers(supRes.suppliers);
+        setPurchases(purRes.purchases);
+        setIsCachedView(false);
+        setCacheUpdatedAt(new Date().toISOString());
+        await saveDataCache('purchases', { suppliers: supRes.suppliers, purchases: purRes.purchases });
+        return;
+      }
+    } catch {
+      // Fallback to cached IndexedDB purchases
     } finally {
       setLoading(false);
+    }
+
+    const cached = await loadDataCache<{ suppliers: any[]; purchases: any[] }>('purchases');
+    if (cached) {
+      setSuppliers(cached.data.suppliers || cachedSuppliers);
+      setPurchases(cached.data.purchases || []);
+      setIsCachedView(true);
+      setCacheUpdatedAt(cached.updatedAt);
+    } else {
+      setSuppliers(cachedSuppliers);
+      setPurchases([]);
+      setIsCachedView(true);
     }
   };
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [isOnline]);
+
+  const applyDatePreset = (preset: DatePreset) => {
+    setDatePreset(preset);
+    const today = new Date();
+    const fmt = (d: Date) => d.toISOString().slice(0, 10);
+    if (preset === 'DAILY') {
+      const t = fmt(today);
+      setFilterFrom(t);
+      setFilterTo(t);
+    } else if (preset === 'WEEKLY') {
+      const w = new Date(today);
+      w.setDate(today.getDate() - 6);
+      setFilterFrom(fmt(w));
+      setFilterTo(fmt(today));
+    } else if (preset === 'MONTHLY') {
+      const m = new Date(today);
+      m.setDate(today.getDate() - 29);
+      setFilterFrom(fmt(m));
+      setFilterTo(fmt(today));
+    } else if (preset === 'ALL') {
+      setFilterFrom('');
+      setFilterTo('');
+    }
+  };
+
+  const mergedPurchases = useMemo(() => {
+    const offlineRows = pendingPurchases.map((p) => ({
+      id: p.clientPurchaseId,
+      client_purchase_id: p.clientPurchaseId,
+      product_id: p.productId,
+      product_name: p.productName,
+      category_name: p.categoryName,
+      supplier_id: p.supplierId,
+      supplier_name: p.supplierName || 'Direct / No Supplier',
+      packets_purchased: p.packetsPurchased,
+      scoops_per_packet_snapshot: p.scoopsPerPacket,
+      total_scoops_received: Math.round(p.packetsPurchased * p.scoopsPerPacket),
+      purchase_unit: p.purchaseUnit,
+      subtotal: p.subtotal,
+      vat_treatment: p.vatTreatment,
+      vat_rate: p.vatRate,
+      vat_amount: p.vatAmount,
+      total_cost: p.totalCost,
+      cost_per_scoop:
+        Math.round(p.packetsPurchased * p.scoopsPerPacket) > 0
+          ? p.totalCost / Math.round(p.packetsPurchased * p.scoopsPerPacket)
+          : 0,
+      purchase_date: p.purchaseDate,
+      notes: p.notes,
+      actor_name: p.actorName,
+      is_offline_pending: true,
+      syncStatus: p.syncStatus,
+      lastError: p.lastError,
+    }));
+    return [...offlineRows, ...purchases];
+  }, [pendingPurchases, purchases]);
+
+  const filteredPurchases = useMemo(() => {
+    const fromMs = filterFrom ? new Date(`${filterFrom}T00:00:00`).getTime() : null;
+    const toMs = filterTo ? new Date(`${filterTo}T23:59:59.999`).getTime() : null;
+    return mergedPurchases.filter((p) => {
+      const dt = new Date(p.purchase_date || p.created_at).getTime();
+      if (fromMs !== null && dt < fromMs) return false;
+      if (toMs !== null && dt > toMs) return false;
+      if (filterSupplierId && p.supplier_id !== filterSupplierId) return false;
+      if (filterProductId && p.product_id !== filterProductId) return false;
+      return true;
+    });
+  }, [mergedPurchases, filterFrom, filterTo, filterSupplierId, filterProductId]);
+
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    setError('');
+    try {
+      let exportRows = filteredPurchases;
+      let auditHistory: any[] = [];
+      let offlineMode = !navigator.onLine || isCachedView;
+
+      if (navigator.onLine) {
+        try {
+          const qs = new URLSearchParams();
+          if (filterFrom) qs.set('from', new Date(`${filterFrom}T00:00:00`).toISOString());
+          if (filterTo) qs.set('to', new Date(`${filterTo}T23:59:59.999`).toISOString());
+          if (filterSupplierId) qs.set('supplierId', filterSupplierId);
+          if (filterProductId) qs.set('productId', filterProductId);
+
+          const res = await apiRequest<{ purchases: any[]; auditHistory: any[] }>(
+            `/purchases/product-stock/export?${qs.toString()}`
+          );
+          const pendingFiltered = filteredPurchases.filter((p) => p.is_offline_pending);
+          exportRows = [...pendingFiltered, ...res.purchases];
+          auditHistory = res.auditHistory || [];
+          offlineMode = false;
+        } catch {
+          offlineMode = true;
+        }
+      }
+
+      const supLabel = filterSupplierId
+        ? suppliers.find((s) => s.id === filterSupplierId)?.name || 'Selected Supplier'
+        : 'All Suppliers';
+      const prodLabel = filterProductId
+        ? products.find((p) => p.id === filterProductId)?.name || 'Selected Product'
+        : 'All Products';
+      const dateLabel =
+        filterFrom || filterTo
+          ? `${filterFrom || 'Start'} to ${filterTo || 'Today'} (${datePreset})`
+          : 'All Dates';
+
+      await exportPurchasesWorkbook(exportRows, auditHistory, {
+        dateRangeLabel: dateLabel,
+        supplierFilterLabel: supLabel,
+        productFilterLabel: prodLabel,
+        isOffline: offlineMode,
+        lastSyncedAt: cacheUpdatedAt || lastSyncedAt,
+        pendingOfflineCount: pendingPurchases.length,
+      });
+      setSuccessMessage(
+        `Exported ${exportRows.length} purchase records to Excel (.xlsx)${
+          offlineMode ? ' using locally cached offline data' : ''
+        }.`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Failed to generate Excel workbook');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
 
   const openPurchaseModal = () => {
     setError('');
@@ -183,7 +353,44 @@ export function PurchasesPage() {
         notes: notes || undefined,
       };
 
-      const prodName = products.find((p) => p.id === productId)?.name || 'Product';
+      const prod = products.find((p) => p.id === productId);
+      const prodName = prod?.name || 'Product';
+      if (!navigator.onLine) {
+        if (editingPurchaseId) {
+          setModalError('Editing existing server purchases requires an internet connection.');
+          return;
+        }
+        const supName = suppliers.find((s) => s.id === supplierId)?.name || 'Direct / No Supplier';
+        const cid = clientPurchaseId || uuidv4();
+        await enqueueOfflinePurchase({
+          clientPurchaseId: cid,
+          productId,
+          productName: prodName,
+          categoryName: prod?.category_name || '',
+          supplierId: supplierId || null,
+          supplierName: supName,
+          packetsPurchased: pkt,
+          scoopsPerPacket: rate,
+          purchaseUnit: purchaseUnit.trim() || 'Packet',
+          subtotal: calcSubtotal,
+          vatTreatment,
+          vatRate: vatTreatment === 'EXEMPT' ? 0 : 0.16,
+          vatAmount: calcVat,
+          totalCost: calcTotalCost,
+          purchaseDate: purchaseDate ? new Date(purchaseDate).toISOString() : new Date().toISOString(),
+          notes: notes || undefined,
+          actorName: user?.full_name || 'Staff',
+          createdAt: new Date().toISOString(),
+          syncStatus: 'PENDING',
+        });
+        await refreshPending();
+        setShowPurchaseModal(false);
+        setSuccessMessage(
+          `Saved purchase offline (${pkt} ${purchaseUnit}(s) / ${eqScoops} scoops for ${prodName}). Queued for server sync.`
+        );
+        return;
+      }
+
       if (editingPurchaseId) {
         const res = await apiRequest<{ purchase: any }>(
           `/purchases/product-stock/${editingPurchaseId}`,
@@ -243,10 +450,19 @@ export function PurchasesPage() {
             Record packet purchases with per-product conversion rates into scoops and cost per scoop
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={handleExportExcel}
+            disabled={exportingExcel}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+          >
+            <Download className="h-4 w-4" />
+            {exportingExcel ? 'Exporting...' : 'Download Excel (.xlsx)'}
+          </button>
           <button
             onClick={() => setShowSupplierModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3.5 py-2 text-sm font-medium hover:bg-kilifi-cream-warm"
+            disabled={!isOnline}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3.5 py-2 text-sm font-medium hover:bg-kilifi-cream-warm disabled:opacity-50"
           >
             <Truck className="h-4 w-4" /> Add Supplier
           </button>
@@ -257,6 +473,82 @@ export function PurchasesPage() {
             <Plus className="h-4 w-4" /> Record Stock Purchase
           </button>
         </div>
+      </div>
+
+      {(!isOnline || isCachedView) && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          <strong>OFFLINE DATA:</strong> Showing locally cached purchases
+          {pendingPurchases.length > 0 ? ` + ${pendingPurchases.length} pending sync` : ''}.
+          {cacheUpdatedAt ? ` Last synced: ${new Date(cacheUpdatedAt).toLocaleString()}` : ''}
+        </div>
+      )}
+
+      <div className="rounded-2xl border border-kilifi-cream-border bg-white p-3 shadow-sm flex flex-wrap items-center gap-2 text-xs">
+        {(['ALL', 'DAILY', 'WEEKLY', 'MONTHLY'] as DatePreset[]).map((preset) => (
+          <button
+            key={preset}
+            type="button"
+            onClick={() => applyDatePreset(preset)}
+            className={`rounded-xl px-2.5 py-1.5 font-semibold border transition ${
+              datePreset === preset
+                ? 'bg-kilifi-pink text-white border-kilifi-pink'
+                : 'bg-white text-kilifi-chocolate border-kilifi-cream-border hover:bg-kilifi-cream'
+            }`}
+          >
+            {preset === 'ALL'
+              ? 'All Dates'
+              : preset === 'DAILY'
+              ? 'Daily'
+              : preset === 'WEEKLY'
+              ? 'Weekly'
+              : 'Monthly'}
+          </button>
+        ))}
+        <input
+          type="date"
+          value={filterFrom}
+          onChange={(e) => {
+            setDatePreset('CUSTOM');
+            setFilterFrom(e.target.value);
+          }}
+          className="rounded-xl border border-kilifi-cream-border px-2.5 py-1.5"
+        />
+        <input
+          type="date"
+          value={filterTo}
+          onChange={(e) => {
+            setDatePreset('CUSTOM');
+            setFilterTo(e.target.value);
+          }}
+          className="rounded-xl border border-kilifi-cream-border px-2.5 py-1.5"
+        />
+        <select
+          value={filterSupplierId}
+          onChange={(e) => setFilterSupplierId(e.target.value)}
+          className="rounded-xl border border-kilifi-cream-border px-2.5 py-1.5"
+        >
+          <option value="">All Suppliers</option>
+          {suppliers.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        <select
+          value={filterProductId}
+          onChange={(e) => setFilterProductId(e.target.value)}
+          className="rounded-xl border border-kilifi-cream-border px-2.5 py-1.5"
+        >
+          <option value="">All Products</option>
+          {products.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <span className="ml-auto text-kilifi-chocolate-soft font-semibold">
+          Showing {filteredPurchases.length} record{filteredPurchases.length === 1 ? '' : 's'}
+        </span>
       </div>
 
       {error && (
@@ -295,17 +587,22 @@ export function PurchasesPage() {
                   Loading purchase history...
                 </td>
               </tr>
-            ) : purchases.length === 0 ? (
+            ) : filteredPurchases.length === 0 ? (
               <tr>
                 <td colSpan={11} className="px-4 py-8 text-center text-kilifi-chocolate-soft">
-                  No stock purchases recorded yet.
+                  No stock purchases match the selected filters.
                 </td>
               </tr>
             ) : (
-              purchases.map((p) => (
+              filteredPurchases.map((p) => (
                 <tr key={p.id} className="hover:bg-kilifi-cream-warm/40">
                   <td className="px-4 py-3">
                     <div>{new Date(p.purchase_date).toLocaleDateString()}</div>
+                    {p.is_offline_pending && (
+                      <span className="inline-block mt-0.5 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">
+                        PENDING SYNC
+                      </span>
+                    )}
                     {p.edited_at && (
                       <div className="text-[10px] text-amber-700 font-medium">
                         Edited {new Date(p.edited_at).toLocaleDateString()}
@@ -336,12 +633,14 @@ export function PurchasesPage() {
                   </td>
                   <td className="px-4 py-3">{p.supplier_name || '—'}</td>
                   <td className="px-4 py-3 text-right">
-                    <button
-                      onClick={() => openEditPurchaseModal(p)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-[11px] font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
-                    >
-                      <Pencil className="h-3 w-3" /> Edit
-                    </button>
+                    {!p.is_offline_pending && (
+                      <button
+                        onClick={() => openEditPurchaseModal(p)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-[11px] font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
+                      >
+                        <Pencil className="h-3 w-3" /> Edit
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))

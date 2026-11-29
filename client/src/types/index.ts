@@ -105,6 +105,35 @@ export interface CartItem {
   unitPrice: number;
 }
 
+export interface PendingOfflinePaymentLeg {
+  clientPaymentId: string;
+  method: 'CASH' | 'MPESA' | 'IN_HOUSE';
+  amount: number;
+  amountTendered?: number;
+  transactionReference?: string;
+  mpesaPhone?: string;
+  mpesaMode?: 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+  inHousePerson?: string;
+  inHouseStatus?: 'PAID' | 'UNPAID';
+  inHousePaidMethod?: 'CASH' | 'MPESA';
+}
+
+export interface SplitAllocationInput {
+  clientAllocationId: string;
+  splitMode: 'EQUAL' | 'CUSTOM' | 'ITEM_BASED';
+  customerLabel: string;
+  allocatedAmount: number;
+  assignedItems?: Array<{
+    productId: string;
+    productName?: string;
+    flavourId?: string | null;
+    quantity: number;
+    unitPrice?: number;
+    lineTotal: number;
+  }>;
+  paymentLegIndex?: number;
+}
+
 export interface PendingOfflineSale {
   clientTxId: string;
   receiptNumber: string;
@@ -129,11 +158,59 @@ export interface PendingOfflineSale {
   taxRate: number;
   taxAmount: number;
   totalAmount: number;
-  paymentMethod: 'CASH';
+  paymentMethod: 'CASH' | 'MPESA' | 'IN_HOUSE' | 'SPLIT';
+  payments?: PendingOfflinePaymentLeg[];
+  splitAllocations?: SplitAllocationInput[];
   amountTendered: number;
   changeGiven: number;
   soldAt: string;
+  syncStatus: 'PENDING' | 'CONFLICT' | 'ERROR';
+  retryCount?: number;
+  nextRetryAt?: string;
+  lastError?: string;
+}
+
+export interface PendingOfflinePurchase {
+  clientPurchaseId: string;
+  productId: string;
+  productName: string;
+  categoryName: string;
+  supplierId: string | null;
+  supplierName: string;
+  packetsPurchased: number;
+  scoopsPerPacket: number;
+  purchaseUnit: string;
+  subtotal: number;
+  vatTreatment: 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
+  vatRate: number;
+  vatAmount: number;
+  totalCost: number;
+  purchaseDate: string;
+  notes?: string;
+  actorName: string;
+  createdAt: string;
   syncStatus: 'PENDING' | 'ERROR';
+  retryCount?: number;
+  nextRetryAt?: string;
+  lastError?: string;
+}
+
+export interface PendingOfflineExpenditure {
+  clientExpenseId: string;
+  purchasedByName: string;
+  description: string;
+  category: string;
+  quantity: number;
+  unitOfMeasure: string;
+  unitCost: number;
+  totalCost: number;
+  receiptReference?: string;
+  notes?: string;
+  submittedAt: string;
+  submittedByName: string;
+  syncStatus: 'PENDING' | 'ERROR';
+  retryCount?: number;
+  nextRetryAt?: string;
   lastError?: string;
 }
 
