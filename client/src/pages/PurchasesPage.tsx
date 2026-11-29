@@ -73,7 +73,10 @@ export function PurchasesPage() {
         setPurchases(purRes.purchases);
         setIsCachedView(false);
         setCacheUpdatedAt(new Date().toISOString());
-        await saveDataCache('purchases', { suppliers: supRes.suppliers, purchases: purRes.purchases });
+        void saveDataCache('purchases', {
+          suppliers: supRes.suppliers,
+          purchases: purRes.purchases,
+        }).catch(() => {});
         return;
       }
     } catch {

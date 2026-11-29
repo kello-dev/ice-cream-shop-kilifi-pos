@@ -46,10 +46,10 @@ export function ReportsPage() {
         setInvData(invRes);
         setIsOfflineReport(false);
         setReportCachedAt(new Date().toISOString());
-        await saveDataCache(`reports_${isSupervisor ? 'sup' : 'cash'}`, {
+        void saveDataCache(`reports_${isSupervisor ? 'sup' : 'cash'}`, {
           data: salesRes,
           invData: invRes,
-        });
+        }).catch(() => {});
         return;
       }
     } catch {

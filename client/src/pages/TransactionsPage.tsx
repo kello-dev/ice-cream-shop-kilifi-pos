@@ -75,7 +75,7 @@ export function TransactionsPage() {
       const qs = params.toString();
       const res = await apiRequest<{ records: any[] }>(`/payments/in-house${qs ? `?${qs}` : ''}`);
       setInHouseRecords(res.records);
-      await saveDataCache('in_house', res.records);
+      void saveDataCache('in_house', res.records).catch(() => {});
     } catch {
       const cached = await loadDataCache<any[]>('in_house');
       if (cached) setInHouseRecords(cached.data || []);
@@ -95,7 +95,7 @@ export function TransactionsPage() {
         setSales(salesRes.sales);
         setUnmatched(unmRes.unmatched.filter((u) => u.status === 'UNMATCHED'));
         setIsCachedView(false);
-        await saveDataCache('sales', salesRes.sales);
+        void saveDataCache('sales', salesRes.sales).catch(() => {});
         if (canManagePayments) {
           await loadInHouse();
         }

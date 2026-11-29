@@ -76,7 +76,7 @@ export function ExpendituresPage() {
         setReportData(repRes);
         setIsCachedView(false);
         setCacheUpdatedAt(new Date().toISOString());
-        await saveDataCache('expenditures', listRes.expenditures);
+        void saveDataCache('expenditures', listRes.expenditures).catch(() => {});
         return;
       }
     } catch {

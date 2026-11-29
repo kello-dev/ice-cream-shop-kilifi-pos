@@ -86,9 +86,25 @@ function getIdb() {
           db.createObjectStore('sync_logs', { keyPath: 'id', autoIncrement: true });
         }
       },
+      blocking() {
+        dbPromise?.then((db) => db.close()).catch(() => {});
+        dbPromise = null;
+      },
+      terminated() {
+        dbPromise = null;
+      },
     });
   }
   return dbPromise;
+}
+
+function withIdbTimeout<T>(promise: Promise<T>, ms = 2000): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error('IndexedDB operation timed out')), ms)
+    ),
+  ]);
 }
 
 export async function saveCatalogCache(data: {
@@ -114,20 +130,26 @@ export async function loadCatalogCache() {
 }
 
 export async function saveDataCache(key: string, data: any): Promise<void> {
-  const db = await getIdb();
-  await db.put('data_cache', {
-    key,
-    data,
-    updatedAt: new Date().toISOString(),
-  });
+  const db = await withIdbTimeout(getIdb());
+  await withIdbTimeout(
+    db.put('data_cache', {
+      key,
+      data,
+      updatedAt: new Date().toISOString(),
+    })
+  );
 }
 
 export async function loadDataCache<T = any>(
   key: string
 ): Promise<{ data: T; updatedAt: string } | undefined> {
-  const db = await getIdb();
-  const entry = await db.get('data_cache', key);
-  return entry ? { data: entry.data as T, updatedAt: entry.updatedAt } : undefined;
+  try {
+    const db = await withIdbTimeout(getIdb());
+    const entry = await withIdbTimeout(db.get('data_cache', key));
+    return entry ? { data: entry.data as T, updatedAt: entry.updatedAt } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Pending Sales
