@@ -265,31 +265,34 @@ export function TransactionsPage() {
             />
           </div>
           <button
-            onClick={() =>
-              exportSalesReportWorkbook(
-                [
-                  ...pendingSales.map((p) => ({
-                    receipt_number: p.receiptNumber,
-                    sold_at: p.soldAt,
-                    terminal_id: p.terminalId,
-                    cashier_name: p.cashierName,
-                    subtotal: p.subtotal,
-                    discount_amount: p.discountAmount,
-                    tax_amount: p.taxAmount,
-                    total_amount: p.totalAmount,
-                    status: p.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
-                    payment_method: p.paymentMethod,
-                    sync_status: 'PENDING SYNC',
-                  })),
-                  ...filteredSales,
-                ],
-                {
-                  dateRangeLabel: search ? `Search: ${search}` : 'Recent Transactions',
-                  isOffline: !isOnline || isCachedView,
-                  lastSyncedAt,
-                }
-              )
-            }
+            onClick={() => {
+              const q = search.trim().toLowerCase();
+              const filteredPending = pendingSales
+                .filter(
+                  (p) =>
+                    !q ||
+                    p.receiptNumber.toLowerCase().includes(q) ||
+                    p.cashierName.toLowerCase().includes(q)
+                )
+                .map((p) => ({
+                  receipt_number: p.receiptNumber,
+                  sold_at: p.soldAt,
+                  terminal_id: p.terminalId,
+                  cashier_name: p.cashierName,
+                  subtotal: p.subtotal,
+                  discount_amount: p.discountAmount,
+                  tax_amount: p.taxAmount,
+                  total_amount: p.totalAmount,
+                  status: p.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
+                  payment_method: p.paymentMethod,
+                  sync_status: 'PENDING SYNC',
+                }));
+              exportSalesReportWorkbook([...filteredPending, ...filteredSales], {
+                dateRangeLabel: search ? `Search: ${search}` : 'Recent Transactions',
+                isOffline: !isOnline || isCachedView,
+                lastSyncedAt,
+              });
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-800 hover:bg-emerald-100"
           >
             <Download className="h-4 w-4" /> Excel (.xlsx)

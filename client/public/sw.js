@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kilifi-pos-v7';
+const CACHE_NAME = 'kilifi-pos-v8';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -35,6 +35,8 @@ const APP_SHELL = [
   '/images/products/lemon.svg',
   '/images/products/pineapple.svg',
   '/images/products/medium-milkshake.svg',
+  '/images/products/water-500ml.svg',
+  '/images/products/water-1500ml.svg',
 ];
 
 self.addEventListener('install', (event) => {

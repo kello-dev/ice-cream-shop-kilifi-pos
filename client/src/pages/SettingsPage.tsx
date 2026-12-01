@@ -1,9 +1,62 @@
 import { useEffect, useState } from 'react';
-import { Mail, Save } from 'lucide-react';
+import { AlertTriangle, Mail, Save, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { getSyncLogs } from '../db/indexedDb';
+
+type ClearCategory =
+  | 'SALES'
+  | 'PURCHASES'
+  | 'EXPENDITURES'
+  | 'IN_HOUSE'
+  | 'SHIFTS'
+  | 'OPEN_ORDERS'
+  | 'ALL';
+
+const CLEAR_OPTIONS: Array<{
+  id: Exclude<ClearCategory, 'ALL'>;
+  buttonLabel: string;
+  title: string;
+  description: string;
+}> = [
+  {
+    id: 'SALES',
+    buttonLabel: 'CLEAR SALES & TRANSACTIONS',
+    title: 'Sales & Transactions',
+    description: 'Clears sales records, associated payments, split-payment allocations, and related transactional records. Current physical stock is preserved.',
+  },
+  {
+    id: 'PURCHASES',
+    buttonLabel: 'CLEAR PURCHASE HISTORY',
+    title: 'Purchase History',
+    description: 'Snapshots current physical stock as opening stock first, then clears purchase history and purchase records without losing inventory.',
+  },
+  {
+    id: 'EXPENDITURES',
+    buttonLabel: 'CLEAR DAILY EXPENDITURES',
+    title: 'Daily Expenditures',
+    description: 'Clears daily expenditure records and their approval statuses.',
+  },
+  {
+    id: 'IN_HOUSE',
+    buttonLabel: 'CLEAR IN-HOUSE RECORDS',
+    title: 'In-House Records',
+    description: 'Clears in-house consumption records, settlements, and outstanding in-house balances.',
+  },
+  {
+    id: 'SHIFTS',
+    buttonLabel: 'CLEAR SHIFT RECORDS',
+    title: 'Shift Records',
+    description: 'Clears shift history and related cash movement records.',
+  },
+  {
+    id: 'OPEN_ORDERS',
+    buttonLabel: 'CLEAR OPEN ORDERS',
+    title: 'Open Orders',
+    description: 'Clears held orders, unfinished orders, and temporary allocations.',
+  },
+];
 
 export function SettingsPage() {
   const { user } = useAuth();
@@ -22,10 +75,75 @@ export function SettingsPage() {
   const [emailMsg, setEmailMsg] = useState('');
   const [emailErr, setEmailErr] = useState('');
   const [syncLogs, setSyncLogs] = useState<any[]>([]);
+  const [dataCounts, setDataCounts] = useState<Record<string, number>>({});
+  const [clearingAllowed, setClearingAllowed] = useState(true);
+  const [backupStorageMode, setBackupStorageMode] = useState<string>('LOCAL_DEV');
+  const [pendingClear, setPendingClear] = useState<ClearCategory | null>(null);
+  const [clearPassword, setClearPassword] = useState('');
+  const [clearConfirmed, setClearConfirmed] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearResult, setClearResult] = useState('');
+  const [clearError, setClearError] = useState('');
+
+  const loadDataSummary = async () => {
+    if (user?.role !== 'ADMIN') return;
+    try {
+      const res = await apiRequest<{
+        counts: Record<string, number>;
+        clearingAllowed?: boolean;
+        backupStorageMode?: string;
+      }>('/data-management/summary');
+      setDataCounts(res.counts || {});
+      setClearingAllowed(res.clearingAllowed !== false);
+      setBackupStorageMode(res.backupStorageMode || 'LOCAL_DEV');
+    } catch {
+      // Ignore when offline
+    }
+  };
 
   useEffect(() => {
     getSyncLogs().then(setSyncLogs);
-  }, []);
+    loadDataSummary();
+  }, [user?.role]);
+
+  const handleConfirmClear = async () => {
+    if (!pendingClear || clearing) return;
+    setClearError('');
+    setClearResult('');
+    setClearing(true);
+    try {
+      const res = await apiRequest<{
+        success: boolean;
+        category: string;
+        deletedCounts: Record<string, number>;
+        openingSnapshotsRecorded: number;
+        backupFile: string;
+      }>('/data-management/clear', {
+        method: 'POST',
+        body: JSON.stringify({
+          category: pendingClear,
+          password: clearPassword,
+          confirmed: clearConfirmed,
+        }),
+      });
+      const totalDeleted = Object.values(res.deletedCounts || {}).reduce((s, n) => s + Number(n || 0), 0);
+      setClearResult(
+        `Cleared ${res.category} (${totalDeleted} records removed). Verified backup created: ${res.backupFile}` +
+          (res.openingSnapshotsRecorded > 0
+            ? ` • ${res.openingSnapshotsRecorded} opening stock snapshots recorded.`
+            : '')
+      );
+      setPendingClear(null);
+      setClearPassword('');
+      setClearConfirmed(false);
+      await loadDataSummary();
+      await refreshCatalog();
+    } catch (err: any) {
+      setClearError(err?.message || 'Failed to clear operational records');
+    } finally {
+      setClearing(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -244,6 +362,181 @@ export function SettingsPage() {
             >
               <Mail className="h-4 w-4" /> {emailSaving ? 'Sending...' : 'Register & Verify Email'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {user?.role === 'ADMIN' && (
+        <div className="rounded-2xl border border-red-200 bg-white p-6 shadow-sm space-y-4 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-xl font-bold text-kilifi-chocolate flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5 text-red-600" />
+                Data Management (Admin Only)
+              </h2>
+              <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+                Selectively clear operational history with automatic verified backups, opening-stock preservation, and password re-authentication.
+              </p>
+            </div>
+          </div>
+
+          {!clearingAllowed && (
+            <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900">
+              <strong>Durable Backup Required ({backupStorageMode}):</strong> Destructive clearing is blocked in production because local container storage is ephemeral. Configure a persistent disk via <code>BACKUP_DIR</code> before clearing operational records.
+            </div>
+          )}
+          {clearResult && (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800">
+              {clearResult}
+            </div>
+          )}
+          {clearError && !pendingClear && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+              {clearError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {CLEAR_OPTIONS.map((opt) => (
+              <div
+                key={opt.id}
+                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-3 flex flex-col justify-between gap-3"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-kilifi-chocolate">{opt.title}</span>
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-kilifi-chocolate border border-kilifi-cream-border">
+                      {dataCounts[opt.id] ?? 0} records
+                    </span>
+                  </div>
+                  <p className="text-xs text-kilifi-chocolate-soft mt-1">{opt.description}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!clearingAllowed}
+                  onClick={() => {
+                    setClearError('');
+                    setClearPassword('');
+                    setClearConfirmed(false);
+                    setPendingClear(opt.id);
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 transition disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {opt.buttonLabel}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="border-t border-red-200 pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-kilifi-chocolate-soft">
+              <strong className="text-red-700">Master Operation:</strong> Clears all 6 operational categories above while preserving users, menu, water products, prices, images, official logo, suppliers, current stock, settings, and security audit logs.
+            </div>
+            <button
+              type="button"
+              disabled={!clearingAllowed}
+              onClick={() => {
+                setClearError('');
+                setClearPassword('');
+                setClearConfirmed(false);
+                setPendingClear('ALL');
+              }}
+              className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-red-700 shadow-sm transition disabled:opacity-40"
+            >
+              <AlertTriangle className="h-4 w-4" />
+              CLEAR ALL OPERATIONAL HISTORY
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingClear && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-2 text-red-700">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <h3 className="font-display text-lg font-bold">
+                Confirm:{' '}
+                {pendingClear === 'ALL'
+                  ? 'CLEAR ALL OPERATIONAL HISTORY'
+                  : CLEAR_OPTIONS.find((o) => o.id === pendingClear)?.buttonLabel}
+              </h3>
+            </div>
+
+            <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-900 space-y-1">
+              <div className="font-bold">Affected Categories &amp; Estimated Records:</div>
+              {pendingClear === 'ALL' ? (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {CLEAR_OPTIONS.map((o) => (
+                    <li key={o.id}>
+                      {o.title}: <strong>{dataCounts[o.id] ?? 0}</strong> records
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div>
+                  {CLEAR_OPTIONS.find((o) => o.id === pendingClear)?.title}:{' '}
+                  <strong>{dataCounts[pendingClear] ?? 0}</strong> primary records (plus dependent rows).
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 space-y-1">
+              <div className="font-bold">Always Preserved:</div>
+              <p>
+                User accounts, menu &amp; water products, categories, flavours, prices, images, official shop logo, suppliers, current physical stock quantities (with opening-stock snapshot), settings, migrations, and security audit logs. A verified backup is created before execution.
+              </p>
+            </div>
+
+            {clearError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {clearError}
+              </div>
+            )}
+
+            <div className="space-y-2 text-xs">
+              <label className="block font-semibold text-kilifi-chocolate">
+                Administrator Password (Required)
+              </label>
+              <input
+                type="password"
+                value={clearPassword}
+                onChange={(e) => setClearPassword(e.target.value)}
+                placeholder="Enter your admin password"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+              />
+              <label className="flex items-start gap-2 pt-1 font-semibold text-kilifi-chocolate">
+                <input
+                  type="checkbox"
+                  checked={clearConfirmed}
+                  onChange={(e) => setClearConfirmed(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  I understand this clears the selected operational records after creating a verified backup.
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={() => setPendingClear(null)}
+                className="rounded-xl border border-kilifi-cream-border px-4 py-2 text-xs font-semibold hover:bg-kilifi-cream"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearing || !clearPassword || !clearConfirmed}
+                onClick={handleConfirmClear}
+                className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {clearing ? 'Backing Up & Clearing...' : 'Confirm & Clear'}
+              </button>
+            </div>
           </div>
         </div>
       )}

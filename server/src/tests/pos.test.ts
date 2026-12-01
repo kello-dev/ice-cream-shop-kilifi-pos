@@ -80,7 +80,7 @@ describe('Ice Cream Shop Kilifi POS API', () => {
       .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(catRes.status).toBe(200);
-    expect(catRes.body.categories).toHaveLength(5);
+    expect(catRes.body.categories).toHaveLength(6);
     expect(catRes.body.flavours).toHaveLength(23);
 
     const vanilla = catRes.body.products.find(

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 180">
+  <defs>
+    <linearGradient id="bg500" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E0F7FA"/>
+      <stop offset="100%" stop-color="#B2EBF2"/>
+    </linearGradient>
+    <linearGradient id="bottle500" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E1F5FE"/>
+      <stop offset="100%" stop-color="#4FC3F7"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="180" rx="16" fill="url(#bg500)"/>
+  <rect x="106" y="22" width="28" height="12" rx="3" fill="#0288D1"/>
+  <path d="M108 34 L132 34 L138 54 L138 144 C138 152 132 156 120 156 C108 156 102 152 102 144 L102 54 Z" fill="url(#bottle500)" stroke="#0277BD" stroke-width="3"/>
+  <rect x="102" y="76" width="36" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+  <text x="120" y="94" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="bold" fill="#01579B">WATER</text>
+  <text x="120" y="109" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#0288D1">500 ml</text>
+</svg>

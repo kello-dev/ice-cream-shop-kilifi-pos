@@ -287,6 +287,23 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
         [req.user!.id, parsed.data.reason, saleId]
       );
       await tx.query(`UPDATE payments SET status = 'REFUNDED' WHERE sale_id = $1`, [saleId]);
+      const saleItemsRes = await tx.query<{
+        product_id: string;
+        flavour_id: string | null;
+        quantity: number;
+      }>(`SELECT product_id, flavour_id, quantity FROM sale_items WHERE sale_id = $1`, [saleId]);
+      for (const item of saleItemsRes.rows) {
+        await tx.query(
+          `UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2`,
+          [item.quantity, item.product_id]
+        );
+        if (item.flavour_id) {
+          await tx.query(
+            `UPDATE flavours SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2`,
+            [item.quantity, item.flavour_id]
+          );
+        }
+      }
       await reverseRecipeIngredientsForSale(
         saleId,
         parsed.data.reason,

@@ -1,9 +1,12 @@
-import { useState } from 'react';
-import { Edit2, Plus } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Edit2, IceCream, ImagePlus, Plus, RotateCcw } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { Product } from '../types';
+
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
+const MAX_IMAGE_BYTES = 1400 * 1024; // ~1.4MB raw -> safely under 2MB JSON/base64 limit
 
 export function CatalogPage() {
   const { user } = useAuth();
@@ -14,6 +17,10 @@ export function CatalogPage() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [imageUrl, setImageUrl] = useState('');
+  const [imageChanged, setImageChanged] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const editFileInputRef = useRef<HTMLInputElement | null>(null);
+  const createFileInputRef = useRef<HTMLInputElement | null>(null);
   const [basePrice, setBasePrice] = useState('');
   const [toppingsPrice, setToppingsPrice] = useState('');
   const [stockUnits, setStockUnits] = useState('');
@@ -26,12 +33,76 @@ export function CatalogPage() {
 
   const canEditPrices = user?.role === 'ADMIN' || Boolean(user?.can_manage_products);
 
+  const handleImageFileSelect = async (file: File | undefined, isEditModal: boolean) => {
+    if (!file) return;
+    setError('');
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setError('Invalid image format. Please choose a PNG, JPG, WEBP, or SVG image.');
+      return;
+    }
+    if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
+      setError('Image must be non-empty and under 1.4 MB.');
+      return;
+    }
+
+    try {
+      if (file.type === 'image/svg+xml') {
+        const text = await file.text();
+        if (
+          !/<svg[\s>]/i.test(text) ||
+          /<script\b|<foreignObject\b|<iframe\b|<object\b|<embed\b|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|\bon[a-z]+\s*=/i.test(
+            text
+          )
+        ) {
+          setError('SVG file contains unsafe or invalid content.');
+          return;
+        }
+      } else {
+        const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+        const isPng =
+          header.length >= 8 &&
+          header[0] === 0x89 &&
+          header[1] === 0x50 &&
+          header[2] === 0x4e &&
+          header[3] === 0x47;
+        const isJpeg = header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+        const isWebp =
+          header.length >= 12 &&
+          String.fromCharCode(...header.slice(0, 4)) === 'RIFF' &&
+          String.fromCharCode(...header.slice(8, 12)) === 'WEBP';
+        if (!isPng && !isJpeg && !isWebp) {
+          setError('File content does not match a valid PNG, JPG, or WEBP image.');
+          return;
+        }
+      }
+    } catch {
+      setError('Failed to inspect selected image file.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onerror = () => {
+      setError('Failed to read the selected image file. Please try another image.');
+    };
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result.startsWith('data:image/')) {
+        setError('Invalid image data. Please select a valid image file.');
+        return;
+      }
+      setImageUrl(result);
+      if (isEditModal) setImageChanged(true);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const openEdit = (p: Product) => {
     setError('');
     setEditing(p);
     setName(p.name);
     setDescription(p.description || '');
     setImageUrl(p.image_url || '');
+    setImageChanged(false);
     setBasePrice(String(p.base_price));
     setToppingsPrice(p.toppings_price !== null ? String(p.toppings_price) : '');
     setStockUnits(String(p.stock_units));
@@ -42,8 +113,9 @@ export function CatalogPage() {
   };
 
   const handleSaveEdit = async () => {
-    if (!editing) return;
+    if (!editing || saving) return;
     setError('');
+    setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         stock_units: Number(stockUnits),
@@ -51,7 +123,9 @@ export function CatalogPage() {
       if (canEditPrices) {
         payload.name = name;
         payload.description = description || null;
-        payload.image_url = imageUrl || null;
+        if (imageChanged) {
+          payload.image_url = imageUrl || null;
+        }
         payload.base_price = Number(basePrice);
         payload.toppings_price = toppingsPrice ? Number(toppingsPrice) : null;
         payload.purchase_unit = purchaseUnit;
@@ -64,9 +138,12 @@ export function CatalogPage() {
         body: JSON.stringify(payload),
       });
       setEditing(null);
+      setImageChanged(false);
       await refreshCatalog();
     } catch (err: any) {
       setError(err?.message || 'Failed to update product');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -149,10 +226,36 @@ export function CatalogPage() {
                   {p.category_name}
                 </td>
                 <td className="px-4 py-3 font-medium">
-                  <div>{p.name}</div>
-                  <div className="text-[11px] text-kilifi-chocolate-soft">
-                    1 {p.purchase_unit || 'Packet'} = {p.scoops_per_packet || 1}{' '}
-                    {p.consumption_unit || 'Scoop'}(s)
+                  <div className="flex items-center gap-3">
+                    {p.image_url ? (
+                      <img
+                        src={p.image_url}
+                        alt={p.name}
+                        className="h-10 w-12 rounded-lg object-cover border border-kilifi-cream-border bg-kilifi-cream shrink-0"
+                      />
+                    ) : (
+                      <div className="flex h-10 w-12 items-center justify-center rounded-lg border border-kilifi-cream-border bg-kilifi-cream text-kilifi-pink/60 shrink-0">
+                        <IceCream className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div>
+                      <div>
+                        {p.name}
+                        {p.description ? (
+                          <span className="ml-1.5 text-xs font-normal text-kilifi-chocolate-soft">
+                            ({p.description})
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-kilifi-chocolate-soft">
+                        {(p.purchase_unit || 'Packet') === (p.consumption_unit || 'Scoop') &&
+                        Number(p.scoops_per_packet || 1) === 1
+                          ? `Unit: ${p.consumption_unit || 'Unit'} (1:1 stock)`
+                          : `1 ${p.purchase_unit || 'Packet'} = ${p.scoops_per_packet || 1} ${
+                              p.consumption_unit || 'Scoop'
+                            }(s)`}
+                      </div>
+                    </div>
                   </div>
                 </td>
                 <td className="px-4 py-3">KSh {p.base_price.toLocaleString()}</td>
@@ -194,18 +297,81 @@ export function CatalogPage() {
       {/* Edit Modal */}
       {editing && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl space-y-4">
             <h3 className="font-bold text-lg">Edit {editing.name}</h3>
             {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700">{error}</div>}
             <div className="space-y-3 text-sm">
               {canEditPrices && (
                 <>
+                  <div className="rounded-2xl border border-kilifi-cream-border bg-kilifi-cream/40 p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-kilifi-chocolate">
+                        {imageChanged ? 'New Image Preview' : 'Current Product Image'}
+                      </span>
+                      {imageChanged && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setImageUrl(editing.image_url || '');
+                            setImageChanged(false);
+                            setError('');
+                            if (editFileInputRef.current) editFileInputRef.current.value = '';
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 hover:underline"
+                        >
+                          <RotateCcw className="h-3 w-3" /> Cancel Image Change
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      {imageUrl ? (
+                        <img
+                          src={imageUrl}
+                          alt={name || editing.name}
+                          className="h-20 w-24 rounded-xl object-cover border border-kilifi-cream-border bg-white shrink-0"
+                        />
+                      ) : (
+                        <div className="flex h-20 w-24 items-center justify-center rounded-xl border border-kilifi-cream-border bg-white text-kilifi-pink/60 shrink-0">
+                          <IceCream className="h-7 w-7" />
+                        </div>
+                      )}
+                      <div className="space-y-1.5">
+                        <input
+                          ref={editFileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                          className="hidden"
+                          onChange={(e) => handleImageFileSelect(e.target.files?.[0], true)}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => editFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-pink bg-white px-3 py-1.5 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink-light transition"
+                        >
+                          <ImagePlus className="h-3.5 w-3.5" />
+                          {imageUrl ? 'Replace Image' : 'Change Image'}
+                        </button>
+                        <p className="text-[11px] text-kilifi-chocolate-soft">
+                          PNG, JPG, WEBP or SVG (max 1.4 MB)
+                        </p>
+                      </div>
+                    </div>
+                  </div>
                   <div>
                     <label className="block text-xs font-semibold mb-1">Product Name</label>
                     <input
                       type="text"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
+                      className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Description / Size (Optional)</label>
+                    <input
+                      type="text"
+                      value={description}
+                      onChange={(e) => setDescription(e.target.value)}
                       className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
                     />
                   </div>
@@ -233,7 +399,9 @@ export function CatalogPage() {
                 </>
               )}
               <div>
-                <label className="block text-xs font-semibold mb-1">Stock Units (Scoops)</label>
+                <label className="block text-xs font-semibold mb-1">
+                  Stock Units ({consumptionUnit || 'Scoops'})
+                </label>
                 <input
                   type="number"
                   value={stockUnits}
@@ -285,14 +453,19 @@ export function CatalogPage() {
               )}
             </div>
             <div className="flex justify-end gap-2">
-              <button onClick={() => setEditing(null)} className="px-4 py-2 text-sm text-kilifi-chocolate-soft">
+              <button
+                onClick={() => setEditing(null)}
+                disabled={saving}
+                className="px-4 py-2 text-sm text-kilifi-chocolate-soft disabled:opacity-50"
+              >
                 Cancel
               </button>
               <button
                 onClick={handleSaveEdit}
-                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
+                disabled={saving}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
               >
-                Save Changes
+                {saving ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </div>
@@ -339,17 +512,19 @@ export function CatalogPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold mb-1">Image Upload / URL (Optional)</label>
+                <label className="block text-xs font-semibold mb-1">Product Image (Optional)</label>
+                {imageUrl && (
+                  <img
+                    src={imageUrl}
+                    alt="New product preview"
+                    className="mb-2 h-16 w-20 rounded-xl object-cover border border-kilifi-cream-border"
+                  />
+                )}
                 <input
+                  ref={createFileInputRef}
                   type="file"
-                  accept="image/*"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const reader = new FileReader();
-                    reader.onload = () => setImageUrl(String(reader.result || ''));
-                    reader.readAsDataURL(file);
-                  }}
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  onChange={(e) => handleImageFileSelect(e.target.files?.[0], false)}
                   className="w-full text-xs"
                 />
               </div>

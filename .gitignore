@@ -11,6 +11,7 @@ secrets/
 # Local database and persistent development data
 server/.pglite-data/
 server/data/
+server/backups/
 /backups/
 *.sqlite
 *.sqlite3

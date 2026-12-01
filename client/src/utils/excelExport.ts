@@ -737,3 +737,127 @@ export async function exportInHouseWorkbook(
     `kilifi-pos-in-house-${new Date().toISOString().slice(0, 10)}.xlsx`
   );
 }
+
+export function buildStockReportSheets(
+  stockRows: any[],
+  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null }
+): Sheet<Blob>[] {
+  const generatedAt = new Date();
+  const statusSource = meta.isOffline ? 'OFFLINE DATA (Locally cached + pending)' : 'ONLINE (Live Server)';
+  const infoRows: ReportInfoItem[] = [
+    { label: 'Report Period', value: meta.dateRangeLabel },
+    { label: 'Generated At', value: generatedAt },
+    { label: 'Status / Source', value: statusSource },
+    {
+      label: 'Last Synchronised',
+      value: meta.lastSyncedAt ? new Date(meta.lastSyncedAt) : 'Not yet synced',
+    },
+  ];
+
+  const headers: Row = [
+    headerCell('Product'),
+    headerCell('Category'),
+    headerCell('Unit'),
+    headerCell('Opening Stock'),
+    headerCell('Purchased Qty'),
+    headerCell('Sold Qty'),
+    headerCell('Adjustments'),
+    headerCell('Closing / Remaining Stock'),
+    headerCell('Stock Status'),
+  ];
+
+  const unitTotals = new Map<string, { opening: number; purchased: number; sold: number; adjustments: number; closing: number }>();
+
+  const rows: Row[] = stockRows.map((r) => {
+    const unit = String(r.unit || r.consumption_unit || 'Scoop');
+    const opening = Number(r.opening_stock || 0);
+    const purchased = Number(r.purchased_qty || 0);
+    const sold = Number(r.sold_qty || 0);
+    const adjustments = Number(r.adjustments || 0);
+    const closing = Number(r.closing_stock ?? r.current_stock ?? 0);
+
+    const prev = unitTotals.get(unit) || { opening: 0, purchased: 0, sold: 0, adjustments: 0, closing: 0 };
+    unitTotals.set(unit, {
+      opening: prev.opening + opening,
+      purchased: prev.purchased + purchased,
+      sold: prev.sold + sold,
+      adjustments: prev.adjustments + adjustments,
+      closing: prev.closing + closing,
+    });
+
+    return [
+      textCell(r.product_name || ''),
+      textCell(r.category_name || ''),
+      textCell(unit),
+      numCell(opening),
+      numCell(purchased),
+      numCell(sold),
+      numCell(adjustments),
+      numCell(closing, true),
+      textCell(closing > 0 ? 'IN STOCK' : 'OUT OF STOCK'),
+    ];
+  });
+
+  const summaryBody: SheetData = [
+    [
+      headerCell('Stock Unit'),
+      headerCell('Opening Stock'),
+      headerCell('Purchased Qty'),
+      headerCell('Sold Qty'),
+      headerCell('Adjustments'),
+      headerCell('Closing / Remaining Stock'),
+    ],
+    ...Array.from(unitTotals.entries()).map(([unit, t]) => [
+      textCell(unit, true),
+      numCell(t.opening),
+      numCell(t.purchased),
+      numCell(t.sold),
+      numCell(t.adjustments),
+      numCell(t.closing, true),
+    ]),
+  ];
+
+  return [
+    buildBrandedSheet({
+      sheet: 'Stock & Inventory',
+      reportTitle: 'STOCK & INVENTORY BALANCE REPORT',
+      infoRows,
+      bodyRows: [headers, ...rows],
+      columns: [
+        { width: 26 },
+        { width: 22 },
+        { width: 12 },
+        { width: 16 },
+        { width: 16 },
+        { width: 14 },
+        { width: 14 },
+        { width: 24 },
+        { width: 16 },
+      ],
+    }),
+    buildBrandedSheet({
+      sheet: 'Stock Summary by Unit',
+      reportTitle: 'STOCK SUMMARY BY UNIT',
+      infoRows,
+      bodyRows: summaryBody,
+      columns: [
+        { width: 18 },
+        { width: 16 },
+        { width: 16 },
+        { width: 14 },
+        { width: 14 },
+        { width: 24 },
+      ],
+    }),
+  ];
+}
+
+export async function exportStockReportWorkbook(
+  stockRows: any[],
+  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null }
+): Promise<void> {
+  await downloadXlsx(
+    buildStockReportSheets(stockRows, meta),
+    `kilifi-pos-stock-${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}

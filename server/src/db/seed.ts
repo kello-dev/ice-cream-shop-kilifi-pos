@@ -109,6 +109,13 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
         requiresFlavour: true,
         sortOrder: 5,
       },
+      {
+        name: 'Beverages & Water',
+        description: 'Chilled bottled water – unit-based bottle stock',
+        hasToppings: false,
+        requiresFlavour: false,
+        sortOrder: 6,
+      },
     ];
 
     const categoryIds: Record<string, string> = {};
@@ -220,6 +227,34 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
          image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
       [categoryIds['Milkshakes'], PRODUCT_IMAGES['Milkshakes:Medium Milkshake']]
     );
+
+    const waterProducts = [
+      {
+        name: 'Water 500ml',
+        description: '500 ml',
+        price: 50,
+        image: '/images/products/water-500ml.svg',
+      },
+      {
+        name: 'Water 1.5L',
+        description: '1.5 litres',
+        price: 100,
+        image: '/images/products/water-1500ml.svg',
+      },
+    ];
+    for (const w of waterProducts) {
+      await tx.query(
+        `INSERT INTO products (
+           category_id, flavour_id, name, description, base_price, toppings_price,
+           image_url, purchase_unit, consumption_unit, scoops_per_packet
+         )
+         VALUES ($1, NULL, $2, $3, $4, NULL, $5, 'Bottle', 'Bottle', 1)
+         ON CONFLICT (category_id, name) DO UPDATE SET
+           description = COALESCE(NULLIF(TRIM(products.description), ''), EXCLUDED.description),
+           image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
+        [categoryIds['Beverages & Water'], w.name, w.description, w.price, w.image]
+      );
+    }
   });
 }
 

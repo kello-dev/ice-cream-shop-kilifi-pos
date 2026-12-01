@@ -8,6 +8,7 @@ import {
   exportExpendituresWorkbook,
   exportInHouseWorkbook,
   exportSalesReportWorkbook,
+  exportStockReportWorkbook,
 } from '../utils/excelExport';
 
 export function ReportsPage() {
@@ -151,11 +152,23 @@ export function ReportsPage() {
     URL.revokeObjectURL(url);
   };
 
+  const matchesDateRange = (isoDate: string | undefined | null) => {
+    if (!isoDate) return true;
+    const t = new Date(isoDate).getTime();
+    if (Number.isNaN(t)) return true;
+    if (from && t < new Date(`${from}T00:00:00`).getTime()) return false;
+    if (to && t > new Date(`${to}T23:59:59.999`).getTime()) return false;
+    return true;
+  };
+
   const handleExportSalesExcel = async () => {
     let salesRows: any[] = [];
     if (navigator.onLine) {
       try {
-        const res = await apiRequest<{ sales: any[] }>('/sales?limit=500');
+        const params = new URLSearchParams({ limit: '500' });
+        if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+        if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+        const res = await apiRequest<{ sales: any[] }>(`/sales?${params.toString()}`);
         salesRows = res.sales || [];
       } catch {
         // fallback below
@@ -163,26 +176,28 @@ export function ReportsPage() {
     }
     if (salesRows.length === 0) {
       const cached = await loadDataCache<any[]>('sales');
-      salesRows = cached?.data || [];
+      salesRows = (cached?.data || []).filter((s) => matchesDateRange(s.sold_at || s.created_at));
     }
     const merged = [
-      ...pendingSales.map((s) => ({
-        receipt_number: s.receiptNumber,
-        sold_at: s.soldAt,
-        terminal_id: s.terminalId,
-        cashier_name: s.cashierName,
-        subtotal: s.subtotal,
-        discount_amount: s.discountAmount,
-        tax_amount: s.taxAmount,
-        total_amount: s.totalAmount,
-        status: s.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
-        payment_method: s.paymentMethod,
-        sync_status: 'PENDING SYNC',
-      })),
+      ...pendingSales
+        .filter((s) => matchesDateRange(s.soldAt))
+        .map((s) => ({
+          receipt_number: s.receiptNumber,
+          sold_at: s.soldAt,
+          terminal_id: s.terminalId,
+          cashier_name: s.cashierName,
+          subtotal: s.subtotal,
+          discount_amount: s.discountAmount,
+          tax_amount: s.taxAmount,
+          total_amount: s.totalAmount,
+          status: s.paymentMethod === 'MPESA' ? 'PENDING_PAYMENT' : 'COMPLETED',
+          payment_method: s.paymentMethod,
+          sync_status: 'PENDING SYNC',
+        })),
       ...salesRows,
     ];
     await exportSalesReportWorkbook(merged, {
-      dateRangeLabel: `${from || 'Start'} to ${to || 'Today'}`,
+      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
       isOffline: !isOnline || isOfflineReport,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
     });
@@ -192,7 +207,11 @@ export function ReportsPage() {
     let expRows: any[] = [];
     if (navigator.onLine) {
       try {
-        const res = await apiRequest<{ expenditures: any[] }>('/expenditures');
+        const params = new URLSearchParams();
+        if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
+        if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+        const qs = params.toString();
+        const res = await apiRequest<{ expenditures: any[] }>(`/expenditures${qs ? `?${qs}` : ''}`);
         expRows = res.expenditures || [];
       } catch {
         // fallback below
@@ -200,25 +219,27 @@ export function ReportsPage() {
     }
     if (expRows.length === 0) {
       const cached = await loadDataCache<any[]>('expenditures');
-      expRows = cached?.data || [];
+      expRows = (cached?.data || []).filter((e) => matchesDateRange(e.submitted_at));
     }
     const merged = [
-      ...pendingExpenditures.map((e) => ({
-        submitted_at: e.submittedAt,
-        category: e.category,
-        description: e.description,
-        quantity: e.quantity,
-        unit_of_measure: e.unitOfMeasure,
-        unit_cost: e.unitCost,
-        total_cost: e.totalCost,
-        purchased_by_name: e.purchasedByName,
-        receipt_reference: e.receiptReference,
-        is_offline_pending: true,
-      })),
+      ...pendingExpenditures
+        .filter((e) => matchesDateRange(e.submittedAt))
+        .map((e) => ({
+          submitted_at: e.submittedAt,
+          category: e.category,
+          description: e.description,
+          quantity: e.quantity,
+          unit_of_measure: e.unitOfMeasure,
+          unit_cost: e.unitCost,
+          total_cost: e.totalCost,
+          purchased_by_name: e.purchasedByName,
+          receipt_reference: e.receiptReference,
+          is_offline_pending: true,
+        })),
       ...expRows,
     ];
     await exportExpendituresWorkbook(merged, {
-      dateRangeLabel: `${from || 'Start'} to ${to || 'Today'}`,
+      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
       isOffline: !isOnline || isOfflineReport,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
     });
@@ -229,17 +250,47 @@ export function ReportsPage() {
     if (navigator.onLine) {
       try {
         const res = await apiRequest<{ records: any[] }>('/payments/in-house');
-        inHouseRows = res.records || [];
+        inHouseRows = (res.records || []).filter((r) => matchesDateRange(r.sold_at || r.created_at));
       } catch {
         // fallback below
       }
     }
     if (inHouseRows.length === 0) {
       const cached = await loadDataCache<any[]>('in_house');
-      inHouseRows = cached?.data || [];
+      inHouseRows = (cached?.data || []).filter((r) => matchesDateRange(r.sold_at || r.created_at));
     }
     await exportInHouseWorkbook(inHouseRows, {
       isOffline: !isOnline || isOfflineReport,
+      lastSyncedAt: reportCachedAt || lastSyncedAt,
+    });
+  };
+
+  const handleExportStockExcel = async () => {
+    const baseRows: any[] = data?.stockBalance || [];
+    const offlineSoldByProduct = new Map<string, number>();
+    for (const s of pendingSales) {
+      if (!matchesDateRange(s.soldAt)) continue;
+      for (const it of s.items) {
+        offlineSoldByProduct.set(
+          it.productId,
+          (offlineSoldByProduct.get(it.productId) || 0) + Number(it.quantity || 0)
+        );
+      }
+    }
+    const rows = baseRows.map((r) => {
+      const extraSold = offlineSoldByProduct.get(r.product_id) || 0;
+      const soldQty = Number(r.sold_qty || 0) + extraSold;
+      const closingStock = Math.max(0, Number(r.closing_stock || 0) - extraSold);
+      return {
+        ...r,
+        sold_qty: soldQty,
+        closing_stock: closingStock,
+        status: closingStock > 0 ? 'IN STOCK' : 'OUT OF STOCK',
+      };
+    });
+    await exportStockReportWorkbook(rows, {
+      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
+      isOffline: !isOnline || isOfflineReport || pendingSales.length > 0,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
     });
   };
@@ -329,6 +380,12 @@ export function ReportsPage() {
                 className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
               >
                 <Download className="h-3.5 w-3.5" /> In-House Excel
+              </button>
+              <button
+                onClick={handleExportStockExcel}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <Download className="h-3.5 w-3.5" /> Stock Excel
               </button>
             </>
           )}

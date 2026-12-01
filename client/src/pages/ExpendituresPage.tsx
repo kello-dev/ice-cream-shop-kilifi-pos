@@ -101,24 +101,41 @@ export function ExpendituresPage() {
   }, [isOnline]);
 
   const displayedExpenditures = useMemo(() => {
-    const offlineRows = pendingExpenditures.map((e) => ({
-      id: e.clientExpenseId,
-      purchased_by_name: e.purchasedByName,
-      description: e.description,
-      category: e.category,
-      quantity: e.quantity,
-      unit_of_measure: e.unitOfMeasure,
-      unit_cost: e.unitCost,
-      total_cost: e.totalCost,
-      receipt_reference: e.receiptReference,
-      notes: e.notes,
-      status: 'PENDING_APPROVAL',
-      submitted_at: e.submittedAt,
-      submitted_by_name: e.submittedByName,
-      is_offline_pending: true,
-    }));
+    const fromMs = from ? new Date(`${from}T00:00:00`).getTime() : null;
+    const toMs = to ? new Date(`${to}T23:59:59.999`).getTime() : null;
+    const offlineRows = pendingExpenditures
+      .filter((e) => {
+        if (statusFilter !== 'ALL' && statusFilter !== 'PENDING_APPROVAL') return false;
+        if (categoryFilter && e.category.toLowerCase() !== categoryFilter.toLowerCase()) return false;
+        if (
+          personFilter.trim() &&
+          !e.purchasedByName.toLowerCase().includes(personFilter.trim().toLowerCase())
+        ) {
+          return false;
+        }
+        const t = new Date(e.submittedAt).getTime();
+        if (fromMs !== null && t < fromMs) return false;
+        if (toMs !== null && t > toMs) return false;
+        return true;
+      })
+      .map((e) => ({
+        id: e.clientExpenseId,
+        purchased_by_name: e.purchasedByName,
+        description: e.description,
+        category: e.category,
+        quantity: e.quantity,
+        unit_of_measure: e.unitOfMeasure,
+        unit_cost: e.unitCost,
+        total_cost: e.totalCost,
+        receipt_reference: e.receiptReference,
+        notes: e.notes,
+        status: 'PENDING_APPROVAL',
+        submitted_at: e.submittedAt,
+        submitted_by_name: e.submittedByName,
+        is_offline_pending: true,
+      }));
     return [...offlineRows, ...expenditures];
-  }, [pendingExpenditures, expenditures]);
+  }, [pendingExpenditures, expenditures, statusFilter, categoryFilter, personFilter, from, to]);
 
   const handleExportExcel = async () => {
     await exportExpendituresWorkbook(displayedExpenditures, {

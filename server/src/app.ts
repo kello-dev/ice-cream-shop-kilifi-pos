@@ -19,6 +19,7 @@ import { purchasesRouter } from './routes/purchases.js';
 import { shiftsRouter } from './routes/shifts.js';
 import { ordersRouter } from './routes/orders.js';
 import { expendituresRouter } from './routes/expenditures.js';
+import { dataManagementRouter } from './routes/dataManagement.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,6 +65,7 @@ export function createApp() {
   app.use('/api/shifts', shiftsRouter);
   app.use('/api/orders', ordersRouter);
   app.use('/api/expenditures', expendituresRouter);
+  app.use('/api/data-management', dataManagementRouter);
 
   // Serve built frontend in single-container production if available
   const clientDist = path.resolve(__dirname, '../../client/dist');

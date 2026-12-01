@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requirePermission } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import { validateImageUrlValue } from '../utils/imageValidation.js';
 
 export const catalogRouter = Router();
 
@@ -60,12 +61,28 @@ catalogRouter.get('/', async (req, res, next) => {
   }
 });
 
+const imageUrlSchema = z
+  .string()
+  .trim()
+  .max(2100000)
+  .superRefine((val, ctx) => {
+    const check = validateImageUrlValue(val);
+    if (!check.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.error || 'Image must be a valid PNG, JPG, WEBP, or SVG image file',
+      });
+    }
+  })
+  .nullable()
+  .optional();
+
 const createProductSchema = z.object({
   category_id: z.string().uuid(),
   flavour_id: z.string().uuid().nullable().optional(),
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(1000).nullable().optional(),
-  image_url: z.string().trim().max(2000000).nullable().optional(),
+  image_url: imageUrlSchema,
   base_price: z.number().min(0),
   toppings_price: z.number().min(0).nullable().optional(),
   stock_units: z.number().int().min(0).optional(),
@@ -128,7 +145,7 @@ catalogRouter.post('/products', requirePermission('can_manage_products'), async 
 const updateProductSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(1000).nullable().optional(),
-  image_url: z.string().trim().max(2000000).nullable().optional(),
+  image_url: imageUrlSchema,
   base_price: z.number().min(0).optional(),
   toppings_price: z.number().min(0).nullable().optional(),
   stock_units: z.number().int().min(0).optional(),

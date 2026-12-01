@@ -228,7 +228,9 @@ export async function processSale(
       recipeCostPerServing: number | null;
     }> = [];
 
-    for (const item of input.items) {
+    const orderedItems = [...input.items].sort((a, b) => a.productId.localeCompare(b.productId));
+
+    for (const item of orderedItems) {
       const prodRes = await tx.query<{
         id: string;
         name: string;
@@ -247,7 +249,8 @@ export async function processSale(
          FROM products p
          JOIN categories c ON c.id = p.category_id
          LEFT JOIN flavours f ON f.id = p.flavour_id
-         WHERE p.id = $1`,
+         WHERE p.id = $1
+         FOR UPDATE OF p`,
         [item.productId]
       );
 
@@ -280,7 +283,7 @@ export async function processSale(
 
       if (item.flavourId && item.flavourId !== prod.flavour_id) {
         const flavRes = await tx.query<{ id: string; name: string }>(
-          'SELECT id, name FROM flavours WHERE id = $1',
+          'SELECT id, name FROM flavours WHERE id = $1 FOR UPDATE',
           [item.flavourId]
         );
         if (!flavRes.rows[0]) {

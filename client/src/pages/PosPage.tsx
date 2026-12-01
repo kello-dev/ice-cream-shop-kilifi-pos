@@ -11,7 +11,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Send,
   ShieldCheck,
   ShoppingCart,
   Smartphone,
@@ -119,38 +118,25 @@ export function PosPage() {
 
   // Payment state
   const [paymentMethod, setPaymentMethod] = useState<
-    'CASH' | 'PAYBILL' | 'SEND_MONEY' | 'IN_HOUSE' | 'SPLIT'
+    'CASH' | 'MPESA' | 'IN_HOUSE' | 'SPLIT'
   >('CASH');
-  const [paybillMode, setPaybillMode] = useState<'PAYBILL_MANUAL' | 'PAYBILL_STK'>('PAYBILL_MANUAL');
-  const [mpesaConfig, setMpesaConfig] = useState<{
-    paybillNumber: string | null;
-    stkPushEnabled: boolean;
-    sendMoneyPhone: string | null;
-    sendMoneyName: string | null;
-  }>({
-    paybillNumber: null,
-    stkPushEnabled: false,
-    sendMoneyPhone: null,
-    sendMoneyName: null,
-  });
   const [pendingMpesaSale, setPendingMpesaSale] = useState<{
     saleId: string;
     receiptNumber: string;
     accountReference?: string | null;
-    mode: 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+    mode?: string;
     status: string;
     resultDesc?: string | null;
     mpesaReceipt?: string | null;
   } | null>(null);
   const [amountTendered, setAmountTendered] = useState<string>('');
-  const [mpesaPhone, setMpesaPhone] = useState<string>('');
+  const [mpesaAmountReceived, setMpesaAmountReceived] = useState<string>('');
   const [inHousePerson, setInHousePerson] = useState<string>('');
   const [inHouseStatus, setInHouseStatus] = useState<'UNPAID' | 'PAID'>('UNPAID');
   const [inHousePaidMethod, setInHousePaidMethod] = useState<'CASH' | 'MPESA'>('CASH');
   const [inHouseRef, setInHouseRef] = useState<string>('');
   const [splitCash, setSplitCash] = useState<string>('');
-  const [splitPaybill, setSplitPaybill] = useState<string>('');
-  const [splitSendMoney, setSplitSendMoney] = useState<string>('');
+  const [splitMpesa, setSplitMpesa] = useState<string>('');
   const [splitInHouse, setSplitInHouse] = useState<string>('');
   const [splitType, setSplitType] = useState<'METHODS' | 'CUSTOMERS'>('METHODS');
   const [customerSplitMode, setCustomerSplitMode] = useState<'EQUAL' | 'CUSTOM' | 'ITEM_BASED'>('EQUAL');
@@ -217,15 +203,6 @@ export function PosPage() {
 
   useEffect(() => {
     loadOpenOrders();
-    if (!isOnline) return;
-    apiRequest<{
-      paybillNumber: string | null;
-      stkPushEnabled: boolean;
-      sendMoneyPhone: string | null;
-      sendMoneyName: string | null;
-    }>('/payments/mpesa/config')
-      .then(setMpesaConfig)
-      .catch(() => {});
   }, [isOnline]);
 
   const refreshMpesaStatus = async (saleId: string) => {
@@ -387,14 +364,13 @@ export function PosPage() {
     setActiveOrderRef(null);
     setCustomerLabel('');
     setAmountTendered('');
-    setMpesaPhone('');
+    setMpesaAmountReceived('');
     setInHousePerson('');
     setInHouseStatus('UNPAID');
     setInHousePaidMethod('CASH');
     setInHouseRef('');
     setSplitCash('');
-    setSplitPaybill('');
-    setSplitSendMoney('');
+    setSplitMpesa('');
     setSplitInHouse('');
     setSplitType('METHODS');
     setCustomerShares([
@@ -528,6 +504,16 @@ export function PosPage() {
 
   const parsedTendered = amountTendered ? Number(amountTendered) : totalAmount;
   const changeDue = paymentMethod === 'CASH' ? Math.max(0, parsedTendered - totalAmount) : 0;
+  const parsedMpesaReceived =
+    mpesaAmountReceived === '' ? totalAmount : Number(mpesaAmountReceived);
+  const mpesaRemaining =
+    paymentMethod === 'MPESA'
+      ? Math.max(0, Number((totalAmount - parsedMpesaReceived).toFixed(2)))
+      : 0;
+  const mpesaOverpayment =
+    paymentMethod === 'MPESA'
+      ? Math.max(0, Number((parsedMpesaReceived - totalAmount).toFixed(2)))
+      : 0;
 
   const canDirectlyDiscount =
     user?.role === 'ADMIN' || Boolean(user?.can_authorize_discounts);
@@ -601,6 +587,22 @@ export function PosPage() {
       setCheckoutError('Cash tendered cannot be less than total amount.');
       return;
     }
+    if (paymentMethod === 'MPESA') {
+      if (Number.isNaN(parsedMpesaReceived) || parsedMpesaReceived <= 0) {
+        setCheckoutError('Please enter a valid M-PESA amount received.');
+        return;
+      }
+      if (parsedMpesaReceived < totalAmount - 0.01) {
+        setCheckoutError(
+          `M-PESA amount received is short by KSh ${mpesaRemaining.toLocaleString()}. Use SPLIT for partial payments.`
+        );
+        return;
+      }
+      if (parsedMpesaReceived > totalAmount + 0.01) {
+        setCheckoutError('M-PESA amount received cannot exceed total amount.');
+        return;
+      }
+    }
     if (paymentMethod === 'IN_HOUSE' && !inHousePerson.trim()) {
       setCheckoutError('Please enter the name of the person responsible for IN-HOUSE consumption.');
       return;
@@ -620,22 +622,12 @@ export function PosPage() {
             amountTendered: Number(splitCash),
           });
         }
-        if (Number(splitPaybill) > 0) {
+        if (Number(splitMpesa) > 0) {
           legs.push({
             clientPaymentId: uuidv4(),
             method: 'MPESA',
-            amount: Number(splitPaybill),
-            mpesaMode: paybillMode,
-            mpesaPhone: mpesaPhone || undefined,
-          });
-        }
-        if (Number(splitSendMoney) > 0) {
-          legs.push({
-            clientPaymentId: uuidv4(),
-            method: 'MPESA',
-            amount: Number(splitSendMoney),
-            mpesaMode: 'SEND_MONEY',
-            mpesaPhone: mpesaPhone || undefined,
+            amount: Number(splitMpesa),
+            mpesaMode: 'PAYBILL_MANUAL',
           });
         }
         if (Number(splitInHouse) > 0) {
@@ -694,8 +686,7 @@ export function PosPage() {
             method: share.method,
             amount: shareAmount,
             amountTendered: share.method === 'CASH' ? shareAmount : undefined,
-            mpesaMode: share.method === 'MPESA' ? paybillMode : undefined,
-            mpesaPhone: share.method === 'MPESA' && share.phone ? share.phone : undefined,
+            mpesaMode: share.method === 'MPESA' ? 'PAYBILL_MANUAL' : undefined,
             inHousePerson: share.method === 'IN_HOUSE' ? share.inHousePerson.trim() : undefined,
             inHouseStatus: share.method === 'IN_HOUSE' ? 'UNPAID' : undefined,
           });
@@ -745,13 +736,6 @@ export function PosPage() {
       if (isOnline) {
         const splitLegs = builtSplitLegs;
 
-        const singleMpesaMode =
-          paymentMethod === 'PAYBILL'
-            ? paybillMode
-            : paymentMethod === 'SEND_MONEY'
-            ? 'SEND_MONEY'
-            : undefined;
-
         const singleMethod =
           paymentMethod === 'CASH'
             ? 'CASH'
@@ -787,9 +771,8 @@ export function PosPage() {
                 }
               : {
                   paymentMethod: singleMethod,
-                  mpesaMode: singleMpesaMode,
+                  mpesaMode: singleMethod === 'MPESA' ? 'PAYBILL_MANUAL' : undefined,
                   amountTendered: singleMethod === 'CASH' ? parsedTendered : undefined,
-                  mpesaPhone: singleMethod === 'MPESA' && mpesaPhone ? mpesaPhone : undefined,
                   inHousePerson: singleMethod === 'IN_HOUSE' ? inHousePerson.trim() : undefined,
                   inHouseStatus: singleMethod === 'IN_HOUSE' ? inHouseStatus : undefined,
                   inHousePaidMethod:
@@ -809,7 +792,7 @@ export function PosPage() {
             saleId: res.sale.id,
             receiptNumber: res.sale.receipt_number,
             accountReference: mpesaLeg.account_reference,
-            mode: mpesaLeg.mpesa_mode || singleMpesaMode || 'PAYBILL_MANUAL',
+            mode: mpesaLeg.mpesa_mode || 'PAYBILL_MANUAL',
             status: mpesaLeg.status,
             resultDesc: mpesaLeg.result_desc,
             mpesaReceipt: mpesaLeg.mpesa_receipt_number,
@@ -901,8 +884,7 @@ export function PosPage() {
                   clientPaymentId: uuidv4(),
                   method: 'MPESA',
                   amount: totalAmount,
-                  mpesaMode: paymentMethod === 'SEND_MONEY' ? 'SEND_MONEY' : paybillMode,
-                  mpesaPhone: mpesaPhone || undefined,
+                  mpesaMode: 'PAYBILL_MANUAL',
                 },
           ];
 
@@ -1158,6 +1140,11 @@ export function PosPage() {
                     <h3 className="mt-2 font-semibold text-base text-kilifi-chocolate">
                       {product.name}
                     </h3>
+                    {product.description && (
+                      <p className="text-xs font-medium text-kilifi-chocolate-soft mt-0.5">
+                        {product.description}
+                      </p>
+                    )}
                     {product.requires_flavour && !product.flavour_id && (
                       <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
                         Choose from {activeFlavours.length} menu flavours
@@ -1303,30 +1290,30 @@ export function PosPage() {
 
             {/* Payment Method */}
             <div className="space-y-3">
-              <div className="grid grid-cols-5 gap-1">
+              <div className="grid grid-cols-4 gap-1.5">
                 {[
-                  { id: 'CASH' as const, label: 'Cash', icon: Banknote },
-                  { id: 'PAYBILL' as const, label: 'Paybill', icon: Smartphone },
-                  { id: 'SEND_MONEY' as const, label: 'Send', icon: Send },
-                  { id: 'IN_HOUSE' as const, label: 'In-House', icon: Home },
-                  { id: 'SPLIT' as const, label: 'Split', icon: Sparkles },
+                  { id: 'CASH' as const, label: 'CASH', icon: Banknote },
+                  { id: 'MPESA' as const, label: 'M-PESA', icon: Smartphone },
+                  { id: 'IN_HOUSE' as const, label: 'IN-HOUSE', icon: Home },
+                  { id: 'SPLIT' as const, label: 'SPLIT', icon: Sparkles },
                 ].map((m) => {
                   const Icon = m.icon;
-                  const disabledOffline = !isOnline && m.id !== 'CASH';
+                  const disabledOffline = !isOnline && m.id !== 'CASH' && m.id !== 'MPESA';
+                  const isSelected = paymentMethod === m.id;
                   return (
                     <button
                       key={m.id}
                       type="button"
                       disabled={disabledOffline}
                       onClick={() => setPaymentMethod(m.id)}
-                      className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[10px] font-semibold transition ${
-                        paymentMethod === m.id
-                          ? 'border-kilifi-pink bg-kilifi-pink-light text-kilifi-pink'
+                      className={`flex flex-col items-center justify-center gap-1 rounded-xl border py-2.5 px-1 text-[10px] sm:text-xs font-bold tracking-wide transition ${
+                        isSelected
+                          ? 'border-kilifi-pink bg-kilifi-pink text-white shadow-sm'
                           : 'border-kilifi-cream-border bg-kilifi-cream text-kilifi-chocolate hover:bg-kilifi-cream-warm'
                       } disabled:opacity-40`}
                     >
-                      <Icon className="h-4 w-4" />
-                      {m.label}
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{m.label}</span>
                     </button>
                   );
                 })}
@@ -1425,9 +1412,9 @@ export function PosPage() {
 
                   {splitType === 'METHODS' ? (
                     <>
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-3 gap-2">
                         <div>
-                          <label className="block text-[11px] mb-0.5">Cash</label>
+                          <label className="block text-[11px] mb-0.5 font-semibold">Cash (KSh)</label>
                           <input
                             type="number"
                             min={0}
@@ -1438,29 +1425,18 @@ export function PosPage() {
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] mb-0.5">M-Pesa Paybill</label>
+                          <label className="block text-[11px] mb-0.5 font-semibold">M-PESA (KSh)</label>
                           <input
                             type="number"
                             min={0}
-                            value={splitPaybill}
-                            onChange={(e) => setSplitPaybill(e.target.value)}
+                            value={splitMpesa}
+                            onChange={(e) => setSplitMpesa(e.target.value)}
                             placeholder="0"
                             className="w-full rounded-lg border bg-white px-2 py-1.5"
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] mb-0.5">M-Pesa Send Money</label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={splitSendMoney}
-                            onChange={(e) => setSplitSendMoney(e.target.value)}
-                            placeholder="0"
-                            className="w-full rounded-lg border bg-white px-2 py-1.5"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] mb-0.5">In-House</label>
+                          <label className="block text-[11px] mb-0.5 font-semibold">In-House (KSh)</label>
                           <input
                             type="number"
                             min={0}
@@ -1474,8 +1450,7 @@ export function PosPage() {
                       {(() => {
                         const allocated =
                           Number(splitCash || 0) +
-                          Number(splitPaybill || 0) +
-                          Number(splitSendMoney || 0) +
+                          Number(splitMpesa || 0) +
                           Number(splitInHouse || 0);
                         const rem = Number((totalAmount - allocated).toFixed(2));
                         return (
@@ -1489,15 +1464,6 @@ export function PosPage() {
                           </div>
                         );
                       })()}
-                      {(Number(splitPaybill) > 0 || Number(splitSendMoney) > 0) && (
-                        <input
-                          type="tel"
-                          value={mpesaPhone}
-                          onChange={(e) => setMpesaPhone(e.target.value)}
-                          placeholder="Customer M-Pesa Phone (e.g. 0712345678)"
-                          className="w-full rounded-lg border bg-white px-2 py-1.5"
-                        />
-                      )}
                       {Number(splitInHouse) > 0 && (
                         <input
                           type="text"
@@ -1615,19 +1581,6 @@ export function PosPage() {
                                 </span>
                               )}
                             </div>
-                            {share.method === 'MPESA' && (
-                              <input
-                                type="tel"
-                                value={share.phone}
-                                onChange={(e) =>
-                                  setCustomerShares((prev) =>
-                                    prev.map((s, i) => (i === idx ? { ...s, phone: e.target.value } : s))
-                                  )
-                                }
-                                placeholder="Customer M-Pesa Phone"
-                                className="w-full rounded-lg border px-2 py-1"
-                              />
-                            )}
                             {share.method === 'IN_HOUSE' && (
                               <input
                                 type="text"
@@ -1709,107 +1662,44 @@ export function PosPage() {
                 </div>
               )}
 
-              {paymentMethod === 'PAYBILL' && (
-                <div className="space-y-3 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                  <div className="font-semibold text-kilifi-chocolate">M-Pesa Paybill</div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPaybillMode('PAYBILL_MANUAL')}
-                      className={`rounded-lg py-2 px-2 font-semibold border transition ${
-                        paybillMode === 'PAYBILL_MANUAL'
-                          ? 'bg-kilifi-pink text-white border-kilifi-pink'
-                          : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
-                      }`}
-                    >
-                      Manual Paybill
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPaybillMode('PAYBILL_STK')}
-                      className={`rounded-lg py-2 px-2 font-semibold border transition ${
-                        paybillMode === 'PAYBILL_STK'
-                          ? 'bg-kilifi-pink text-white border-kilifi-pink'
-                          : 'bg-white text-kilifi-chocolate border-kilifi-cream-border'
-                      }`}
-                    >
-                      Paybill STK Push
-                    </button>
+              {paymentMethod === 'MPESA' && (
+                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-kilifi-chocolate">M-PESA</span>
+                    <span className="text-[11px] text-kilifi-chocolate-soft">Manual Entry</span>
                   </div>
-
-                  {paybillMode === 'PAYBILL_MANUAL' ? (
-                    <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1.5">
-                      <div className="flex justify-between">
-                        <span className="text-kilifi-chocolate-soft">Paybill Number:</span>
-                        <span className="font-bold text-sm text-kilifi-pink">
-                          {mpesaConfig.paybillNumber || 'Not Configured'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
-                        <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
-                      </div>
-                      <input
-                        type="tel"
-                        value={mpesaPhone}
-                        onChange={(e) => setMpesaPhone(e.target.value)}
-                        placeholder="Customer Phone (Optional, aids matching)"
-                        className="w-full rounded-lg border border-kilifi-cream-border px-2.5 py-1.5 text-xs"
-                      />
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <label className="block font-semibold text-kilifi-chocolate-soft">
-                        Customer M-Pesa Phone (07XXXXXXXX / 2547XXXXXXXX)
-                      </label>
-                      <input
-                        type="tel"
-                        value={mpesaPhone}
-                        onChange={(e) => setMpesaPhone(e.target.value)}
-                        placeholder="0712345678"
-                        className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm focus:border-kilifi-pink focus:outline-none"
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {paymentMethod === 'SEND_MONEY' && (
-                <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3 text-xs">
-                  <div className="font-semibold text-kilifi-chocolate">Direct M-Pesa Send Money</div>
-                  <div className="rounded-lg bg-white p-2.5 border border-kilifi-cream-border space-y-1">
-                    <div className="flex justify-between">
-                      <span className="text-kilifi-chocolate-soft">Receiving Phone:</span>
-                      <span className="font-bold text-sm text-kilifi-pink">
-                        {mpesaConfig.sendMoneyPhone || 'Not Configured'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-kilifi-chocolate-soft">Exact Amount:</span>
-                      <span className="font-bold">KSh {totalAmount.toLocaleString()}</span>
-                    </div>
-                  </div>
+                  <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
+                    M-PESA Amount Received (KSh)
+                  </label>
                   <input
-                    type="tel"
-                    value={mpesaPhone}
-                    onChange={(e) => setMpesaPhone(e.target.value)}
-                    placeholder="Sender Phone (Optional)"
-                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                    type="number"
+                    min={0}
+                    value={mpesaAmountReceived}
+                    onChange={(e) => setMpesaAmountReceived(e.target.value)}
+                    placeholder={String(totalAmount)}
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-semibold focus:border-kilifi-pink focus:outline-none"
                   />
+                  <div className="flex justify-between text-xs font-semibold">
+                    <span>{mpesaOverpayment > 0 ? 'Overpayment:' : 'Remaining Balance:'}</span>
+                    <span
+                      className={
+                        mpesaOverpayment > 0
+                          ? 'text-red-700'
+                          : mpesaRemaining === 0
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }
+                    >
+                      KSh {(mpesaOverpayment > 0 ? mpesaOverpayment : mpesaRemaining).toLocaleString()}
+                    </span>
+                  </div>
                 </div>
               )}
 
               {pendingMpesaSale && (
                 <div className="rounded-xl border border-kilifi-cream-border bg-white p-3 text-xs space-y-1.5">
                   <div className="flex items-center justify-between font-bold">
-                    <span>
-                      {pendingMpesaSale.mode === 'PAYBILL_STK'
-                        ? 'Paybill STK'
-                        : pendingMpesaSale.mode === 'SEND_MONEY'
-                        ? 'Send Money'
-                        : 'Manual Paybill'}{' '}
-                      ({pendingMpesaSale.receiptNumber})
-                    </span>
+                    <span>M-PESA ({pendingMpesaSale.receiptNumber})</span>
                     <button
                       type="button"
                       onClick={() => refreshMpesaStatus(pendingMpesaSale.saleId)}
@@ -1848,17 +1738,14 @@ export function PosPage() {
               )}
 
               {!isOnline &&
-                (paymentMethod === 'PAYBILL' ||
-                  paymentMethod === 'SEND_MONEY' ||
+                (paymentMethod === 'MPESA' ||
                   (paymentMethod === 'SPLIT' &&
-                    (Number(splitPaybill) > 0 ||
-                      Number(splitSendMoney) > 0 ||
+                    (Number(splitMpesa) > 0 ||
                       (splitType === 'CUSTOMERS' &&
                         customerShares.some((s) => s.method === 'MPESA'))))) && (
                   <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900">
-                    <strong>PENDING INTERNET CONNECTION:</strong> M-Pesa STK Push cannot run offline. This
-                    M-Pesa portion will be saved as <strong>PENDING</strong> and will not be marked paid until
-                    online STK Push or server verification succeeds.
+                    <strong>OFFLINE M-PESA:</strong> Recorded offline as{' '}
+                    <strong>PENDING (NOT CONFIRMED)</strong> and will sync when internet connection returns.
                   </div>
                 )}
 

@@ -40,6 +40,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     cashierPerfRes,
     paymentBreakdownRes,
     productStockRes,
+    purchaseByProductRes,
   ] = await Promise.all([
     db.query(
       `SELECT
@@ -194,7 +195,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       `SELECT p.id AS product_id, p.name AS product_name, c.name AS category_name,
               p.stock_units::int AS current_stock, p.low_stock_threshold::int,
               p.scoops_per_packet::float, p.purchase_unit, p.consumption_unit,
-              COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS qty_sold
+              COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS qty_sold,
+              COALESCE(SUM(si.quantity) FILTER (WHERE s.status != 'REFUNDED'), 0)::int AS total_sold_deducted
        FROM products p
        JOIN categories c ON c.id = p.category_id
        LEFT JOIN sale_items si ON si.product_id = p.id
@@ -202,6 +204,13 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
        WHERE p.is_active = TRUE
        GROUP BY p.id, p.name, c.name, p.stock_units, p.low_stock_threshold, p.scoops_per_packet, p.purchase_unit, p.consumption_unit
        ORDER BY qty_sold DESC, p.name ASC`,
+      params
+    ),
+    db.query<{ product_id: string; purchased_qty: number }>(
+      `SELECT pp.product_id, COALESCE(SUM(pp.total_scoops_received), 0)::int AS purchased_qty
+       FROM product_purchases pp
+       WHERE 1=1 ${purDateFilter}
+       GROUP BY pp.product_id`,
       params
     ),
   ]);
@@ -283,6 +292,34 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     })
     .filter(Boolean);
 
+  const purchasedByProduct = new Map<string, number>();
+  for (const row of purchaseByProductRes.rows) {
+    purchasedByProduct.set(row.product_id, Number(row.purchased_qty || 0));
+  }
+
+  const stockBalance = productStockRes.rows.map((p) => {
+    const purchasedQty = purchasedByProduct.get(p.product_id) ?? 0;
+    const soldQty = Number(p.total_sold_deducted || 0);
+    const closingStock = Number(p.current_stock || 0);
+    const openingStock = Math.max(0, closingStock - purchasedQty + soldQty);
+    const adjustments = closingStock - (openingStock + purchasedQty - soldQty);
+    return {
+      product_id: p.product_id,
+      product_name: p.product_name,
+      category_name: p.category_name,
+      unit: p.consumption_unit || 'Scoop',
+      purchase_unit: p.purchase_unit || 'Packet',
+      scoops_per_packet: Number(p.scoops_per_packet || 1),
+      opening_stock: openingStock,
+      purchased_qty: purchasedQty,
+      sold_qty: soldQty,
+      adjustments,
+      closing_stock: closingStock,
+      low_stock_threshold: Number(p.low_stock_threshold || 0),
+      status: closingStock > 0 ? 'IN STOCK' : 'OUT OF STOCK',
+    };
+  });
+
   const salesPerCashier = cashierOnlyId
     ? cashierPerfRes.rows.filter((c) => c.cashier_id === cashierOnlyId)
     : cashierPerfRes.rows;
@@ -320,6 +357,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     salesPerCashier,
     paymentBreakdown: paymentBreakdownRes.rows,
     stockRecommendations,
+    stockBalance,
     recommendationsPreliminary: isPreliminary,
   };
 }
@@ -344,6 +382,17 @@ reportsRouter.get('/overview', async (req, res, next) => {
     const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
     const report = await buildSalesReport(from, to, null);
     res.json(report);
+  } catch (err) {
+    next(err);
+  }
+});
+
+reportsRouter.get('/stock-balance', async (req, res, next) => {
+  try {
+    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
+    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const report = await buildSalesReport(from, to, null);
+    res.json({ stockBalance: report.stockBalance });
   } catch (err) {
     next(err);
   }
