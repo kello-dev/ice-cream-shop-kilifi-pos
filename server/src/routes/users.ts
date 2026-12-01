@@ -336,3 +336,107 @@ usersRouter.post('/:id/change-password', requireRole('ADMIN'), async (req, res, 
     next(err);
   }
 });
+
+const deleteUserSchema = z.object({
+  reason: z.string().trim().min(3, 'Deletion reason (at least 3 characters) is required').max(300),
+});
+
+usersRouter.delete('/:id', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid user ID' });
+      return;
+    }
+    const parsed = deleteUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A deletion reason (at least 3 characters) is required' });
+      return;
+    }
+
+    const targetId = idCheck.data;
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: 'You cannot delete your own currently logged-in administrator account.' });
+      return;
+    }
+
+    const reason = parsed.data.reason;
+    const outcome = await getDb().transaction(async (tx) => {
+      const userRes = await tx.query<{
+        id: string;
+        username: string;
+        full_name: string;
+        email: string | null;
+        role: string;
+        is_active: boolean;
+      }>(
+        'SELECT id, username, full_name, email, role, is_active FROM users WHERE id = $1 FOR UPDATE',
+        [targetId]
+      );
+      const target = userRes.rows[0];
+      if (!target) {
+        return { status: 404 as const, error: 'User not found' };
+      }
+
+      if (target.role === 'ADMIN' && target.is_active) {
+        const otherAdminsRes = await tx.query<{ c: number }>(
+          `SELECT COUNT(*)::int AS c FROM users WHERE role = 'ADMIN' AND is_active = TRUE AND id != $1`,
+          [targetId]
+        );
+        if ((otherAdminsRes.rows[0]?.c ?? 0) < 1) {
+          return {
+            status: 400 as const,
+            error: 'Cannot delete the last active Administrator account.',
+          };
+        }
+      }
+
+      if (!target.is_active) {
+        return { status: 409 as const, error: `User ${target.full_name} is already deactivated/deleted.` };
+      }
+
+      await tx.query(
+        `UPDATE users
+         SET is_active = FALSE,
+             token_version = COALESCE(token_version, 1) + 1,
+             deleted_at = NOW(),
+             deleted_by = $1,
+             delete_reason = $2,
+             updated_at = NOW()
+         WHERE id = $3`,
+        [req.user!.id, reason, targetId]
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'USER_DEACTIVATED',
+          entityType: 'user',
+          entityId: targetId,
+          details: {
+            username: target.username,
+            full_name: target.full_name,
+            role: target.role,
+            reason,
+            mode: 'SOFT_DELETE',
+            sessions_invalidated: true,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return {
+        status: 200 as const,
+        action: 'DEACTIVATED',
+        message: `User ${target.full_name} has been deactivated with all active sessions invalidated and historical records preserved.`,
+      };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ action: outcome.action, message: outcome.message });
+  } catch (err) {
+    next(err);
+  }
+});

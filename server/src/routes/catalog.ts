@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/pool.js';
-import { requireAuth, requirePermission } from '../middleware/auth.js';
+import { requireAuth, requirePermission, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
 import { validateImageUrlValue } from '../utils/imageValidation.js';
 
@@ -232,6 +232,15 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
     );
 
     const updated = updatedRes.rows[0];
+    if (d.stock_units !== undefined && Number(d.stock_units) !== Number(existing.stock_units)) {
+      const delta = Number(d.stock_units) - Number(existing.stock_units);
+      await getDb().query(
+        `INSERT INTO product_stock_movements (
+          product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+        ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, 'product', $1, 'Manual stock adjustment via Catalog', $5)`,
+        [updated.id, updated.flavour_id ?? null, delta, Number(updated.stock_units), req.user!.id]
+      );
+    }
     await recordAudit({
       actorId: req.user!.id,
       action: 'PRODUCT_UPDATED',
@@ -248,6 +257,114 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
         toppings_price: updated.toppings_price !== null ? Number(updated.toppings_price) : null,
       },
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const deleteProductSchema = z.object({
+  reason: z.string().trim().min(3, 'Deletion reason (at least 3 characters) is required').max(300),
+});
+
+catalogRouter.delete('/products/:id', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid product ID' });
+      return;
+    }
+    const parsed = deleteProductSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A deletion reason (at least 3 characters) is required' });
+      return;
+    }
+
+    const productId = idCheck.data;
+    const reason = parsed.data.reason;
+    const outcome = await getDb().transaction(async (tx) => {
+      const prodRes = await tx.query<{ id: string; name: string; is_active: boolean }>(
+        'SELECT id, name, is_active FROM products WHERE id = $1 FOR UPDATE',
+        [productId]
+      );
+      const prod = prodRes.rows[0];
+      if (!prod) {
+        return { status: 404 as const, error: 'Product not found' };
+      }
+
+      const [salesRef, purRef, recRef, snapRef, movRef, orderRef] = await Promise.all([
+        tx.query<{ c: number }>('SELECT COUNT(*)::int AS c FROM sale_items WHERE product_id = $1', [productId]),
+        tx.query<{ c: number }>('SELECT COUNT(*)::int AS c FROM product_purchases WHERE product_id = $1', [productId]),
+        tx.query<{ c: number }>('SELECT COUNT(*)::int AS c FROM recipes WHERE product_id = $1', [productId]),
+        tx.query<{ c: number }>(
+          'SELECT COUNT(*)::int AS c FROM opening_stock_snapshots WHERE product_id = $1',
+          [productId]
+        ),
+        tx.query<{ c: number }>(
+          'SELECT COUNT(*)::int AS c FROM product_stock_movements WHERE product_id = $1',
+          [productId]
+        ),
+        tx.query<{ c: number }>(
+          `SELECT COUNT(*)::int AS c FROM open_orders WHERE items::text LIKE '%' || $1 || '%'`,
+          [productId]
+        ),
+      ]);
+      const totalRefs =
+        (salesRef.rows[0]?.c ?? 0) +
+        (purRef.rows[0]?.c ?? 0) +
+        (recRef.rows[0]?.c ?? 0) +
+        (snapRef.rows[0]?.c ?? 0) +
+        (movRef.rows[0]?.c ?? 0) +
+        (orderRef.rows[0]?.c ?? 0);
+
+      if (totalRefs === 0) {
+        await tx.query('DELETE FROM products WHERE id = $1', [productId]);
+        await recordAudit(
+          {
+            actorId: req.user!.id,
+            action: 'PRODUCT_DELETED',
+            entityType: 'product',
+            entityId: productId,
+            details: { name: prod.name, reason, mode: 'PERMANENT' },
+            terminalId: req.terminalId,
+          },
+          tx
+        );
+        return { status: 200 as const, action: 'DELETED', message: `${prod.name} permanently deleted.` };
+      }
+
+      if (!prod.is_active) {
+        return { status: 409 as const, error: `${prod.name} is already archived.` };
+      }
+
+      await tx.query(
+        `UPDATE products
+         SET is_active = FALSE, archived_at = NOW(), archived_by = $1, archive_reason = $2, updated_at = NOW()
+         WHERE id = $3`,
+        [req.user!.id, reason, productId]
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PRODUCT_ARCHIVED',
+          entityType: 'product',
+          entityId: productId,
+          details: { name: prod.name, reason, mode: 'ARCHIVED', totalRefs },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return {
+        status: 200 as const,
+        action: 'ARCHIVED',
+        message: `${prod.name} has historical records and has been archived from active Menu & POS.`,
+      };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ action: outcome.action, message: outcome.message });
   } catch (err) {
     next(err);
   }

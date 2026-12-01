@@ -226,6 +226,8 @@ export async function processSale(
       lineTotal: number;
       recipeVersionId: string | null;
       recipeCostPerServing: number | null;
+      stockDelta: number;
+      stockBalanceAfter: number;
     }> = [];
 
     const orderedItems = [...input.items].sort((a, b) => a.productId.localeCompare(b.productId));
@@ -242,8 +244,9 @@ export async function processSale(
         flavour_id: string | null;
         flavour_name: string | null;
         stock_units: number;
+        is_active: boolean;
       }>(
-        `SELECT p.id, p.name, p.base_price, p.toppings_price, p.flavour_id, p.stock_units,
+        `SELECT p.id, p.name, p.base_price, p.toppings_price, p.flavour_id, p.stock_units, p.is_active,
                 c.name AS category_name, c.has_toppings_option, c.requires_flavour,
                 f.name AS flavour_name
          FROM products p
@@ -257,6 +260,9 @@ export async function processSale(
       const prod = prodRes.rows[0];
       if (!prod) {
         throw new ServiceError(400, `Product not found: ${item.productId}`);
+      }
+      if (!input.createdOffline && !prod.is_active) {
+        throw new ServiceError(400, `${prod.name} is archived and cannot be sold`);
       }
       if (!input.createdOffline && prod.stock_units < item.quantity) {
         throw new ServiceError(
@@ -318,6 +324,16 @@ export async function processSale(
       const lineTotal = Number((unitPrice * item.quantity).toFixed(2));
       subtotal += lineTotal;
 
+      if (prod.stock_units < item.quantity && input.createdOffline) {
+        syncNotes.push(`Low/negative stock reconciliation on ${prod.name}`);
+      }
+      const updProdRes = await tx.query<{ stock_units: number }>(
+        'UPDATE products SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2 RETURNING stock_units',
+        [item.quantity, prod.id]
+      );
+      const nextStockUnits = Number(updProdRes.rows[0]?.stock_units ?? 0);
+      const actualDelta = nextStockUnits - Number(prod.stock_units);
+
       resolvedItems.push({
         productId: prod.id,
         productName: prod.name,
@@ -330,15 +346,9 @@ export async function processSale(
         lineTotal,
         recipeVersionId,
         recipeCostPerServing,
+        stockDelta: actualDelta,
+        stockBalanceAfter: nextStockUnits,
       });
-
-      if (prod.stock_units < item.quantity && input.createdOffline) {
-        syncNotes.push(`Low/negative stock reconciliation on ${prod.name}`);
-      }
-      await tx.query(
-        'UPDATE products SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2',
-        [item.quantity, prod.id]
-      );
       if (flavourId) {
         await tx.query(
           'UPDATE flavours SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2',
@@ -477,6 +487,20 @@ export async function processSale(
         ]
       );
       insertedItems.push(itemRes.rows[0]);
+      await tx.query(
+        `INSERT INTO product_stock_movements (
+          product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+        ) VALUES ($1, $2, 'SALE', $3, $4, 'sale', $5, $6, $7)`,
+        [
+          item.productId,
+          item.flavourId ?? null,
+          item.stockDelta,
+          item.stockBalanceAfter,
+          sale.id,
+          `Sale ${receiptNumber}`,
+          actor.id,
+        ]
+      );
     }
 
     const insertedPayments = [];

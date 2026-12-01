@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Download, Pencil, Plus, Truck } from 'lucide-react';
+import { Download, Pencil, Plus, Trash2, Truck } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
@@ -48,6 +48,35 @@ export function PurchasesPage() {
   const [purchaseUnit, setPurchaseUnit] = useState('Packet');
   const [vatTreatment, setVatTreatment] = useState<VatTreatment>('EXCLUSIVE');
   const [enteredAmount, setEnteredAmount] = useState('');
+  const [deletePurchaseTarget, setDeletePurchaseTarget] = useState<any | null>(null);
+  const [deletePurchaseReason, setDeletePurchaseReason] = useState('');
+  const [deletingPurchase, setDeletingPurchase] = useState(false);
+  const [deletePurchaseError, setDeletePurchaseError] = useState('');
+
+  const isAdmin = user?.role === 'ADMIN';
+
+  const handleDeletePurchase = async () => {
+    if (!deletePurchaseTarget || deletingPurchase) return;
+    setDeletePurchaseError('');
+    setDeletingPurchase(true);
+    try {
+      const res = await apiRequest<{ message: string }>(
+        `/purchases/product-stock/${deletePurchaseTarget.id}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: deletePurchaseReason.trim() }),
+        }
+      );
+      setSuccessMessage(res.message);
+      setDeletePurchaseTarget(null);
+      setDeletePurchaseReason('');
+      await Promise.all([loadData(), refreshCatalog()]);
+    } catch (err: any) {
+      setDeletePurchaseError(err?.message || 'Failed to delete purchase record');
+    } finally {
+      setDeletingPurchase(false);
+    }
+  };
   const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [notes, setNotes] = useState('');
   const [clientPurchaseId, setClientPurchaseId] = useState('');
@@ -637,12 +666,26 @@ export function PurchasesPage() {
                   <td className="px-4 py-3">{p.supplier_name || '—'}</td>
                   <td className="px-4 py-3 text-right">
                     {!p.is_offline_pending && (
-                      <button
-                        onClick={() => openEditPurchaseModal(p)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-[11px] font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
-                      >
-                        <Pencil className="h-3 w-3" /> Edit
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          onClick={() => openEditPurchaseModal(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-[11px] font-semibold text-kilifi-chocolate hover:bg-kilifi-cream-warm"
+                        >
+                          <Pencil className="h-3 w-3" /> Edit
+                        </button>
+                        {isAdmin && (
+                          <button
+                            onClick={() => {
+                              setDeletePurchaseError('');
+                              setDeletePurchaseReason('');
+                              setDeletePurchaseTarget(p);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                          >
+                            <Trash2 className="h-3 w-3" /> Delete
+                          </button>
+                        )}
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -674,7 +717,9 @@ export function PurchasesPage() {
                   onChange={(e) => handleProductChange(e.target.value)}
                   className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
                 >
-                  {products.map((p) => (
+                  {products
+                    .filter((p) => p.is_active)
+                    .map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.category_name} – {p.name}
                     </option>
@@ -875,6 +920,71 @@ export function PurchasesPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white"
               >
                 Save Supplier
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Delete / Reverse Purchase Confirmation Modal */}
+      {deletePurchaseTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-red-700">Delete &amp; Reverse Purchase</h3>
+            <div className="rounded-xl bg-kilifi-cream-warm border border-kilifi-cream-border p-3 text-xs space-y-1">
+              <div>
+                <strong>Product:</strong> {deletePurchaseTarget.product_name}
+              </div>
+              <div>
+                <strong>Supplier:</strong> {deletePurchaseTarget.supplier_name || 'N/A'}
+              </div>
+              <div>
+                <strong>Date:</strong>{' '}
+                {new Date(deletePurchaseTarget.purchase_date).toLocaleDateString()}
+              </div>
+              <div>
+                <strong>Amount:</strong> KSh{' '}
+                {Number(deletePurchaseTarget.total_cost || 0).toLocaleString()}
+              </div>
+              <div className="text-red-700 font-semibold">
+                Stock Reversal: -{deletePurchaseTarget.total_scoops_received}{' '}
+                {deletePurchaseTarget.consumption_unit}(s)
+              </div>
+            </div>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Deleting this purchase reverses the stock it added and voids the record while preserving the audit trail. If stock has already been sold and cannot be safely reversed, deletion will be blocked.
+            </p>
+            {deletePurchaseError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {deletePurchaseError}
+              </div>
+            )}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold">Deletion Reason (Required)</label>
+              <input
+                type="text"
+                value={deletePurchaseReason}
+                onChange={(e) => setDeletePurchaseReason(e.target.value)}
+                placeholder="e.g. Duplicate entry or cancelled supplier invoice"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingPurchase}
+                onClick={() => setDeletePurchaseTarget(null)}
+                className="px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingPurchase || deletePurchaseReason.trim().length < 3}
+                onClick={handleDeletePurchase}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingPurchase ? 'Reversing...' : 'Confirm Delete'}
               </button>
             </div>
           </div>

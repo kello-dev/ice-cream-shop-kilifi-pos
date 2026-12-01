@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Edit2, KeyRound, UserPlus } from 'lucide-react';
+import { Edit2, KeyRound, Trash2, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { PasswordInput } from '../components/PasswordInput';
@@ -30,8 +30,32 @@ export function UsersPage() {
   const [pwConfirm, setPwConfirm] = useState(false);
   const [pwError, setPwError] = useState('');
   const [pwSuccess, setPwSuccess] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<User | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const isAdmin = currentUser?.role === 'ADMIN';
+
+  const handleDeleteUser = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleteError('');
+    setDeleting(true);
+    try {
+      const res = await apiRequest<{ message: string }>(`/users/${deleteTarget.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: deleteReason.trim() }),
+      });
+      setPwSuccess(res.message);
+      setDeleteTarget(null);
+      setDeleteReason('');
+      await loadUsers();
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Failed to delete user');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const loadUsers = async () => {
     setLoading(true);
@@ -279,6 +303,18 @@ export function UsersPage() {
                         >
                           <KeyRound className="h-3.5 w-3.5" /> Password
                         </button>
+                        {u.id !== currentUser?.id && (
+                          <button
+                            onClick={() => {
+                              setDeleteError('');
+                              setDeleteReason('');
+                              setDeleteTarget(u);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" /> Delete
+                          </button>
+                        )}
                       </div>
                     </td>
                   )}
@@ -468,6 +504,64 @@ export function UsersPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
               >
                 Confirm Password Change
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-red-700">Delete User — {deleteTarget.full_name}</h3>
+            <div className="rounded-xl bg-kilifi-cream-warm border border-kilifi-cream-border p-3 text-xs space-y-1">
+              <div>
+                <strong>Full Name:</strong> {deleteTarget.full_name}
+              </div>
+              <div>
+                <strong>Username:</strong> {deleteTarget.username}
+              </div>
+              <div>
+                <strong>Email:</strong> {deleteTarget.email || 'No email registered'}
+              </div>
+              <div>
+                <strong>Role:</strong> {deleteTarget.role}
+              </div>
+            </div>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              If this user has historical sales, purchases, shifts, or audit records, their account will be deactivated and all active sessions invalidated while preserving historical records.
+            </p>
+            {deleteError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold">Deletion Reason (Required)</label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Staff member left or duplicate account"
+                className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting || deleteReason.trim().length < 3}
+                onClick={handleDeleteUser}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deleting ? 'Deleting...' : 'Confirm Delete'}
               </button>
             </div>
           </div>

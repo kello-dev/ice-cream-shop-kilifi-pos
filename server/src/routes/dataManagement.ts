@@ -31,7 +31,17 @@ function getBackupConfig() {
   const customDir = process.env.BACKUP_DIR?.trim() || '';
   const isHostedProd =
     process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
-  const durableConfigured = Boolean(customDir);
+  let durableConfigured = false;
+  if (customDir) {
+    try {
+      const resolved = path.resolve(customDir);
+      fs.mkdirSync(resolved, { recursive: true });
+      fs.accessSync(resolved, fs.constants.W_OK);
+      durableConfigured = true;
+    } catch {
+      durableConfigured = false;
+    }
+  }
   const clearingAllowed = !isHostedProd || durableConfigured;
   const backupStorageMode = isHostedProd
     ? durableConfigured
@@ -110,10 +120,12 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
 
   const json = JSON.stringify(payload);
   const sha256 = crypto.createHash('sha256').update(json).digest('hex');
-  const filename = `backup-${category.toLowerCase()}-${Date.now()}-${sha256.slice(0, 8)}.json`;
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const uniqueSuffix = crypto.randomUUID().slice(0, 6);
+  const filename = `backup-${category.toLowerCase()}-${timestamp}-${uniqueSuffix}-${sha256.slice(0, 8)}.json`;
   const filePath = path.join(getBackupDir(), filename);
 
-  fs.writeFileSync(filePath, json, 'utf8');
+  fs.writeFileSync(filePath, json, { encoding: 'utf8', flag: 'wx' });
 
   // Verify backup by reading back and checking SHA-256 and JSON integrity
   const readBack = fs.readFileSync(filePath, 'utf8');

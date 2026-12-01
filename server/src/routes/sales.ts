@@ -293,9 +293,23 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
         quantity: number;
       }>(`SELECT product_id, flavour_id, quantity FROM sale_items WHERE sale_id = $1`, [saleId]);
       for (const item of saleItemsRes.rows) {
-        await tx.query(
-          `UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2`,
+        const updRes = await tx.query<{ stock_units: number }>(
+          `UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units`,
           [item.quantity, item.product_id]
+        );
+        await tx.query(
+          `INSERT INTO product_stock_movements (
+            product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+          ) VALUES ($1, $2, 'REFUND', $3, $4, 'sale', $5, $6, $7)`,
+          [
+            item.product_id,
+            item.flavour_id ?? null,
+            Number(item.quantity),
+            Number(updRes.rows[0]?.stock_units ?? 0),
+            saleId,
+            parsed.data.reason,
+            req.user!.id,
+          ]
         );
         if (item.flavour_id) {
           await tx.query(

@@ -99,7 +99,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COALESCE(SUM(pp.vat_amount), 0)::float AS stock_purchase_vat,
          COALESCE(SUM(pp.total_cost), 0)::float AS stock_purchase_total
        FROM product_purchases pp
-       WHERE 1=1 ${purDateFilter}`,
+       WHERE COALESCE(pp.status, 'ACTIVE') = 'ACTIVE' ${purDateFilter}`,
       params
     ),
     db.query(
@@ -209,7 +209,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     db.query<{ product_id: string; purchased_qty: number }>(
       `SELECT pp.product_id, COALESCE(SUM(pp.total_scoops_received), 0)::int AS purchased_qty
        FROM product_purchases pp
-       WHERE 1=1 ${purDateFilter}
+       WHERE COALESCE(pp.status, 'ACTIVE') = 'ACTIVE' ${purDateFilter}
        GROUP BY pp.product_id`,
       params
     ),

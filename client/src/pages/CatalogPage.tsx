@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Edit2, IceCream, ImagePlus, Plus, RotateCcw } from 'lucide-react';
+import { Edit2, IceCream, ImagePlus, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
@@ -30,8 +30,39 @@ export function CatalogPage() {
   const [isActive, setIsActive] = useState(true);
   const [categoryId, setCategoryId] = useState('');
   const [error, setError] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
-  const canEditPrices = user?.role === 'ADMIN' || Boolean(user?.can_manage_products);
+  const isAdmin = user?.role === 'ADMIN';
+  const canEditPrices = isAdmin || Boolean(user?.can_manage_products);
+
+  const handleDeleteProduct = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleteError('');
+    setDeleting(true);
+    try {
+      const res = await apiRequest<{ action: string; message: string }>(
+        `/catalog/products/${deleteTarget.id}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: deleteReason.trim() }),
+        }
+      );
+      setSuccessMsg(res.message);
+      setDeleteTarget(null);
+      setDeleteReason('');
+      setDeleteConfirmed(false);
+      await refreshCatalog();
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Failed to delete product');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const handleImageFileSelect = async (file: File | undefined, isEditModal: boolean) => {
     if (!file) return;
@@ -206,6 +237,12 @@ export function CatalogPage() {
         )}
       </div>
 
+      {successMsg && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+          {successMsg}
+        </div>
+      )}
+
       <div className="rounded-2xl border border-kilifi-cream-border bg-white shadow-sm overflow-x-auto">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-kilifi-cream-border bg-kilifi-cream-warm text-xs uppercase text-kilifi-chocolate-soft">
@@ -216,11 +253,13 @@ export function CatalogPage() {
               <th className="px-4 py-3">With Toppings</th>
               <th className="px-4 py-3">Stock</th>
               <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3 text-right">Edit</th>
+              <th className="px-4 py-3 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-kilifi-cream-border">
-            {products.map((p) => (
+            {products
+              .filter((p) => p.is_active)
+              .map((p) => (
               <tr key={p.id} className="hover:bg-kilifi-cream-warm/40">
                 <td className="px-4 py-3 text-xs font-semibold text-kilifi-pink">
                   {p.category_name}
@@ -281,12 +320,27 @@ export function CatalogPage() {
                   </span>
                 </td>
                 <td className="px-4 py-3 text-right">
-                  <button
-                    onClick={() => openEdit(p)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium hover:bg-kilifi-cream-warm"
-                  >
-                    <Edit2 className="h-3.5 w-3.5" /> Edit
-                  </button>
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      onClick={() => openEdit(p)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-kilifi-cream-border px-2.5 py-1 text-xs font-medium hover:bg-kilifi-cream-warm"
+                    >
+                      <Edit2 className="h-3.5 w-3.5" /> Edit
+                    </button>
+                    {isAdmin && (
+                      <button
+                        onClick={() => {
+                          setDeleteError('');
+                          setDeleteReason('');
+                          setDeleteConfirmed(false);
+                          setDeleteTarget(p);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -567,6 +621,62 @@ export function CatalogPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
               >
                 Create Product
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Delete / Archive Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <h3 className="font-bold text-lg text-red-700">Delete Product — {deleteTarget.name}</h3>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              If <strong>{deleteTarget.name}</strong> has no sales, purchase, or recipe history, it will be permanently deleted. If historical records exist, it will be safely archived and removed from the active Menu and POS while preserving historical reports.
+            </p>
+            {deleteError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <div className="space-y-3 text-sm">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Deletion Reason (Required)</label>
+                <input
+                  type="text"
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="e.g. Discontinued item or duplicate entry"
+                  className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 text-sm"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs font-semibold text-kilifi-chocolate">
+                <input
+                  type="checkbox"
+                  checked={deleteConfirmed}
+                  onChange={(e) => setDeleteConfirmed(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>I confirm I want to remove {deleteTarget.name} from the active menu.</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting || deleteReason.trim().length < 3 || !deleteConfirmed}
+                onClick={handleDeleteProduct}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deleting ? 'Deleting...' : 'Confirm Delete'}
               </button>
             </div>
           </div>

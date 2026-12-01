@@ -325,6 +325,7 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
        LEFT JOIN suppliers s ON s.id = pp.supplier_id
        LEFT JOIN users u ON u.id = pp.actor_id
        LEFT JOIN users eu ON eu.id = pp.edited_by
+       WHERE COALESCE(pp.status, 'ACTIVE') = 'ACTIVE'
        ORDER BY pp.purchase_date DESC, pp.created_at DESC
        LIMIT 200`
     );
@@ -358,7 +359,7 @@ purchasesRouter.get('/product-stock/export', async (req, res, next) => {
     const productId =
       typeof req.query.productId === 'string' && req.query.productId ? req.query.productId : null;
 
-    const conditions: string[] = [];
+    const conditions: string[] = [`COALESCE(pp.status, 'ACTIVE') = 'ACTIVE'`];
     const params: any[] = [];
     if (fromParam) {
       params.push(fromParam);
@@ -513,11 +514,14 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         flavour_id: string | null;
         scoops_per_packet: string;
         purchase_unit: string;
-      }>('SELECT id, name, flavour_id, scoops_per_packet, purchase_unit FROM products WHERE id = $1 FOR UPDATE', [
-        d.productId,
-      ]);
+        is_active: boolean;
+      }>(
+        'SELECT id, name, flavour_id, scoops_per_packet, purchase_unit, is_active FROM products WHERE id = $1 FOR UPDATE',
+        [d.productId]
+      );
       const prod = prodRes.rows[0];
       if (!prod) return { status: 404, error: 'Product not found' };
+      if (!prod.is_active) return { status: 400, error: `${prod.name} is archived and cannot be purchased` };
 
       const conversionRate = d.scoopsPerPacket ?? Number(prod.scoops_per_packet || 1);
       const totalScoopsReceived = Math.round(d.packetsPurchased * conversionRate);
@@ -555,15 +559,31 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         ]
       );
 
-      await tx.query(
+      const updProdRes = await tx.query<{ stock_units: number }>(
         `UPDATE products SET
           stock_units = stock_units + $1,
           scoops_per_packet = $2,
           purchase_unit = $3,
           last_purchase_cost = $4,
           updated_at = NOW()
-         WHERE id = $5`,
+         WHERE id = $5
+         RETURNING stock_units`,
         [totalScoopsReceived, conversionRate, purchaseUnit, vatCalc.totalCost, prod.id]
+      );
+
+      await tx.query(
+        `INSERT INTO product_stock_movements (
+          product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+        ) VALUES ($1, $2, 'PURCHASE', $3, $4, 'product_purchase', $5, $6, $7)`,
+        [
+          prod.id,
+          prod.flavour_id ?? null,
+          totalScoopsReceived,
+          Number(updProdRes.rows[0]?.stock_units ?? 0),
+          insRes.rows[0].id,
+          `Purchase ${d.packetsPurchased} ${purchaseUnit}(s)`,
+          req.user!.id,
+        ]
       );
 
       if (prod.flavour_id) {
@@ -641,6 +661,7 @@ const editProductPurchaseSchema = z.object({
   purchaseDate: z.string().optional(),
   notes: z.string().trim().max(400).nullable().optional(),
   editReason: z.string().trim().min(3).max(240),
+  clientEditId: z.string().uuid().optional(),
 });
 
 purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
@@ -669,11 +690,25 @@ purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
     const d = parsed.data;
 
     const outcome = await getDb().transaction(async (tx) => {
+      if (d.clientEditId) {
+        const dupEdit = await tx.query(
+          'SELECT id FROM product_stock_movements WHERE idempotency_key = $1',
+          [d.clientEditId]
+        );
+        if (dupEdit.rows[0]) {
+          const curRes = await tx.query('SELECT * FROM product_purchases WHERE id = $1', [purchaseId]);
+          return { status: 200, purchase: curRes.rows[0], deduplicated: true };
+        }
+      }
+
       const existingRes = await tx.query('SELECT * FROM product_purchases WHERE id = $1 FOR UPDATE', [
         purchaseId,
       ]);
       const orig = existingRes.rows[0];
       if (!orig) return { status: 404, error: 'Stock purchase record not found' };
+      if ((orig.status || 'ACTIVE') === 'VOIDED') {
+        return { status: 409, error: 'Cannot edit a deleted/voided purchase record' };
+      }
 
       const targetProductId = d.productId ?? orig.product_id;
       const newPackets = d.packetsPurchased ?? Number(orig.packets_purchased);
@@ -717,10 +752,24 @@ purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
           };
         }
 
-        await tx.query('UPDATE products SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2', [
-          oldTotalScoops,
-          oldProd.id,
-        ]);
+        const oldUpdRes = await tx.query<{ stock_units: number }>(
+          'UPDATE products SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units',
+          [oldTotalScoops, oldProd.id]
+        );
+        await tx.query(
+          `INSERT INTO product_stock_movements (
+            product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+          ) VALUES ($1, $2, 'PURCHASE_EDIT', $3, $4, 'product_purchase', $5, $6, $7)`,
+          [
+            oldProd.id,
+            oldProd.flavour_id ?? null,
+            -oldTotalScoops,
+            Number(oldUpdRes.rows[0]?.stock_units ?? 0),
+            purchaseId,
+            d.editReason,
+            req.user!.id,
+          ]
+        );
         if (oldProd.flavour_id) {
           await tx.query(
             'UPDATE flavours SET stock_units = GREATEST(0, stock_units - $1), updated_at = NOW() WHERE id = $2',
@@ -728,10 +777,25 @@ purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
           );
         }
 
-        await tx.query('UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2', [
-          newTotalScoops,
-          newProd.id,
-        ]);
+        const newUpdRes = await tx.query<{ stock_units: number }>(
+          'UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units',
+          [newTotalScoops, newProd.id]
+        );
+        await tx.query(
+          `INSERT INTO product_stock_movements (
+            product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, idempotency_key, reason, actor_id
+          ) VALUES ($1, $2, 'PURCHASE_EDIT', $3, $4, 'product_purchase', $5, $6, $7, $8)`,
+          [
+            newProd.id,
+            newProd.flavour_id ?? null,
+            newTotalScoops,
+            Number(newUpdRes.rows[0]?.stock_units ?? 0),
+            purchaseId,
+            d.clientEditId ?? null,
+            d.editReason,
+            req.user!.id,
+          ]
+        );
         if (newProd.flavour_id) {
           await tx.query(
             'UPDATE flavours SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2',
@@ -747,9 +811,24 @@ purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
           };
         }
         if (deltaScoops !== 0) {
-          await tx.query(
-            'UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2',
+          const updProdRes = await tx.query<{ stock_units: number }>(
+            'UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units',
             [deltaScoops, oldProd.id]
+          );
+          await tx.query(
+            `INSERT INTO product_stock_movements (
+              product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, idempotency_key, reason, actor_id
+            ) VALUES ($1, $2, 'PURCHASE_EDIT', $3, $4, 'product_purchase', $5, $6, $7, $8)`,
+            [
+              oldProd.id,
+              oldProd.flavour_id ?? null,
+              deltaScoops,
+              Number(updProdRes.rows[0]?.stock_units ?? 0),
+              purchaseId,
+              d.clientEditId ?? null,
+              d.editReason,
+              req.user!.id,
+            ]
           );
           if (oldProd.flavour_id) {
             await tx.query(
@@ -870,5 +949,214 @@ purchasesRouter.patch('/product-stock/:id', async (req, res, next) => {
   } catch (err) {
     console.error('Stock purchase edit failed:', err);
     res.status(500).json({ error: 'Database error while updating stock purchase. No stock was altered.' });
+  }
+});
+
+const deleteProductPurchaseSchema = z.object({
+  reason: z.string().trim().min(3, 'Deletion reason (at least 3 characters) is required').max(300),
+});
+
+purchasesRouter.delete('/product-stock/:id', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid purchase ID' });
+      return;
+    }
+    const parsed = deleteProductPurchaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'A deletion reason (at least 3 characters) is required' });
+      return;
+    }
+
+    const purchaseId = idCheck.data;
+    const reason = parsed.data.reason;
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const origRes = await tx.query<{
+        id: string;
+        product_id: string;
+        supplier_id: string | null;
+        total_scoops_received: number;
+        total_cost: string;
+        status: string;
+        purchase_date: string;
+      }>(
+        `SELECT id, product_id, supplier_id, total_scoops_received, total_cost,
+                COALESCE(status, 'ACTIVE') AS status, purchase_date
+         FROM product_purchases
+         WHERE id = $1
+         FOR UPDATE`,
+        [purchaseId]
+      );
+      const orig = origRes.rows[0];
+      if (!orig) {
+        return { status: 404 as const, error: 'Purchase record not found' };
+      }
+      if (orig.status === 'VOIDED') {
+        return { status: 409 as const, error: 'This purchase record has already been deleted/voided.' };
+      }
+
+      const prodRes = await tx.query<{
+        id: string;
+        name: string;
+        flavour_id: string | null;
+        stock_units: number;
+        consumption_unit: string | null;
+      }>(
+        'SELECT id, name, flavour_id, stock_units, consumption_unit FROM products WHERE id = $1 FOR UPDATE',
+        [orig.product_id]
+      );
+      const prod = prodRes.rows[0];
+      if (!prod) {
+        return { status: 404 as const, error: 'Associated product not found' };
+      }
+
+      const qtyToReverse = Number(orig.total_scoops_received || 0);
+      const unitLabel = prod.consumption_unit || 'Scoop';
+      if (Number(prod.stock_units) < qtyToReverse) {
+        return {
+          status: 400 as const,
+          error: `Cannot delete purchase: ${prod.name} currently has ${prod.stock_units} ${unitLabel}(s) in stock, which is less than the ${qtyToReverse} ${unitLabel}(s) originally added by this purchase (some stock has already been sold or adjusted).`,
+        };
+      }
+
+      // Verify movement-level ledger traceability & running balance safety across subsequent sales/purchases/edits/adjustments
+      const purMovRes = await tx.query<{ id: string; created_at: string }>(
+        `SELECT id, created_at
+         FROM product_stock_movements
+         WHERE product_id = $1
+           AND reference_type = 'product_purchase'
+           AND reference_id = $2
+           AND movement_type IN ('PURCHASE', 'PURCHASE_EDIT')
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1`,
+        [prod.id, purchaseId]
+      );
+      const purMov = purMovRes.rows[0];
+      if (!purMov) {
+        return {
+          status: 400 as const,
+          error: `Cannot delete purchase: movement-level stock traceability is unavailable for this historical purchase of ${prod.name}.`,
+        };
+      }
+
+      const subsequentMovsRes = await tx.query<{
+        id: string;
+        movement_type: string;
+        reference_type: string | null;
+        reference_id: string | null;
+        quantity_delta: number;
+        balance_after: number;
+      }>(
+        `SELECT id, movement_type, reference_type, reference_id, quantity_delta, balance_after
+         FROM product_stock_movements
+         WHERE product_id = $1
+           AND (created_at > $2 OR (created_at = $2 AND id >= $3))
+         ORDER BY created_at ASC, id ASC`,
+        [prod.id, purMov.created_at, purMov.id]
+      );
+      let removedFromPurchaseSoFar = 0;
+      for (const m of subsequentMovsRes.rows) {
+        if (m.reference_type === 'product_purchase' && m.reference_id === purchaseId) {
+          removedFromPurchaseSoFar += Number(m.quantity_delta);
+        } else if (m.movement_type === 'MANUAL_ADJUSTMENT') {
+          return {
+            status: 400 as const,
+            error: `Cannot delete purchase: a manual stock adjustment occurred for ${prod.name} after this purchase, making exact reversal unsafe.`,
+          };
+        }
+        const simulatedBalance = Number(m.balance_after) - removedFromPurchaseSoFar;
+        if (simulatedBalance < 0) {
+          return {
+            status: 400 as const,
+            error: `Cannot delete purchase: subsequent sales or stock movements consumed stock added by this purchase (projected balance would drop to ${simulatedBalance} ${unitLabel}(s)).`,
+          };
+        }
+      }
+
+      if (prod.flavour_id) {
+        const flavRes = await tx.query<{ id: string; stock_units: number }>(
+          'SELECT id, stock_units FROM flavours WHERE id = $1 FOR UPDATE',
+          [prod.flavour_id]
+        );
+        if (flavRes.rows[0] && Number(flavRes.rows[0].stock_units) < qtyToReverse) {
+          return {
+            status: 400 as const,
+            error: `Cannot delete purchase: remaining flavour stock (${flavRes.rows[0].stock_units}) is less than ${qtyToReverse} ${unitLabel}(s) originally added.`,
+          };
+        }
+        await tx.query(
+          'UPDATE flavours SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2',
+          [qtyToReverse, prod.flavour_id]
+        );
+      }
+
+      const revProdRes = await tx.query<{ stock_units: number }>(
+        'UPDATE products SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units',
+        [qtyToReverse, prod.id]
+      );
+
+      await tx.query(
+        `INSERT INTO product_stock_movements (
+          product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+        ) VALUES ($1, $2, 'PURCHASE_REVERSAL', $3, $4, 'product_purchase', $5, $6, $7)`,
+        [
+          prod.id,
+          prod.flavour_id ?? null,
+          -qtyToReverse,
+          Number(revProdRes.rows[0]?.stock_units ?? 0),
+          purchaseId,
+          reason,
+          req.user!.id,
+        ]
+      );
+
+      await tx.query(
+        `UPDATE product_purchases
+         SET status = 'VOIDED', deleted_at = NOW(), deleted_by = $1, delete_reason = $2
+         WHERE id = $3`,
+        [req.user!.id, reason, purchaseId]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PRODUCT_PURCHASE_DELETED',
+          entityType: 'product_purchase',
+          entityId: purchaseId,
+          details: {
+            product_id: prod.id,
+            product_name: prod.name,
+            reversed_qty: qtyToReverse,
+            unit: unitLabel,
+            total_cost: Number(orig.total_cost),
+            reason,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return {
+        status: 200 as const,
+        reversedQty: qtyToReverse,
+        unit: unitLabel,
+        productName: prod.name,
+      };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      message: `Purchase reversed (-${outcome.reversedQty} ${outcome.unit}(s) from ${outcome.productName}) and archived in audit trail.`,
+      reversedQty: outcome.reversedQty,
+      unit: outcome.unit,
+    });
+  } catch (err) {
+    next(err);
   }
 });

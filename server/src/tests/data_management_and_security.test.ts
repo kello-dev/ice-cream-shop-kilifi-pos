@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -193,8 +196,36 @@ describe('Image Content Security & Admin Data Management Clearing', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ category: 'OPEN_ORDERS', password: env.seedAdminPassword, confirmed: true });
     expect(ephRes.status).toBe(503);
-    process.env.NODE_ENV = prevNodeEnv;
-    if (prevBackupDir !== undefined) process.env.BACKUP_DIR = prevBackupDir;
+
+    // Production WITH writable BACKUP_DIR succeeds, creates directory, writes unique backup, and restores
+    const durableTestDir = path.join(os.tmpdir(), `kilifi-durable-backup-${Date.now()}`);
+    process.env.BACKUP_DIR = durableTestDir;
+    try {
+      const sumDurable = await request(app)
+        .get('/api/data-management/summary')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(sumDurable.status).toBe(200);
+      expect(sumDurable.body.backupStorageMode).toBe('DURABLE_DISK');
+      expect(sumDurable.body.durableBackupConfigured).toBe(true);
+      expect(sumDurable.body.clearingAllowed).toBe(true);
+
+      const clearOrdersRes = await request(app)
+        .post('/api/data-management/clear')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ category: 'OPEN_ORDERS', password: env.seedAdminPassword, confirmed: true });
+      expect(clearOrdersRes.status).toBe(200);
+      expect(fs.existsSync(path.join(durableTestDir, clearOrdersRes.body.backupFile))).toBe(true);
+
+      const restoreOrdersRes = await request(app)
+        .post(`/api/data-management/backups/${clearOrdersRes.body.backupFile}/restore`)
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(restoreOrdersRes.status).toBe(200);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+      if (prevBackupDir !== undefined) process.env.BACKUP_DIR = prevBackupDir;
+      else delete process.env.BACKUP_DIR;
+      fs.rmSync(durableTestDir, { recursive: true, force: true });
+    }
 
     // Clear PURCHASES -> preserves 107 stock and writes opening_stock_snapshots
     const clearPurRes = await request(app)
