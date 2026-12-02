@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Mail, Save, ShieldAlert, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  Mail,
+  Monitor,
+  Save,
+  ShieldAlert,
+  Smartphone,
+  Trash2,
+} from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
@@ -76,26 +85,24 @@ export function SettingsPage() {
   const [emailErr, setEmailErr] = useState('');
   const [syncLogs, setSyncLogs] = useState<any[]>([]);
   const [dataCounts, setDataCounts] = useState<Record<string, number>>({});
-  const [clearingAllowed, setClearingAllowed] = useState(true);
-  const [backupStorageMode, setBackupStorageMode] = useState<string>('LOCAL_DEV');
   const [pendingClear, setPendingClear] = useState<ClearCategory | null>(null);
   const [clearPassword, setClearPassword] = useState('');
   const [clearConfirmed, setClearConfirmed] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [clearResult, setClearResult] = useState('');
   const [clearError, setClearError] = useState('');
+  const [installPromptEvent, setInstallPromptEvent] = useState<any>(null);
+  const [pwaInstalledMsg, setPwaInstalledMsg] = useState('');
+
+  const windowsInstallerUrl = (import.meta.env.VITE_WINDOWS_INSTALLER_URL as string | undefined)?.trim() || '';
 
   const loadDataSummary = async () => {
     if (user?.role !== 'ADMIN') return;
     try {
       const res = await apiRequest<{
         counts: Record<string, number>;
-        clearingAllowed?: boolean;
-        backupStorageMode?: string;
       }>('/data-management/summary');
       setDataCounts(res.counts || {});
-      setClearingAllowed(res.clearingAllowed !== false);
-      setBackupStorageMode(res.backupStorageMode || 'LOCAL_DEV');
     } catch {
       // Ignore when offline
     }
@@ -104,7 +111,26 @@ export function SettingsPage() {
   useEffect(() => {
     getSyncLogs().then(setSyncLogs);
     loadDataSummary();
+
+    const handleBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(e);
+    };
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    };
   }, [user?.role]);
+
+  const handleInstallAndroidPwa = async () => {
+    if (!installPromptEvent) return;
+    installPromptEvent.prompt();
+    const choice = await installPromptEvent.userChoice;
+    if (choice?.outcome === 'accepted') {
+      setPwaInstalledMsg('Kilifi POS app installation started.');
+      setInstallPromptEvent(null);
+    }
+  };
 
   const handleConfirmClear = async () => {
     if (!pendingClear || clearing) return;
@@ -117,7 +143,6 @@ export function SettingsPage() {
         category: string;
         deletedCounts: Record<string, number>;
         openingSnapshotsRecorded: number;
-        backupFile: string;
       }>('/data-management/clear', {
         method: 'POST',
         body: JSON.stringify({
@@ -128,9 +153,9 @@ export function SettingsPage() {
       });
       const totalDeleted = Object.values(res.deletedCounts || {}).reduce((s, n) => s + Number(n || 0), 0);
       setClearResult(
-        `Cleared ${res.category} (${totalDeleted} records removed). Verified backup created: ${res.backupFile}` +
+        `Cleared ${res.category} (${totalDeleted} records removed).` +
           (res.openingSnapshotsRecorded > 0
-            ? ` • ${res.openingSnapshotsRecorded} opening stock snapshots recorded.`
+            ? ` ${res.openingSnapshotsRecorded} opening stock snapshots recorded.`
             : '')
       );
       setPendingClear(null);
@@ -366,6 +391,121 @@ export function SettingsPage() {
         </div>
       )}
 
+      <div className="rounded-2xl border border-kilifi-cream-border bg-white p-6 shadow-sm space-y-4 lg:col-span-2">
+        <div>
+          <h2 className="font-display text-xl font-bold text-kilifi-chocolate flex items-center gap-2">
+            <Download className="h-5 w-5 text-kilifi-pink" />
+            Downloads &amp; Installation
+          </h2>
+          <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+            Install the POS on Windows terminals or Android devices for fast offline-ready operation.
+          </p>
+        </div>
+
+        {pwaInstalledMsg && (
+          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800">
+            {pwaInstalledMsg}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Windows PC Application Card */}
+          <div className="rounded-2xl border border-kilifi-cream-border bg-kilifi-cream-warm p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="rounded-xl bg-white p-2 border border-kilifi-cream-border text-kilifi-pink">
+                    <Monitor className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-sm text-kilifi-chocolate">Windows PC Application</h3>
+                    <p className="text-[11px] text-kilifi-chocolate-soft">
+                      Platform: Windows (64-bit Desktop) &bull; Version 1.0.0
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs text-kilifi-chocolate-soft">
+                Full Electron desktop terminal (<code className="text-[11px]">Ice Cream Shop Kilifi POS Setup 1.0.0.exe</code>). Supports offline sales and automatically synchronises pending transactions when internet connectivity returns.
+              </p>
+              <div className="rounded-xl bg-white border border-kilifi-cream-border p-3 text-xs text-kilifi-chocolate space-y-1">
+                <div className="font-semibold">Installation Guide:</div>
+                <ol className="list-decimal pl-4 space-y-0.5 text-kilifi-chocolate-soft">
+                  <li>Download and run the Windows NSIS installer (<code>Setup 1.0.0.exe</code>).</li>
+                  <li>Follow the setup wizard to create a Desktop &amp; Start Menu shortcut.</li>
+                  <li>Launch the app and connect to the live POS URL on first run.</li>
+                </ol>
+              </div>
+            </div>
+
+            {windowsInstallerUrl ? (
+              <a
+                href={windowsInstallerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-kilifi-pink px-4 py-2.5 text-xs font-bold text-white hover:bg-kilifi-pink-dark transition"
+              >
+                <Download className="h-4 w-4" />
+                Download Windows Application (v1.0.0)
+              </a>
+            ) : (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <strong>Installer Not Yet Published:</strong> Built locally at{' '}
+                <code>desktop/dist/Ice Cream Shop Kilifi POS Setup 1.0.0.exe</code>. Publish via GitHub Releases and set <code>VITE_WINDOWS_INSTALLER_URL</code> to enable direct download.
+              </div>
+            )}
+          </div>
+
+          {/* Android Mobile Application (PWA) Card */}
+          <div className="rounded-2xl border border-kilifi-cream-border bg-kilifi-cream-warm p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="rounded-xl bg-white p-2 border border-kilifi-cream-border text-kilifi-pink">
+                    <Smartphone className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-sm text-kilifi-chocolate">Android Mobile Application</h3>
+                    <p className="text-[11px] text-kilifi-chocolate-soft">
+                      Platform: Android (Progressive Web App) &bull; Version 1.0.0
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <p className="text-xs text-kilifi-chocolate-soft">
+                Installable Progressive Web App (no separate APK required). Works offline after the initial successful load and login, and synchronises pending offline transactions automatically when connectivity returns.
+              </p>
+              <div className="rounded-xl bg-white border border-kilifi-cream-border p-3 text-xs text-kilifi-chocolate space-y-1">
+                <div className="font-semibold">Chrome Android Installation:</div>
+                <ol className="list-decimal pl-4 space-y-0.5 text-kilifi-chocolate-soft">
+                  <li>Open the live HTTPS POS URL in <strong>Google Chrome</strong> on Android.</li>
+                  <li>Tap the browser menu (<strong>&#8942;</strong>) and choose <strong>Install App</strong> or <strong>Add to Home Screen</strong>.</li>
+                  <li>Open <strong>Kilifi POS</strong> from your Home Screen while online once to cache the app.</li>
+                </ol>
+                <p className="text-[11px] text-amber-800 pt-1">
+                  <strong>Note:</strong> M-Pesa payments cannot be verified offline; offline M-Pesa entries remain <em>NOT CONFIRMED</em> until synced and verified online.
+                </p>
+              </div>
+            </div>
+
+            {installPromptEvent ? (
+              <button
+                type="button"
+                onClick={handleInstallAndroidPwa}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-kilifi-pink px-4 py-2.5 text-xs font-bold text-white hover:bg-kilifi-pink-dark transition"
+              >
+                <Download className="h-4 w-4" />
+                Install Android App (PWA)
+              </button>
+            ) : (
+              <div className="rounded-xl border border-kilifi-cream-border bg-white px-3 py-2 text-xs text-kilifi-chocolate-soft text-center">
+                Use Chrome&apos;s <strong>Install App</strong> / <strong>Add to Home Screen</strong> menu on Android to install.
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
       {user?.role === 'ADMIN' && (
         <div className="rounded-2xl border border-red-200 bg-white p-6 shadow-sm space-y-4 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -375,16 +515,11 @@ export function SettingsPage() {
                 Data Management (Admin Only)
               </h2>
               <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
-                Selectively clear operational history with automatic verified backups, opening-stock preservation, and password re-authentication.
+                Selectively clear operational history with opening-stock preservation, audit logging, and password re-authentication.
               </p>
             </div>
           </div>
 
-          {!clearingAllowed && (
-            <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 text-xs text-amber-900">
-              <strong>Durable Backup Required ({backupStorageMode}):</strong> Destructive clearing is blocked in production because local container storage is ephemeral. Configure a persistent disk via <code>BACKUP_DIR</code> before clearing operational records.
-            </div>
-          )}
           {clearResult && (
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800">
               {clearResult}
@@ -413,14 +548,13 @@ export function SettingsPage() {
                 </div>
                 <button
                   type="button"
-                  disabled={!clearingAllowed}
                   onClick={() => {
                     setClearError('');
                     setClearPassword('');
                     setClearConfirmed(false);
                     setPendingClear(opt.id);
                   }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 transition disabled:opacity-40"
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 transition"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {opt.buttonLabel}
@@ -435,14 +569,13 @@ export function SettingsPage() {
             </div>
             <button
               type="button"
-              disabled={!clearingAllowed}
               onClick={() => {
                 setClearError('');
                 setClearPassword('');
                 setClearConfirmed(false);
                 setPendingClear('ALL');
               }}
-              className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-red-700 shadow-sm transition disabled:opacity-40"
+              className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-red-700 shadow-sm transition"
             >
               <AlertTriangle className="h-4 w-4" />
               CLEAR ALL OPERATIONAL HISTORY
@@ -485,7 +618,7 @@ export function SettingsPage() {
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 space-y-1">
               <div className="font-bold">Always Preserved:</div>
               <p>
-                User accounts, menu &amp; water products, categories, flavours, prices, images, official shop logo, suppliers, current physical stock quantities (with opening-stock snapshot), settings, migrations, and security audit logs. A verified backup is created before execution.
+                User accounts, menu &amp; water products, categories, flavours, prices, images, official shop logo, suppliers, current physical stock quantities (with opening-stock snapshot), settings, migrations, and security audit logs.
               </p>
             </div>
 
@@ -514,7 +647,7 @@ export function SettingsPage() {
                   className="mt-0.5"
                 />
                 <span>
-                  I understand this clears the selected operational records after creating a verified backup.
+                  I understand this permanently clears the selected operational records and cannot be undone.
                 </span>
               </label>
             </div>
@@ -534,7 +667,7 @@ export function SettingsPage() {
                 onClick={handleConfirmClear}
                 className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
               >
-                {clearing ? 'Backing Up & Clearing...' : 'Confirm & Clear'}
+                {clearing ? 'Clearing...' : 'Confirm & Clear'}
               </button>
             </div>
           </div>

@@ -27,32 +27,8 @@ type ClearCategory = (typeof CLEAR_CATEGORIES)[number];
 
 let clearLock = false;
 
-function getBackupConfig() {
-  const customDir = process.env.BACKUP_DIR?.trim() || '';
-  const isHostedProd =
-    process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
-  let durableConfigured = false;
-  if (customDir) {
-    try {
-      const resolved = path.resolve(customDir);
-      fs.mkdirSync(resolved, { recursive: true });
-      fs.accessSync(resolved, fs.constants.W_OK);
-      durableConfigured = true;
-    } catch {
-      durableConfigured = false;
-    }
-  }
-  const clearingAllowed = !isHostedProd || durableConfigured;
-  const backupStorageMode = isHostedProd
-    ? durableConfigured
-      ? 'DURABLE_DISK'
-      : 'EPHEMERAL_BLOCKED'
-    : 'LOCAL_DEV';
-  return { customDir, isHostedProd, durableConfigured, clearingAllowed, backupStorageMode };
-}
-
 function getBackupDir(): string {
-  const { customDir } = getBackupConfig();
+  const customDir = process.env.BACKUP_DIR?.trim() || '';
   const dir = customDir ? path.resolve(customDir) : path.resolve(process.cwd(), 'backups');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
@@ -155,7 +131,6 @@ dataManagementRouter.get('/summary', async (_req, res, next) => {
       db.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM open_orders'),
     ]);
 
-    const cfg = getBackupConfig();
     res.json({
       counts: {
         SALES: sales.rows[0]?.count ?? 0,
@@ -165,9 +140,8 @@ dataManagementRouter.get('/summary', async (_req, res, next) => {
         SHIFTS: shifts.rows[0]?.count ?? 0,
         OPEN_ORDERS: openOrders.rows[0]?.count ?? 0,
       },
-      durableBackupConfigured: cfg.durableConfigured,
-      clearingAllowed: cfg.clearingAllowed,
-      backupStorageMode: cfg.backupStorageMode,
+      clearingAllowed: true,
+      backupRequired: false,
     });
   } catch (err) {
     next(err);
@@ -210,26 +184,6 @@ dataManagementRouter.post('/clear', async (req, res, next) => {
     const validPassword = await verifyPassword(password, admin.password_hash);
     if (!validPassword) {
       res.status(401).json({ error: 'Incorrect administrator password.' });
-      return;
-    }
-
-    const cfg = getBackupConfig();
-    if (!cfg.clearingAllowed) {
-      res.status(503).json({
-        error:
-          'Clearing blocked: durable backup storage (BACKUP_DIR on a persistent disk) is not configured. Container storage is ephemeral.',
-      });
-      return;
-    }
-
-    // Create & verify backup BEFORE any deletion
-    let backup: { filename: string; filePath: string; sha256: string };
-    try {
-      backup = await createVerifiedBackup(category, admin.id);
-    } catch (backupErr: any) {
-      res.status(500).json({
-        error: `Clearing aborted: failed to create verified backup (${backupErr?.message || 'unknown error'}).`,
-      });
       return;
     }
 
@@ -336,8 +290,6 @@ dataManagementRouter.post('/clear', async (req, res, next) => {
             category,
             deletedCounts,
             openingSnapshotsRecorded,
-            backupFile: backup.filename,
-            backupSha256: backup.sha256,
           },
         },
         tx
@@ -349,13 +301,20 @@ dataManagementRouter.post('/clear', async (req, res, next) => {
       category,
       deletedCounts,
       openingSnapshotsRecorded,
-      backupFile: backup.filename,
-      backupSha256: backup.sha256,
     });
   } catch (err) {
     next(err);
   } finally {
     clearLock = false;
+  }
+});
+
+dataManagementRouter.post('/backup', async (req, res, next) => {
+  try {
+    const backup = await createVerifiedBackup('ALL', req.user!.id);
+    res.json({ success: true, backupFile: backup.filename, backupSha256: backup.sha256 });
+  } catch (err) {
+    next(err);
   }
 });
 

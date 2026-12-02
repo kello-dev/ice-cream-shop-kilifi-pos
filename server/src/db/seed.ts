@@ -202,8 +202,8 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
 
     for (const item of SPECIAL_DESSERTS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
-         VALUES ($1, NULL, $2, $3, NULL, $4)
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url, purchase_unit, consumption_unit, scoops_per_packet)
+         VALUES ($1, NULL, $2, $3, NULL, $4, 'Serving', 'Serving', 1)
          ON CONFLICT (category_id, name) DO UPDATE SET
            image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
         [categoryIds['Special desserts'], item.name, item.price, PRODUCT_IMAGES[`Special desserts:${item.name}`] ?? null]
@@ -221,8 +221,8 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
     }
 
     await tx.query(
-      `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
-       VALUES ($1, NULL, 'Medium Milkshake', 450, NULL, $2)
+      `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url, purchase_unit, consumption_unit, scoops_per_packet)
+       VALUES ($1, NULL, 'Medium Milkshake', 450, NULL, $2, 'Serving', 'Serving', 1)
        ON CONFLICT (category_id, name) DO UPDATE SET
          image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
       [categoryIds['Milkshakes'], PRODUCT_IMAGES['Milkshakes:Medium Milkshake']]

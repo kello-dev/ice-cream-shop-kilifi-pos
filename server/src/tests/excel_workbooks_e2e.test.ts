@@ -11,6 +11,7 @@ import {
   buildSalesReportSheets,
   buildStockReportSheets,
 } from '../../../client/src/utils/excelExport.js';
+import { prepareStockReportExportData } from '../../../client/src/utils/stockReportSync.js';
 
 const require = createRequire(import.meta.url);
 const writeXlsxFileNode = require('../../../client/node_modules/write-excel-file/node/index.cjs');
@@ -272,5 +273,193 @@ describe('Real .xlsx Workbook Generation & OOXML Content Verification', () => {
     expect(stkAll).toContain('21');
     expect(stkAll).toContain('29');
     expect(stkAll).toContain('28');
+  });
+
+  it('prevents duplicate counting across offline sync/export timing and surfaces INCOMPLETE_HISTORY warnings in Excel', async () => {
+    // Shared simulated state for offline queue + server ledger
+    let pendingSales: any[] = [
+      {
+        clientTxId: 'sale-uuid-1',
+        receiptNumber: 'KLF-OFF-1',
+        terminalId: 'T-1',
+        cashierId: 'u-1',
+        cashierName: 'Cashier',
+        items: [{ productId: 'p-vanilla', productName: 'Vanilla', categoryName: 'Daily', quantity: 3, unitPrice: 150, lineTotal: 450 }],
+        subtotal: 450,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 450,
+        paymentMethod: 'CASH',
+        soldAt: '2026-12-02T10:00:00.000Z',
+        syncStatus: 'PENDING',
+      },
+      // Duplicate entry with identical clientTxId -> must be deduplicated
+      {
+        clientTxId: 'sale-uuid-1',
+        receiptNumber: 'KLF-OFF-1',
+        terminalId: 'T-1',
+        cashierId: 'u-1',
+        cashierName: 'Cashier',
+        items: [{ productId: 'p-vanilla', productName: 'Vanilla', categoryName: 'Daily', quantity: 3, unitPrice: 150, lineTotal: 450 }],
+        subtotal: 450,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 450,
+        paymentMethod: 'CASH',
+        soldAt: '2026-12-02T10:00:00.000Z',
+        syncStatus: 'PENDING',
+      },
+    ];
+    let pendingPurchases: any[] = [
+      {
+        clientPurchaseId: 'pur-uuid-1',
+        productId: 'p-vanilla',
+        productName: 'Vanilla',
+        categoryName: 'Daily',
+        supplierId: 'sup-1',
+        supplierName: 'Dairy',
+        packetsPurchased: 2,
+        scoopsPerPacket: 10,
+        purchaseUnit: 'Packet',
+        subtotal: 2000,
+        vatTreatment: 'EXEMPT',
+        vatRate: 0,
+        vatAmount: 0,
+        totalCost: 2000,
+        purchaseDate: '2026-12-02',
+        actorName: 'Admin',
+        createdAt: '2026-12-02T09:00:00.000Z',
+        syncStatus: 'PENDING',
+      },
+    ];
+
+    const cachedSnapshot = [
+      {
+        product_id: 'p-vanilla',
+        product_name: 'Vanilla',
+        category_name: 'Daily',
+        unit: 'Scoop',
+        opening_stock: 10,
+        purchased_qty: 0,
+        sold_qty: 0,
+        adjustments: 0,
+        closing_stock: 10,
+        low_stock_threshold: 5,
+        reconstruction_status: 'COMPLETE',
+      },
+    ];
+
+    // 1. Offline export with pending sale (-3) and pending purchase (+20) -> 10 + 20 - 3 = 27 (counted once!)
+    const offlinePrepared = await prepareStockReportExportData({
+      isOnline: false,
+      appliedFrom: '2026-12-02',
+      appliedTo: '2026-12-02',
+      cachedStockRows: cachedSnapshot,
+      fetchLiveOverview: async () => {
+        throw new Error('offline');
+      },
+      getPendingSales: async () => pendingSales,
+      getPendingPurchases: async () => pendingPurchases,
+      lastSyncedAt: '2026-12-02T08:00:00.000Z',
+    });
+    expect(offlinePrepared.isOffline).toBe(true);
+    expect(offlinePrepared.totalPendingApplied).toBe(2);
+    expect(offlinePrepared.rows[0].purchased_qty).toBe(20);
+    expect(offlinePrepared.rows[0].sold_qty).toBe(3);
+    expect(offlinePrepared.rows[0].closing_stock).toBe(27);
+
+    const offlineXml = Object.values(
+      await generateAndParseWorkbook(
+        buildStockReportSheets(offlinePrepared.rows, {
+          dateRangeLabel: offlinePrepared.dateRangeLabel,
+          isOffline: offlinePrepared.isOffline,
+          lastSyncedAt: offlinePrepared.lastSyncedAt,
+          pendingCount: offlinePrepared.totalPendingApplied,
+        }),
+        'stock-offline.xlsx'
+      )
+    ).join('\n');
+    expect(offlineXml).toContain('OFFLINE DATA (Locally cached + pending)');
+    expect(offlineXml).toContain('2 unsynchronised offline transaction(s)');
+
+    // 2. Reconnection + sync + immediate export -> sync clears pending queues, live server returns 27, NO double count!
+    let liveServerRows = [
+      {
+        product_id: 'p-vanilla',
+        product_name: 'Vanilla',
+        category_name: 'Daily',
+        unit: 'Scoop',
+        opening_stock: 10,
+        purchased_qty: 20,
+        sold_qty: 3,
+        adjustments: 0,
+        closing_stock: 27,
+        low_stock_threshold: 5,
+        reconstruction_status: 'COMPLETE',
+      },
+      {
+        product_id: 'p-legacy',
+        product_name: 'Legacy Sundae',
+        category_name: 'Special desserts',
+        unit: 'Serving',
+        opening_stock: null,
+        purchased_qty: 0,
+        sold_qty: 2,
+        adjustments: 0,
+        closing_stock: 4,
+        low_stock_threshold: 5,
+        reconstruction_status: 'INCOMPLETE_HISTORY',
+        reconstruction_note: 'Pre-ledger historical purchases/sales lack movement-level entries.',
+      },
+    ];
+
+    let capturedQs = '';
+    const syncedPrepared = await prepareStockReportExportData({
+      isOnline: true,
+      appliedFrom: '2026-12-02',
+      appliedTo: '2026-12-02',
+      cachedStockRows: cachedSnapshot, // Intentionally stale snapshot
+      syncPending: async () => {
+        pendingSales = [];
+        pendingPurchases = [];
+      },
+      fetchLiveOverview: async (qs) => {
+        capturedQs = qs;
+        return { stockBalance: liveServerRows };
+      },
+      getPendingSales: async () => pendingSales,
+      getPendingPurchases: async () => pendingPurchases,
+      lastSyncedAt: '2026-12-02T08:00:00.000Z',
+    });
+
+    expect(capturedQs).toContain('from=');
+    expect(capturedQs).toContain('to=');
+    expect(syncedPrepared.isOffline).toBe(false);
+    expect(syncedPrepared.usedLiveServer).toBe(true);
+    expect(syncedPrepared.totalPendingApplied).toBe(0);
+    expect(syncedPrepared.rows[0].purchased_qty).toBe(20); // NOT 40
+    expect(syncedPrepared.rows[0].sold_qty).toBe(3); // NOT 6
+    expect(syncedPrepared.rows[0].closing_stock).toBe(27);
+
+    // 3. Export after report refresh & verify INCOMPLETE_HISTORY warning + UNVERIFIED opening in Excel
+    const onlineXml = Object.values(
+      await generateAndParseWorkbook(
+        buildStockReportSheets(syncedPrepared.rows, {
+          dateRangeLabel: syncedPrepared.dateRangeLabel,
+          isOffline: syncedPrepared.isOffline,
+          lastSyncedAt: syncedPrepared.lastSyncedAt,
+          pendingCount: syncedPrepared.totalPendingApplied,
+        }),
+        'stock-online.xlsx'
+      )
+    ).join('\n');
+    expect(onlineXml).toContain('ONLINE (Live Server)');
+    expect(onlineXml).toContain('0 unsynchronised offline transaction(s)');
+    expect(onlineXml).toContain('History Integrity Warning');
+    expect(onlineXml).toContain('INCOMPLETE_HISTORY');
+    expect(onlineXml).toContain('Reconstruction Status');
+    expect(onlineXml).toContain('Reconstruction Note');
+    expect(onlineXml).toContain('UNVERIFIED');
+    expect(onlineXml).toContain('Pre-ledger historical purchases/sales lack movement-level entries.');
   });
 });

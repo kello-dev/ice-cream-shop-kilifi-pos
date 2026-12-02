@@ -41,6 +41,9 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     paymentBreakdownRes,
     productStockRes,
     purchaseByProductRes,
+    allProductsStockRes,
+    ledgerByProductRes,
+    legacyActivityRes,
   ] = await Promise.all([
     db.query(
       `SELECT
@@ -213,6 +216,73 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
        GROUP BY pp.product_id`,
       params
     ),
+    db.query<{
+      product_id: string;
+      product_name: string;
+      category_name: string;
+      current_stock: number;
+      low_stock_threshold: number;
+      scoops_per_packet: number;
+      purchase_unit: string;
+      consumption_unit: string;
+      is_active: boolean;
+    }>(
+      `SELECT p.id AS product_id, p.name AS product_name, c.name AS category_name,
+              p.stock_units::int AS current_stock, p.low_stock_threshold::int,
+              p.scoops_per_packet::float, p.purchase_unit, p.consumption_unit, p.is_active
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       ORDER BY c.sort_order ASC, p.name ASC`
+    ),
+    db.query<{
+      product_id: string;
+      total_movements: number;
+      after_delta: number;
+      period_purchased: number;
+      period_sold: number;
+      period_adjustments: number;
+    }>(
+      `SELECT m.product_id,
+              COUNT(*)::int AS total_movements,
+              COALESCE(SUM(m.quantity_delta) FILTER (WHERE $2::timestamptz IS NOT NULL AND m.created_at > $2::timestamptz), 0)::int AS after_delta,
+              COALESCE(SUM(m.quantity_delta) FILTER (
+                WHERE m.movement_type IN ('PURCHASE', 'PURCHASE_EDIT', 'PURCHASE_REVERSAL')
+                  AND ($1::timestamptz IS NULL OR m.created_at >= $1::timestamptz)
+                  AND ($2::timestamptz IS NULL OR m.created_at <= $2::timestamptz)
+              ), 0)::int AS period_purchased,
+              (-1 * COALESCE(SUM(m.quantity_delta) FILTER (
+                WHERE m.movement_type IN ('SALE', 'REFUND')
+                  AND ($1::timestamptz IS NULL OR m.created_at >= $1::timestamptz)
+                  AND ($2::timestamptz IS NULL OR m.created_at <= $2::timestamptz)
+              ), 0))::int AS period_sold,
+              COALESCE(SUM(m.quantity_delta) FILTER (
+                WHERE m.movement_type = 'MANUAL_ADJUSTMENT'
+                  AND ($1::timestamptz IS NULL OR m.created_at >= $1::timestamptz)
+                  AND ($2::timestamptz IS NULL OR m.created_at <= $2::timestamptz)
+              ), 0)::int AS period_adjustments
+       FROM product_stock_movements m
+       GROUP BY m.product_id`,
+      [from, to]
+    ),
+    db.query<{
+      product_id: string;
+      all_time_sales: number;
+      all_time_purchases: number;
+      period_sales: number;
+    }>(
+      `SELECT p.id AS product_id,
+              (SELECT COUNT(*)::int FROM sale_items si WHERE si.product_id = p.id) AS all_time_sales,
+              (SELECT COUNT(*)::int FROM product_purchases pp WHERE pp.product_id = p.id AND COALESCE(pp.status, 'ACTIVE') = 'ACTIVE') AS all_time_purchases,
+              (SELECT COALESCE(SUM(si.quantity), 0)::int
+               FROM sale_items si
+               JOIN sales s ON s.id = si.sale_id
+               WHERE si.product_id = p.id AND s.status != 'REFUNDED'
+                 AND ($1::timestamptz IS NULL OR s.sold_at >= $1::timestamptz)
+                 AND ($2::timestamptz IS NULL OR s.sold_at <= $2::timestamptz)
+              ) AS period_sales
+       FROM products p`,
+      [from, to]
+    ),
   ]);
 
   const rawSummary = summaryRes.rows[0];
@@ -297,28 +367,97 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     purchasedByProduct.set(row.product_id, Number(row.purchased_qty || 0));
   }
 
-  const stockBalance = productStockRes.rows.map((p) => {
-    const purchasedQty = purchasedByProduct.get(p.product_id) ?? 0;
-    const soldQty = Number(p.total_sold_deducted || 0);
-    const closingStock = Number(p.current_stock || 0);
-    const openingStock = Math.max(0, closingStock - purchasedQty + soldQty);
-    const adjustments = closingStock - (openingStock + purchasedQty - soldQty);
-    return {
-      product_id: p.product_id,
-      product_name: p.product_name,
-      category_name: p.category_name,
-      unit: p.consumption_unit || 'Scoop',
-      purchase_unit: p.purchase_unit || 'Packet',
-      scoops_per_packet: Number(p.scoops_per_packet || 1),
-      opening_stock: openingStock,
-      purchased_qty: purchasedQty,
-      sold_qty: soldQty,
-      adjustments,
-      closing_stock: closingStock,
-      low_stock_threshold: Number(p.low_stock_threshold || 0),
-      status: closingStock > 0 ? 'IN STOCK' : 'OUT OF STOCK',
-    };
-  });
+  const ledgerMap = new Map<
+    string,
+    {
+      total_movements: number;
+      after_delta: number;
+      period_purchased: number;
+      period_sold: number;
+      period_adjustments: number;
+    }
+  >();
+  for (const row of ledgerByProductRes.rows) {
+    ledgerMap.set(row.product_id, row);
+  }
+
+  const legacyMap = new Map<
+    string,
+    { all_time_sales: number; all_time_purchases: number; period_sales: number }
+  >();
+  for (const row of legacyActivityRes.rows) {
+    legacyMap.set(row.product_id, row);
+  }
+
+  const computeStockStatus = (closing: number, threshold: number) => {
+    if (closing <= 0) return 'OUT OF STOCK';
+    if (closing <= threshold) return 'LOW STOCK';
+    return 'IN STOCK';
+  };
+
+  const stockBalance = allProductsStockRes.rows
+    .map((p) => {
+      const ledger = ledgerMap.get(p.product_id);
+      const legacy = legacyMap.get(p.product_id);
+      const liveStock = Number(p.current_stock || 0);
+      const threshold = Number(p.low_stock_threshold || 0);
+
+      let closingStock = liveStock;
+      let purchasedQty = 0;
+      let soldQty = 0;
+      let adjustments = 0;
+      let openingStock: number | null = liveStock;
+      let reconstructionStatus: 'COMPLETE' | 'INCOMPLETE_HISTORY' = 'COMPLETE';
+      let reconstructionNote: string | null = null;
+
+      if (ledger && ledger.total_movements > 0) {
+        closingStock = to ? Math.max(0, liveStock - Number(ledger.after_delta || 0)) : liveStock;
+        purchasedQty = Number(ledger.period_purchased || 0);
+        soldQty = Number(ledger.period_sold || 0);
+        adjustments = Number(ledger.period_adjustments || 0);
+        openingStock = closingStock - purchasedQty + soldQty - adjustments;
+        if (openingStock < 0) {
+          openingStock = null;
+          reconstructionStatus = 'INCOMPLETE_HISTORY';
+          reconstructionNote = 'Pre-ledger opening balance missing; opening stock cannot be verified.';
+        }
+      } else if (legacy && (legacy.all_time_sales > 0 || legacy.all_time_purchases > 0)) {
+        purchasedQty = purchasedByProduct.get(p.product_id) ?? 0;
+        soldQty = Number(legacy.period_sales || 0);
+        closingStock = liveStock;
+        openingStock = null;
+        adjustments = 0;
+        reconstructionStatus = 'INCOMPLETE_HISTORY';
+        reconstructionNote =
+          'Pre-ledger historical purchases/sales lack movement-level entries; opening stock and point-in-time adjustments cannot be reconstructed.';
+      }
+
+      const hasPeriodActivity =
+        purchasedQty !== 0 || soldQty !== 0 || adjustments !== 0 || closingStock > 0;
+      if (!p.is_active && !hasPeriodActivity) {
+        return null;
+      }
+
+      return {
+        product_id: p.product_id,
+        product_name: p.product_name,
+        category_name: p.category_name,
+        unit: p.consumption_unit || 'Scoop',
+        purchase_unit: p.purchase_unit || 'Packet',
+        scoops_per_packet: Number(p.scoops_per_packet || 1),
+        opening_stock: openingStock,
+        purchased_qty: purchasedQty,
+        sold_qty: soldQty,
+        adjustments,
+        closing_stock: closingStock,
+        low_stock_threshold: threshold,
+        is_active: p.is_active,
+        status: computeStockStatus(closingStock, threshold),
+        reconstruction_status: reconstructionStatus,
+        reconstruction_note: reconstructionNote,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
 
   const salesPerCashier = cashierOnlyId
     ? cashierPerfRes.rows.filter((c) => c.cashier_id === cashierOnlyId)

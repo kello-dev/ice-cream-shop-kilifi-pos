@@ -3,17 +3,23 @@ import { AlertCircle, Download, Printer, TrendingUp } from 'lucide-react';
 import { apiRequest, getAuthToken } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
-import { loadDataCache, saveDataCache } from '../db/indexedDb';
+import {
+  getPendingOfflinePurchases,
+  getPendingOfflineSales,
+  loadDataCache,
+  saveDataCache,
+} from '../db/indexedDb';
 import {
   exportExpendituresWorkbook,
   exportInHouseWorkbook,
   exportSalesReportWorkbook,
   exportStockReportWorkbook,
 } from '../utils/excelExport';
+import { prepareStockReportExportData } from '../utils/stockReportSync';
 
 export function ReportsPage() {
   const { user } = useAuth();
-  const { isOnline, pendingSales, pendingExpenditures, lastSyncedAt } = useSync();
+  const { isOnline, pendingSales, pendingPurchases, pendingExpenditures, lastSyncedAt, syncNow } = useSync();
   const isSupervisor = user?.role === 'ADMIN' || user?.role === 'MANAGER';
 
   const [tab, setTab] = useState<'SALES' | 'INVENTORY'>('SALES');
@@ -21,12 +27,16 @@ export function ReportsPage() {
   const [invData, setInvData] = useState<any | null>(null);
   const [from, setFrom] = useState(() => new Date().toISOString().slice(0, 10));
   const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10));
+  const [appliedFrom, setAppliedFrom] = useState(() => new Date().toISOString().slice(0, 10));
+  const [appliedTo, setAppliedTo] = useState(() => new Date().toISOString().slice(0, 10));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [isOfflineReport, setIsOfflineReport] = useState(false);
   const [reportCachedAt, setReportCachedAt] = useState<string | null>(null);
 
   const loadReports = async (customFrom = from, customTo = to) => {
+    setAppliedFrom(customFrom);
+    setAppliedTo(customTo);
     setLoading(true);
     setError('');
     try {
@@ -156,8 +166,8 @@ export function ReportsPage() {
     if (!isoDate) return true;
     const t = new Date(isoDate).getTime();
     if (Number.isNaN(t)) return true;
-    if (from && t < new Date(`${from}T00:00:00`).getTime()) return false;
-    if (to && t > new Date(`${to}T23:59:59.999`).getTime()) return false;
+    if (appliedFrom && t < new Date(`${appliedFrom}T00:00:00`).getTime()) return false;
+    if (appliedTo && t > new Date(`${appliedTo}T23:59:59.999`).getTime()) return false;
     return true;
   };
 
@@ -166,8 +176,8 @@ export function ReportsPage() {
     if (navigator.onLine) {
       try {
         const params = new URLSearchParams({ limit: '500' });
-        if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
-        if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+        if (appliedFrom) params.set('from', new Date(`${appliedFrom}T00:00:00`).toISOString());
+        if (appliedTo) params.set('to', new Date(`${appliedTo}T23:59:59.999`).toISOString());
         const res = await apiRequest<{ sales: any[] }>(`/sales?${params.toString()}`);
         salesRows = res.sales || [];
       } catch {
@@ -197,7 +207,7 @@ export function ReportsPage() {
       ...salesRows,
     ];
     await exportSalesReportWorkbook(merged, {
-      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
+      dateRangeLabel: appliedFrom || appliedTo ? `${appliedFrom || 'Start'} to ${appliedTo || 'Today'}` : 'All Dates',
       isOffline: !isOnline || isOfflineReport,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
     });
@@ -208,8 +218,8 @@ export function ReportsPage() {
     if (navigator.onLine) {
       try {
         const params = new URLSearchParams();
-        if (from) params.set('from', new Date(`${from}T00:00:00`).toISOString());
-        if (to) params.set('to', new Date(`${to}T23:59:59.999`).toISOString());
+        if (appliedFrom) params.set('from', new Date(`${appliedFrom}T00:00:00`).toISOString());
+        if (appliedTo) params.set('to', new Date(`${appliedTo}T23:59:59.999`).toISOString());
         const qs = params.toString();
         const res = await apiRequest<{ expenditures: any[] }>(`/expenditures${qs ? `?${qs}` : ''}`);
         expRows = res.expenditures || [];
@@ -239,7 +249,7 @@ export function ReportsPage() {
       ...expRows,
     ];
     await exportExpendituresWorkbook(merged, {
-      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
+      dateRangeLabel: appliedFrom || appliedTo ? `${appliedFrom || 'Start'} to ${appliedTo || 'Today'}` : 'All Dates',
       isOffline: !isOnline || isOfflineReport,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
     });
@@ -266,32 +276,34 @@ export function ReportsPage() {
   };
 
   const handleExportStockExcel = async () => {
-    const baseRows: any[] = data?.stockBalance || [];
-    const offlineSoldByProduct = new Map<string, number>();
-    for (const s of pendingSales) {
-      if (!matchesDateRange(s.soldAt)) continue;
-      for (const it of s.items) {
-        offlineSoldByProduct.set(
-          it.productId,
-          (offlineSoldByProduct.get(it.productId) || 0) + Number(it.quantity || 0)
-        );
-      }
-    }
-    const rows = baseRows.map((r) => {
-      const extraSold = offlineSoldByProduct.get(r.product_id) || 0;
-      const soldQty = Number(r.sold_qty || 0) + extraSold;
-      const closingStock = Math.max(0, Number(r.closing_stock || 0) - extraSold);
-      return {
-        ...r,
-        sold_qty: soldQty,
-        closing_stock: closingStock,
-        status: closingStock > 0 ? 'IN STOCK' : 'OUT OF STOCK',
-      };
-    });
-    await exportStockReportWorkbook(rows, {
-      dateRangeLabel: from || to ? `${from || 'Start'} to ${to || 'Today'}` : 'All Dates',
-      isOffline: !isOnline || isOfflineReport || pendingSales.length > 0,
+    const prepared = await prepareStockReportExportData({
+      isOnline: navigator.onLine && isOnline,
+      appliedFrom,
+      appliedTo,
+      cachedStockRows: data?.stockBalance || [],
+      syncPending: syncNow,
+      fetchLiveOverview: (qs) =>
+        apiRequest(isSupervisor ? `/reports/overview?${qs}` : `/reports/cashier?${qs}`),
+      getPendingSales: getPendingOfflineSales,
+      getPendingPurchases: getPendingOfflinePurchases,
       lastSyncedAt: reportCachedAt || lastSyncedAt,
+    });
+
+    if (prepared.refreshedOverview) {
+      setData(prepared.refreshedOverview);
+      setIsOfflineReport(false);
+      setReportCachedAt(prepared.lastSyncedAt);
+      void saveDataCache(`reports_${isSupervisor ? 'sup' : 'cash'}`, {
+        data: prepared.refreshedOverview,
+        invData,
+      }).catch(() => {});
+    }
+
+    await exportStockReportWorkbook(prepared.rows, {
+      dateRangeLabel: prepared.dateRangeLabel,
+      isOffline: prepared.isOffline,
+      lastSyncedAt: prepared.lastSyncedAt,
+      pendingCount: prepared.totalPendingApplied,
     });
   };
 
@@ -400,8 +412,48 @@ export function ReportsPage() {
 
       {(!isOnline || isOfflineReport) && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
-          <strong>OFFLINE DATA:</strong> Showing cached report metrics + {pendingSales.length} pending offline sales.
+          <strong>OFFLINE DATA:</strong> Showing cached report metrics + {pendingSales.length} pending offline sales
+          {pendingPurchases.length > 0 ? ` and ${pendingPurchases.length} pending offline purchases` : ''}.
           {reportCachedAt ? ` Last synced: ${new Date(reportCachedAt).toLocaleString()}` : ''}
+        </div>
+      )}
+
+      {(data?.stockBalance || []).some((r: any) => r.reconstruction_status === 'INCOMPLETE_HISTORY') && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900 space-y-2">
+          <div className="flex items-center gap-2 font-bold">
+            <AlertCircle className="h-4 w-4 text-red-700 shrink-0" />
+            <span>
+              INCOMPLETE HISTORICAL LEDGER ({(data.stockBalance as any[]).filter((r) => r.reconstruction_status === 'INCOMPLETE_HISTORY').length} product(s)):
+            </span>
+          </div>
+          <p>
+            Pre-ledger movements are missing for the products below. Historical opening balances cannot be fully verified and are flagged as{' '}
+            <code>INCOMPLETE_HISTORY</code> in both this view and the Stock Excel export.
+          </p>
+          <div className="overflow-x-auto rounded-lg border border-red-200 bg-white">
+            <table className="w-full text-left text-[11px]">
+              <thead className="bg-red-100/60 text-red-900">
+                <tr>
+                  <th className="px-2.5 py-1.5">Product</th>
+                  <th className="px-2.5 py-1.5">Reconstruction Status</th>
+                  <th className="px-2.5 py-1.5 text-right">Closing Stock</th>
+                  <th className="px-2.5 py-1.5">Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-red-100">
+                {(data.stockBalance as any[])
+                  .filter((r) => r.reconstruction_status === 'INCOMPLETE_HISTORY')
+                  .map((r) => (
+                    <tr key={r.product_id}>
+                      <td className="px-2.5 py-1.5 font-semibold">{r.product_name}</td>
+                      <td className="px-2.5 py-1.5 font-mono text-red-700">{r.reconstruction_status}</td>
+                      <td className="px-2.5 py-1.5 text-right font-semibold">{r.closing_stock}</td>
+                      <td className="px-2.5 py-1.5 text-red-800">{r.reconstruction_note || 'Missing pre-ledger movement history'}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

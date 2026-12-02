@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import request from 'supertest';
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -186,81 +183,106 @@ describe('Image Content Security & Admin Data Management Clearing', () => {
       .send({ category: 'OPEN_ORDERS', password: 'WrongPassword!', confirmed: true });
     expect(badPwdRes.status).toBe(401);
 
-    // Production without BACKUP_DIR blocks clearing (ephemeral container storage)
+    // Production WITHOUT BACKUP_DIR allows clearing (no EPHEMERAL_BLOCKED / no backup prerequisite)
     const prevNodeEnv = process.env.NODE_ENV;
+    const prevRender = process.env.RENDER;
     const prevBackupDir = process.env.BACKUP_DIR;
     process.env.NODE_ENV = 'production';
+    process.env.RENDER = 'true';
     delete process.env.BACKUP_DIR;
-    const ephRes = await request(app)
-      .post('/api/data-management/clear')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ category: 'OPEN_ORDERS', password: env.seedAdminPassword, confirmed: true });
-    expect(ephRes.status).toBe(503);
-
-    // Production WITH writable BACKUP_DIR succeeds, creates directory, writes unique backup, and restores
-    const durableTestDir = path.join(os.tmpdir(), `kilifi-durable-backup-${Date.now()}`);
-    process.env.BACKUP_DIR = durableTestDir;
     try {
-      const sumDurable = await request(app)
+      const sumProd = await request(app)
         .get('/api/data-management/summary')
         .set('Authorization', `Bearer ${adminToken}`);
-      expect(sumDurable.status).toBe(200);
-      expect(sumDurable.body.backupStorageMode).toBe('DURABLE_DISK');
-      expect(sumDurable.body.durableBackupConfigured).toBe(true);
-      expect(sumDurable.body.clearingAllowed).toBe(true);
+      expect(sumProd.status).toBe(200);
+      expect(sumProd.body.clearingAllowed).toBe(true);
+      expect(sumProd.body.backupRequired).toBe(false);
 
+      // 1. CLEAR OPEN_ORDERS in production mode with no BACKUP_DIR
       const clearOrdersRes = await request(app)
         .post('/api/data-management/clear')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({ category: 'OPEN_ORDERS', password: env.seedAdminPassword, confirmed: true });
       expect(clearOrdersRes.status).toBe(200);
-      expect(fs.existsSync(path.join(durableTestDir, clearOrdersRes.body.backupFile))).toBe(true);
-
-      const restoreOrdersRes = await request(app)
-        .post(`/api/data-management/backups/${clearOrdersRes.body.backupFile}/restore`)
-        .set('Authorization', `Bearer ${adminToken}`);
-      expect(restoreOrdersRes.status).toBe(200);
+      expect(clearOrdersRes.body.deletedCounts.open_orders).toBe(1);
     } finally {
       process.env.NODE_ENV = prevNodeEnv;
+      if (prevRender !== undefined) process.env.RENDER = prevRender;
+      else delete process.env.RENDER;
       if (prevBackupDir !== undefined) process.env.BACKUP_DIR = prevBackupDir;
       else delete process.env.BACKUP_DIR;
-      fs.rmSync(durableTestDir, { recursive: true, force: true });
     }
 
-    // Clear PURCHASES -> preserves 107 stock and writes opening_stock_snapshots
+    // 2. CLEAR SHIFTS
+    const clearShiftsRes = await request(app)
+      .post('/api/data-management/clear')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ category: 'SHIFTS', password: env.seedAdminPassword, confirmed: true });
+    expect(clearShiftsRes.status).toBe(200);
+    expect(clearShiftsRes.body.deletedCounts.shifts).toBe(1);
+
+    // 3. CLEAR EXPENDITURES
+    const clearExpRes = await request(app)
+      .post('/api/data-management/clear')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ category: 'EXPENDITURES', password: env.seedAdminPassword, confirmed: true });
+    expect(clearExpRes.status).toBe(200);
+    expect(clearExpRes.body.deletedCounts.daily_expenditures).toBe(1);
+
+    // 4. CLEAR IN_HOUSE (preserves normal M-PESA sale!)
+    const clearIhRes = await request(app)
+      .post('/api/data-management/clear')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ category: 'IN_HOUSE', password: env.seedAdminPassword, confirmed: true });
+    expect(clearIhRes.status).toBe(200);
+    expect(clearIhRes.body.deletedCounts.in_house_payments).toBe(1);
+
+    const sumAfterIh = await request(app)
+      .get('/api/data-management/summary')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(sumAfterIh.body.counts.IN_HOUSE).toBe(0);
+    expect(sumAfterIh.body.counts.SALES).toBe(1); // M-PESA sale intact
+    expect(sumAfterIh.body.counts.PURCHASES).toBe(1); // Purchase intact
+
+    // 5. CLEAR PURCHASES -> preserves 107 stock and writes opening_stock_snapshots
     const clearPurRes = await request(app)
       .post('/api/data-management/clear')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ category: 'PURCHASES', password: env.seedAdminPassword, confirmed: true });
     expect(clearPurRes.status).toBe(200);
     expect(clearPurRes.body.openingSnapshotsRecorded).toBeGreaterThan(0);
-    expect(clearPurRes.body.backupFile).toMatch(/^backup-purchases-/);
 
     const catAfterPur = await request(app)
       .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
-    const waterAfterPur = catAfterPur.body.products.find((p: any) => p.name === 'Water 500ml');
-    expect(waterAfterPur.stock_units).toBe(107);
+    expect(catAfterPur.body.products.find((p: any) => p.name === 'Water 500ml').stock_units).toBe(107);
 
-    // Verify sales were NOT cleared when PURCHASES was cleared
-    const sumAfterPur = await request(app)
-      .get('/api/data-management/summary')
+    // 6. CLEAR SALES -> preserves 107 stock
+    const clearSalesRes = await request(app)
+      .post('/api/data-management/clear')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ category: 'SALES', password: env.seedAdminPassword, confirmed: true });
+    expect(clearSalesRes.status).toBe(200);
+    expect(clearSalesRes.body.deletedCounts.sales).toBe(1);
+
+    const catAfterSales = await request(app)
+      .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
-    expect(sumAfterPur.body.counts.PURCHASES).toBe(0);
-    expect(sumAfterPur.body.counts.SALES).toBe(2);
+    expect(catAfterSales.body.products.find((p: any) => p.name === 'Water 500ml').stock_units).toBe(107);
 
-    // Restore from backup and verify purchase count returns
-    const restoreRes = await request(app)
-      .post(`/api/data-management/backups/${clearPurRes.body.backupFile}/restore`)
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(restoreRes.status).toBe(200);
+    // 7. Re-seed one record & run Master CLEAR ALL OPERATIONAL HISTORY
+    await request(app)
+      .post('/api/expenditures')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        purchasedByName: 'Admin',
+        description: 'Napkins',
+        category: 'Supplies',
+        quantity: 1,
+        unitOfMeasure: 'Pack',
+        unitCost: 150,
+      });
 
-    const sumAfterRestore = await request(app)
-      .get('/api/data-management/summary')
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(sumAfterRestore.body.counts.PURCHASES).toBe(1);
-
-    // Master CLEAR ALL OPERATIONAL HISTORY
     const clearAllRes = await request(app)
       .post('/api/data-management/clear')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -279,15 +301,26 @@ describe('Image Content Security & Admin Data Management Clearing', () => {
       OPEN_ORDERS: 0,
     });
 
-    // Physical stock (107), users, water products, and audit logs preserved
+    // Physical stock (107), users, water products, suppliers, settings, and audit logs preserved
     const catAfterAll = await request(app)
       .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(catAfterAll.body.products.find((p: any) => p.name === 'Water 500ml').stock_units).toBe(107);
+    expect(catAfterAll.body.settings.shop_info).toBeTruthy();
+
+    const usersAfterAll = await request(app)
+      .get('/api/users')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(usersAfterAll.body.users.length).toBeGreaterThanOrEqual(2);
+
+    const supAfterAll = await request(app)
+      .get('/api/purchases/suppliers')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(supAfterAll.body.suppliers.some((s: any) => s.id === supplierId)).toBe(true);
 
     const auditRes = await db.query(
       `SELECT COUNT(*)::int AS count FROM audit_logs WHERE action = 'DATA_MANAGEMENT_CLEAR'`
     );
-    expect(auditRes.rows[0].count).toBeGreaterThanOrEqual(2);
+    expect(auditRes.rows[0].count).toBe(7);
   });
 });

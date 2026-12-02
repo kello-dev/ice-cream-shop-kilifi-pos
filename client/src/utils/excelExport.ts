@@ -740,19 +740,32 @@ export async function exportInHouseWorkbook(
 
 export function buildStockReportSheets(
   stockRows: any[],
-  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null }
+  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null; pendingCount?: number }
 ): Sheet<Blob>[] {
   const generatedAt = new Date();
-  const statusSource = meta.isOffline ? 'OFFLINE DATA (Locally cached + pending)' : 'ONLINE (Live Server)';
+  const pendingCount = Number(meta.pendingCount || 0);
+  const incompleteCount = stockRows.filter((r) => r.reconstruction_status === 'INCOMPLETE_HISTORY').length;
+  const statusSource = meta.isOffline
+    ? 'OFFLINE DATA (Locally cached + pending)'
+    : pendingCount > 0
+      ? `ONLINE (Live Server + ${pendingCount} Unsynced Pending)`
+      : 'ONLINE (Live Server)';
   const infoRows: ReportInfoItem[] = [
     { label: 'Report Period', value: meta.dateRangeLabel },
     { label: 'Generated At', value: generatedAt },
     { label: 'Status / Source', value: statusSource },
+    { label: 'Pending Synchronisation', value: `${pendingCount} unsynchronised offline transaction(s)` },
     {
       label: 'Last Synchronised',
       value: meta.lastSyncedAt ? new Date(meta.lastSyncedAt) : 'Not yet synced',
     },
   ];
+  if (incompleteCount > 0) {
+    infoRows.push({
+      label: 'History Integrity Warning',
+      value: `WARNING: ${incompleteCount} product(s) have INCOMPLETE_HISTORY — pre-ledger movements are missing and historical balances cannot be fully verified.`,
+    });
+  }
 
   const headers: Row = [
     headerCell('Product'),
@@ -764,13 +777,17 @@ export function buildStockReportSheets(
     headerCell('Adjustments'),
     headerCell('Closing / Remaining Stock'),
     headerCell('Stock Status'),
+    headerCell('Reconstruction Status'),
+    headerCell('Reconstruction Note'),
   ];
 
   const unitTotals = new Map<string, { opening: number; purchased: number; sold: number; adjustments: number; closing: number }>();
 
   const rows: Row[] = stockRows.map((r) => {
     const unit = String(r.unit || r.consumption_unit || 'Scoop');
-    const opening = Number(r.opening_stock || 0);
+    const isIncomplete = r.reconstruction_status === 'INCOMPLETE_HISTORY';
+    const hasMissingOpening = isIncomplete || r.opening_stock === null || r.opening_stock === undefined;
+    const opening = hasMissingOpening ? 0 : Number(r.opening_stock);
     const purchased = Number(r.purchased_qty || 0);
     const sold = Number(r.sold_qty || 0);
     const adjustments = Number(r.adjustments || 0);
@@ -785,16 +802,29 @@ export function buildStockReportSheets(
       closing: prev.closing + closing,
     });
 
+    const threshold = Number(r.low_stock_threshold ?? 0);
+    const stockStatus =
+      r.status ||
+      (closing <= 0
+        ? 'OUT OF STOCK'
+        : threshold > 0 && closing <= threshold
+          ? 'LOW STOCK'
+          : 'IN STOCK');
+    const reconStatus = r.reconstruction_status === 'INCOMPLETE_HISTORY' ? 'INCOMPLETE_HISTORY' : 'COMPLETE';
+    const reconNote = String(r.reconstruction_note || '');
+
     return [
-      textCell(r.product_name || ''),
+      textCell(r.is_active === false ? `${r.product_name || ''} (Archived)` : r.product_name || ''),
       textCell(r.category_name || ''),
       textCell(unit),
-      numCell(opening),
+      hasMissingOpening ? textCell('UNVERIFIED') : numCell(opening),
       numCell(purchased),
       numCell(sold),
       numCell(adjustments),
       numCell(closing, true),
-      textCell(closing > 0 ? 'IN STOCK' : 'OUT OF STOCK'),
+      textCell(stockStatus),
+      textCell(reconStatus),
+      textCell(reconNote),
     ];
   });
 
@@ -833,6 +863,8 @@ export function buildStockReportSheets(
         { width: 14 },
         { width: 24 },
         { width: 16 },
+        { width: 22 },
+        { width: 42 },
       ],
     }),
     buildBrandedSheet({
@@ -854,7 +886,7 @@ export function buildStockReportSheets(
 
 export async function exportStockReportWorkbook(
   stockRows: any[],
-  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null }
+  meta: { dateRangeLabel: string; isOffline: boolean; lastSyncedAt: string | null; pendingCount?: number }
 ): Promise<void> {
   await downloadXlsx(
     buildStockReportSheets(stockRows, meta),
