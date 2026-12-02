@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
@@ -13,6 +13,11 @@ import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { getSyncLogs } from '../db/indexedDb';
+import {
+  createSyncLogsLoader,
+  resolveSyncLogStatusMessage,
+  type SyncLogEntry,
+} from '../utils/syncLogStatus';
 
 type ClearCategory =
   | 'SALES'
@@ -69,7 +74,17 @@ const CLEAR_OPTIONS: Array<{
 
 export function SettingsPage() {
   const { user } = useAuth();
-  const { settings, refreshCatalog } = useSync();
+  const {
+    settings,
+    refreshCatalog,
+    syncState,
+    syncing,
+    pendingSales,
+    pendingPurchases,
+    pendingExpenditures,
+    totalPendingCount,
+    lastSuccessfulSyncAt,
+  } = useSync();
   const [shopName, setShopName] = useState(settings.shop_info.name);
   const [tagline, setTagline] = useState(settings.shop_info.tagline);
   const [address, setAddress] = useState(settings.shop_info.address || 'Kilifi, Kenya');
@@ -83,7 +98,13 @@ export function SettingsPage() {
   const [emailSaving, setEmailSaving] = useState(false);
   const [emailMsg, setEmailMsg] = useState('');
   const [emailErr, setEmailErr] = useState('');
-  const [syncLogs, setSyncLogs] = useState<any[]>([]);
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const [syncLogsLoading, setSyncLogsLoading] = useState(true);
+  const [syncLogsError, setSyncLogsError] = useState(false);
+  const syncLogsLoaderRef = useRef<ReturnType<typeof createSyncLogsLoader> | null>(null);
+  if (!syncLogsLoaderRef.current) {
+    syncLogsLoaderRef.current = createSyncLogsLoader(getSyncLogs);
+  }
   const [dataCounts, setDataCounts] = useState<Record<string, number>>({});
   const [pendingClear, setPendingClear] = useState<ClearCategory | null>(null);
   const [clearPassword, setClearPassword] = useState('');
@@ -109,7 +130,26 @@ export function SettingsPage() {
   };
 
   useEffect(() => {
-    getSyncLogs().then(setSyncLogs);
+    let active = true;
+    setSyncLogsLoading(true);
+    syncLogsLoaderRef.current!().then((res) => {
+      if (!active || res.stale) return;
+      setSyncLogs(res.logs);
+      setSyncLogsError(res.error);
+      setSyncLogsLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    pendingSales.length,
+    pendingPurchases.length,
+    pendingExpenditures.length,
+    syncing,
+    lastSuccessfulSyncAt,
+  ]);
+
+  useEffect(() => {
     loadDataSummary();
 
     const handleBeforeInstallPrompt = (e: Event) => {
@@ -314,34 +354,92 @@ export function SettingsPage() {
         <h2 className="font-display text-xl font-bold text-kilifi-chocolate">
           Terminal Sync Logs (Local IndexedDB)
         </h2>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+          <div className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-3">
+            <div className="text-kilifi-chocolate-soft">Sync State</div>
+            <div className="mt-0.5 font-bold text-kilifi-chocolate">{syncState}</div>
+          </div>
+          <div className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-3">
+            <div className="text-kilifi-chocolate-soft">Pending Offline Queue</div>
+            <div
+              className={`mt-0.5 font-bold ${
+                totalPendingCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+              }`}
+            >
+              {totalPendingCount} total
+            </div>
+            <div className="mt-0.5 text-[11px] text-kilifi-chocolate-soft">
+              Sales: {pendingSales.length} • Purchases: {pendingPurchases.length} • Expenses:{' '}
+              {pendingExpenditures.length}
+            </div>
+          </div>
+          <div className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-3">
+            <div className="text-kilifi-chocolate-soft">Last Successful Sync</div>
+            <div className="mt-0.5 font-semibold text-kilifi-chocolate">
+              {lastSuccessfulSyncAt
+                ? new Date(lastSuccessfulSyncAt).toLocaleString()
+                : 'No successful offline sync recorded on this terminal'}
+            </div>
+          </div>
+        </div>
+
         <div className="space-y-2 max-h-96 overflow-y-auto text-xs">
-          {syncLogs.length === 0 ? (
-            <p className="text-kilifi-chocolate-soft">No offline sync events recorded on this terminal.</p>
+          {syncLogsLoading && syncLogs.length === 0 ? (
+            <p className="text-kilifi-chocolate-soft">Loading terminal sync logs...</p>
           ) : (
-            syncLogs.map((log) => (
-              <div
-                key={log.id}
-                className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-2.5"
-              >
-                <div className="flex justify-between font-semibold">
-                  <span
-                    className={
-                      log.status === 'SUCCESS'
-                        ? 'text-emerald-700'
-                        : log.status === 'CONFLICT'
-                        ? 'text-amber-700'
-                        : 'text-red-700'
-                    }
-                  >
-                    {log.status}
-                  </span>
-                  <span className="text-kilifi-chocolate-soft">
-                    {new Date(log.timestamp).toLocaleString()}
-                  </span>
-                </div>
-                <div className="mt-1">{log.message}</div>
-              </div>
-            ))
+            (() => {
+              const statusInfo = resolveSyncLogStatusMessage({
+                syncLogsError,
+                syncLogsCount: syncLogs.length,
+                totalPendingCount,
+                lastSuccessfulSyncAt,
+              });
+              return (
+                <>
+                  {statusInfo.message && (
+                    <div
+                      className={`rounded-xl border px-3 py-2.5 ${
+                        statusInfo.kind === 'IDB_UNAVAILABLE'
+                          ? 'border-red-200 bg-red-50 text-red-800'
+                          : statusInfo.kind === 'PENDING_QUEUE' ||
+                              (statusInfo.kind === 'HAS_LOGS' && totalPendingCount > 0)
+                            ? 'border-amber-200 bg-amber-50 text-amber-900'
+                            : statusInfo.kind === 'SYNCED_NO_LOGS'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                              : 'border-kilifi-cream-border bg-kilifi-cream-warm text-kilifi-chocolate-soft'
+                      }`}
+                    >
+                      {statusInfo.message}
+                    </div>
+                  )}
+                  {syncLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm p-2.5"
+                    >
+                      <div className="flex justify-between font-semibold">
+                        <span
+                          className={
+                            log.status === 'SUCCESS'
+                              ? 'text-emerald-700'
+                              : log.status === 'CONFLICT'
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                          }
+                        >
+                          {log.status}
+                        </span>
+                        <span className="text-kilifi-chocolate-soft">
+                          {new Date(log.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="mt-1">{log.message}</div>
+                    </div>
+                  ))}
+                </>
+              );
+            })()
           )}
         </div>
       </div>
