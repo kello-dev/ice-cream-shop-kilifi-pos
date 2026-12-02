@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kilifi-pos-v8';
+const CACHE_NAME = 'kilifi-pos-v9';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -89,16 +89,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first with fast 2.5s timeout for HTML navigation, falling back to cached app shell
+  // Network-first with timeout for HTML navigation, falling back to cached app shell
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        const timeoutId = setTimeout(() => controller.abort(), 4000);
         try {
-          const response = await fetch(request, { signal: controller.signal });
+          const response = await fetch(request, { cache: 'no-cache', signal: controller.signal });
           clearTimeout(timeoutId);
-          if (response && response.ok) {
+          const contentType = response.headers.get('content-type') || '';
+          if (response && response.ok && contentType.includes('text/html')) {
             const clone = response.clone();
             const cache = await caches.open(CACHE_NAME);
             await cache.put('/index.html', clone);
@@ -118,12 +119,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  const isStaticAssetPath =
+    url.pathname.startsWith('/assets/') ||
+    url.pathname.startsWith('/images/') ||
+    url.pathname.startsWith('/icons/') ||
+    /\.(css|js|mjs|map|json|svg|png|jpe?g|webp|ico|woff2?|webmanifest)$/i.test(url.pathname);
+
   event.respondWith(
     caches.match(request).then((cached) => {
-      if (cached) return cached;
+      if (cached) {
+        const cachedType = cached.headers.get('content-type') || '';
+        if (!isStaticAssetPath || !cachedType.includes('text/html')) {
+          return cached;
+        }
+      }
       return fetch(request)
         .then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
+          const respType = response.headers.get('content-type') || '';
+          const validAsset = !isStaticAssetPath || !respType.includes('text/html');
+          if (response && response.status === 200 && response.type === 'basic' && validAsset) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           }

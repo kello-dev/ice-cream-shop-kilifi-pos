@@ -74,9 +74,13 @@ export function createApp() {
       express.static(clientDist, {
         etag: true,
         setHeaders(res, filePath) {
-          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (filePath.includes(`${path.sep}assets${path.sep}`) || filePath.includes(`${path.sep}images${path.sep}`)) {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('sw-precache-manifest.json')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.endsWith('index.html') || filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.includes(`${path.sep}images${path.sep}`) || filePath.includes(`${path.sep}icons${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=604800');
           }
         },
@@ -84,6 +88,16 @@ export function createApp() {
     );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/images/') ||
+        req.path.startsWith('/icons/') ||
+        /\.(css|js|mjs|map|json|svg|png|jpe?g|webp|ico|woff2?|webmanifest)$/i.test(req.path)
+      ) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(path.join(clientDist, 'index.html'));
     });
   }
