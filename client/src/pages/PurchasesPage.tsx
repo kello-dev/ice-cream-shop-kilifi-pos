@@ -1,11 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { Download, Pencil, Plus, Trash2, Truck } from 'lucide-react';
+import { Download, FileText, Pencil, Plus, Trash2, Truck } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { enqueueOfflinePurchase, loadDataCache, saveDataCache } from '../db/indexedDb';
 import { exportPurchasesWorkbook } from '../utils/excelExport';
+import {
+  buildGlacierInvoice811853Draft,
+  removeInvoiceDraftLine,
+  updateInvoiceDraftLine,
+  type PreparedSupplierInvoiceDraft,
+} from '../utils/invoicePurchaseDraft';
 
 type VatTreatment = 'EXCLUSIVE' | 'INCLUSIVE' | 'EXEMPT';
 type DatePreset = 'ALL' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
@@ -88,6 +94,17 @@ export function PurchasesPage() {
   const [supName, setSupName] = useState('');
   const [supContact, setSupContact] = useState('');
   const [supPhone, setSupPhone] = useState('');
+
+  // Supplier Invoice Draft modal
+  const [invoiceDraft, setInvoiceDraft] = useState<PreparedSupplierInvoiceDraft | null>(null);
+  const [invoiceConfirmed, setInvoiceConfirmed] = useState(false);
+  const [invoiceSubmitting, setInvoiceSubmitting] = useState(false);
+  const [invoiceSubmittedIds, setInvoiceSubmittedIds] = useState<Record<string, boolean>>({});
+  const [invoiceSubmitError, setInvoiceSubmitError] = useState('');
+  const [editingDraftLineId, setEditingDraftLineId] = useState<string | null>(null);
+  const [draftLinePackets, setDraftLinePackets] = useState('');
+  const [draftLineScoops, setDraftLineScoops] = useState('');
+  const [draftLineSubtotal, setDraftLineSubtotal] = useState('');
 
   const loadData = async () => {
     setLoading(true);
@@ -454,6 +471,52 @@ export function PurchasesPage() {
     }
   };
 
+  const openInvoiceDraftModal = () => {
+    setError('');
+    setSuccessMessage('');
+    setInvoiceConfirmed(false);
+    setInvoiceSubmitError('');
+    setInvoiceSubmittedIds({});
+    setInvoiceDraft(buildGlacierInvoice811853Draft(products, suppliers, uuidv4));
+  };
+
+  const handleSubmitInvoiceDraft = async () => {
+    if (!invoiceDraft || !invoiceConfirmed || invoiceSubmitting) return;
+    setInvoiceSubmitError('');
+    setInvoiceSubmitting(true);
+    try {
+      for (const line of invoiceDraft.lines) {
+        if (!line.productId || invoiceSubmittedIds[line.clientPurchaseId]) continue;
+        await apiRequest<{ purchase: any }>('/purchases/product-stock', {
+          method: 'POST',
+          body: JSON.stringify({
+            productId: line.productId,
+            supplierId: invoiceDraft.supplierId,
+            packetsPurchased: line.packetsPurchased,
+            scoopsPerPacket: line.scoopsPerPacket,
+            purchaseUnit: line.purchaseUnit,
+            vatTreatment: line.vatTreatment,
+            vatRate: line.vatRate,
+            subtotal: line.subtotal,
+            purchaseDate: new Date(invoiceDraft.purchaseDate).toISOString(),
+            notes: line.notes,
+            clientPurchaseId: line.clientPurchaseId,
+          }),
+        });
+        setInvoiceSubmittedIds((prev) => ({ ...prev, [line.clientPurchaseId]: true }));
+      }
+      setInvoiceDraft(null);
+      setSuccessMessage(
+        `Recorded ${invoiceDraft.lines.length} purchase lines from Invoice #${invoiceDraft.invoiceNumber}.`
+      );
+      await Promise.all([loadData(), refreshCatalog()]);
+    } catch (err: any) {
+      setInvoiceSubmitError(err?.message || 'Failed while submitting invoice line');
+    } finally {
+      setInvoiceSubmitting(false);
+    }
+  };
+
   const handleCreateSupplier = async () => {
     setError('');
     try {
@@ -497,6 +560,12 @@ export function PurchasesPage() {
             className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-cream-border bg-white px-3.5 py-2 text-sm font-medium hover:bg-kilifi-cream-warm disabled:opacity-50"
           >
             <Truck className="h-4 w-4" /> Add Supplier
+          </button>
+          <button
+            onClick={openInvoiceDraftModal}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-kilifi-pink bg-white px-3.5 py-2 text-sm font-semibold text-kilifi-pink hover:bg-kilifi-pink-light"
+          >
+            <FileText className="h-4 w-4" /> Invoice #811853 Draft
           </button>
           <button
             onClick={openPurchaseModal}
@@ -985,6 +1054,322 @@ export function PurchasesPage() {
                 className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
               >
                 {deletingPurchase ? 'Reversing...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {invoiceDraft && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-6xl max-h-[90vh] overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-bold text-lg text-kilifi-chocolate">
+                    Supplier Invoice Draft — #{invoiceDraft.invoiceNumber}
+                  </h3>
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+                    UNSUBMITTED DRAFT (Not Saved • Stock Unchanged)
+                  </span>
+                </div>
+                <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+                  Supplier: <strong>{invoiceDraft.supplierName}</strong>{' '}
+                  {invoiceDraft.supplierFound ? '(Existing)' : '(Not found in supplier list)'} • Date:{' '}
+                  {invoiceDraft.purchaseDate} • Due: {invoiceDraft.dueDate} • VAT: 16% {invoiceDraft.vatTreatment}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInvoiceDraft(null)}
+                disabled={invoiceSubmitting}
+                className="text-xs font-semibold text-kilifi-chocolate-soft hover:text-kilifi-chocolate"
+              >
+                Close
+              </button>
+            </div>
+
+            {invoiceDraft.questionableConversionCount > 0 ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <strong>Conversion Rate Warning:</strong> {invoiceDraft.questionableConversionCount} product(s)
+                currently have <code>scoops_per_packet = 1</code> in the catalogue. Existing rates are preserved
+                without automatic changes — verify scoops per 4L tub before submitting.
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                <strong>Confirmed Conversion Rate:</strong> 23 scoops per 4-litre packet applied from catalogue across
+                all {invoiceDraft.totals.lineCount} matched products.
+              </div>
+            )}
+
+            {invoiceSubmitError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {invoiceSubmitError}
+              </div>
+            )}
+
+            <div className="overflow-x-auto rounded-xl border border-kilifi-cream-border">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-kilifi-cream-warm text-kilifi-chocolate-soft">
+                  <tr>
+                    <th className="px-2.5 py-2">Date</th>
+                    <th className="px-2.5 py-2">Product / Flavour</th>
+                    <th className="px-2.5 py-2 text-right">Packets</th>
+                    <th className="px-2.5 py-2 text-right">Scoops / Packet</th>
+                    <th className="px-2.5 py-2 text-right">Total Scoops</th>
+                    <th className="px-2.5 py-2 text-right">Subtotal (excl. VAT)</th>
+                    <th className="px-2.5 py-2 text-right">VAT (16%)</th>
+                    <th className="px-2.5 py-2 text-right">Total Cost</th>
+                    <th className="px-2.5 py-2 text-right">Cost / Scoop</th>
+                    <th className="px-2.5 py-2">Supplier</th>
+                    <th className="px-2.5 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {invoiceDraft.lines.map((l, idx) => {
+                    const isEditing = editingDraftLineId === l.clientPurchaseId;
+                    const isSubmitted = Boolean(invoiceSubmittedIds[l.clientPurchaseId]);
+                    return (
+                      <tr key={`${l.lineNumber}-${l.clientPurchaseId}`} className="hover:bg-kilifi-cream-warm/40">
+                        <td className="px-2.5 py-2 whitespace-nowrap text-kilifi-chocolate-soft">
+                          <div>{new Date(l.purchaseDate).toLocaleDateString()}</div>
+                          <div className="text-[10px] font-semibold text-amber-700">
+                            {isSubmitted ? 'SAVED' : `Draft #${idx + 1} (Inv #${l.lineNumber})`}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <div className="font-semibold text-kilifi-chocolate">
+                            {l.productName}{' '}
+                            <span className="font-normal text-kilifi-chocolate-soft">({l.categoryName})</span>
+                          </div>
+                          <div className="text-[10px] text-kilifi-chocolate-soft">{l.invoiceDescription}</div>
+                          {l.discrepancyNote && (
+                            <div className="text-[10px] text-amber-800 font-medium">{l.discrepancyNote}</div>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          {isEditing ? (
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="0.1"
+                              value={draftLinePackets}
+                              onChange={(e) => setDraftLinePackets(e.target.value)}
+                              className="w-16 rounded border border-kilifi-cream-border px-1.5 py-1 text-right"
+                            />
+                          ) : (
+                            `${l.packetsPurchased} ${l.purchaseUnit}(s)`
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          {isEditing ? (
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="1"
+                              value={draftLineScoops}
+                              onChange={(e) => setDraftLineScoops(e.target.value)}
+                              className="w-16 rounded border border-kilifi-cream-border px-1.5 py-1 text-right"
+                            />
+                          ) : (
+                            <div>
+                              <span>{l.scoopsPerPacket}</span>
+                              {l.conversionQuestionable ? (
+                                <div className="text-[10px] font-semibold text-amber-700">
+                                  VERIFY (1/tub)
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-emerald-700">
+                                  {l.scoopsPerPacket} scoops/pkt
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-semibold text-emerald-700">
+                          {l.totalEquivalentScoops}
+                        </td>
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          {isEditing ? (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              value={draftLineSubtotal}
+                              onChange={(e) => setDraftLineSubtotal(e.target.value)}
+                              className="w-24 rounded border border-kilifi-cream-border px-1.5 py-1 text-right"
+                            />
+                          ) : (
+                            `KSh ${l.subtotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          KSh {l.vatAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-semibold whitespace-nowrap">
+                          KSh {l.totalCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-semibold text-kilifi-pink whitespace-nowrap">
+                          KSh {l.costPerScoop.toFixed(2)}
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap">{l.supplierName}</td>
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          {!isSubmitted && !invoiceSubmitting && (
+                            <div className="inline-flex items-center gap-1">
+                              {isEditing ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const pkt = Number(draftLinePackets);
+                                      const scp = Number(draftLineScoops);
+                                      const sub = Number(draftLineSubtotal);
+                                      if (pkt > 0 && scp > 0 && sub >= 0) {
+                                        setInvoiceDraft((prev) =>
+                                          prev
+                                            ? updateInvoiceDraftLine(prev, l.clientPurchaseId, {
+                                                packetsPurchased: pkt,
+                                                scoopsPerPacket: scp,
+                                                subtotal: sub,
+                                              })
+                                            : prev
+                                        );
+                                        setEditingDraftLineId(null);
+                                      }
+                                    }}
+                                    className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800"
+                                  >
+                                    Apply
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingDraftLineId(null)}
+                                    className="rounded border border-kilifi-cream-border px-2 py-0.5 text-[11px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDraftLineId(l.clientPurchaseId);
+                                      setDraftLinePackets(String(l.packetsPurchased));
+                                      setDraftLineScoops(String(l.scoopsPerPacket));
+                                      setDraftLineSubtotal(String(l.subtotal));
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded border border-kilifi-cream-border px-2 py-0.5 text-[11px] font-semibold hover:bg-kilifi-cream-warm"
+                                  >
+                                    <Pencil className="h-3 w-3" /> Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setInvoiceDraft((prev) =>
+                                        prev ? removeInvoiceDraftLine(prev, l.clientPurchaseId) : prev
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-semibold text-red-700 hover:bg-red-100"
+                                  >
+                                    <Trash2 className="h-3 w-3" /> Remove
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-xl bg-kilifi-cream-warm p-3.5 text-xs space-y-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <span className="text-kilifi-chocolate-soft">Provisional Draft Subtotal (excl. VAT):</span>{' '}
+                  <strong>
+                    KSh{' '}
+                    {invoiceDraft.totals.subtotalExclVat.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-kilifi-chocolate-soft">Provisional VAT (16%):</span>{' '}
+                  <strong>
+                    KSh{' '}
+                    {invoiceDraft.totals.vatAmount.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-kilifi-chocolate-soft">Provisional Draft Total (incl. VAT):</span>{' '}
+                  <strong className="text-kilifi-chocolate">
+                    KSh{' '}
+                    {invoiceDraft.totals.totalCostInclVat.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </strong>
+                </div>
+              </div>
+              <div className="flex flex-wrap justify-between gap-2 text-kilifi-chocolate-soft border-t border-kilifi-cream-border pt-1.5">
+                <span>
+                  Supplier Printed Invoice Total: <strong>KSh {invoiceDraft.totals.printedInvoiceGross.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>{' '}
+                  (Net KSh {invoiceDraft.totals.printedInvoiceNet.toLocaleString(undefined, { minimumFractionDigits: 2 })} + VAT KSh {invoiceDraft.totals.printedInvoiceVat.toLocaleString(undefined, { minimumFractionDigits: 2 })})
+                </span>
+                <span>
+                  Draft Lines: <strong>{invoiceDraft.totals.lineCount}</strong> • Packets:{' '}
+                  <strong>{invoiceDraft.totals.totalPackets}</strong> • Total Equivalent Scoops:{' '}
+                  <strong>{invoiceDraft.totals.totalEquivalentScoops}</strong>
+                </span>
+              </div>
+              <div className="text-kilifi-chocolate-soft">
+                Excluded ({invoiceDraft.excludedItems.length}): Lemon Choc Sorbet (Unmatched), Blackish (Unmatched),
+                Invoice Rounding (KSh 0.84)
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-medium text-kilifi-chocolate">
+              <input
+                type="checkbox"
+                checked={invoiceConfirmed}
+                onChange={(e) => setInvoiceConfirmed(e.target.checked)}
+              />
+              I have reviewed the {invoiceDraft.totals.lineCount} draft lines, conversion rates, and discrepancies, and
+              confirm submission.
+            </label>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={invoiceSubmitting}
+                onClick={() => setInvoiceDraft(null)}
+                className="px-4 py-2 text-sm text-kilifi-chocolate-soft"
+              >
+                Close Draft
+              </button>
+              <button
+                type="button"
+                disabled={
+                  !isOnline ||
+                  !invoiceConfirmed ||
+                  invoiceSubmitting ||
+                  invoiceDraft.lines.length === 0 ||
+                  invoiceDraft.unmatchedProductCount > 0
+                }
+                onClick={handleSubmitInvoiceDraft}
+                className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
+              >
+                {invoiceSubmitting
+                  ? 'Submitting...'
+                  : `Submit ${invoiceDraft.totals.lineCount} Matched Purchases`}
               </button>
             </div>
           </div>

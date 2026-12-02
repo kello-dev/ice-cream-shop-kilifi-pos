@@ -192,63 +192,81 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
       return;
     }
 
-    const existingRes = await getDb().query('SELECT * FROM products WHERE id = $1', [req.params.id]);
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const updated = await getDb().transaction(async (tx) => {
+      const existingRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [req.params.id]);
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        return null;
+      }
+
+      const updatedRes = await tx.query(
+        `UPDATE products SET
+          name = $1,
+          description = $2,
+          image_url = $3,
+          base_price = $4,
+          toppings_price = $5,
+          stock_units = $6,
+          low_stock_threshold = $7,
+          purchase_unit = $8,
+          consumption_unit = $9,
+          scoops_per_packet = $10,
+          is_active = $11,
+          updated_at = NOW()
+         WHERE id = $12
+         RETURNING *`,
+        [
+          d.name ?? existing.name,
+          d.description === undefined ? existing.description : d.description,
+          d.image_url === undefined ? existing.image_url : d.image_url,
+          d.base_price ?? existing.base_price,
+          d.toppings_price === undefined ? existing.toppings_price : d.toppings_price,
+          d.stock_units ?? existing.stock_units,
+          d.low_stock_threshold ?? existing.low_stock_threshold,
+          d.purchase_unit ?? existing.purchase_unit,
+          d.consumption_unit ?? existing.consumption_unit,
+          d.scoops_per_packet ?? existing.scoops_per_packet,
+          d.is_active ?? existing.is_active,
+          req.params.id,
+        ]
+      );
+
+      const row = updatedRes.rows[0];
+      if (d.stock_units !== undefined && Number(d.stock_units) !== Number(existing.stock_units)) {
+        const delta = Number(d.stock_units) - Number(existing.stock_units);
+        await tx.query(
+          `INSERT INTO product_stock_movements (
+            product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+          ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, 'product', $1, 'Manual stock adjustment via Catalog', $5)`,
+          [row.id, row.flavour_id ?? null, delta, Number(row.stock_units), req.user!.id]
+        );
+        if (row.flavour_id) {
+          await tx.query(
+            `UPDATE flavours
+             SET stock_units = GREATEST(0, stock_units + $1), updated_at = NOW()
+             WHERE id = $2`,
+            [delta, row.flavour_id]
+          );
+        }
+      }
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PRODUCT_UPDATED',
+          entityType: 'product',
+          entityId: row.id,
+          details: d,
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return row;
+    });
+
+    if (!updated) {
       res.status(404).json({ error: 'Product not found' });
       return;
     }
-
-    const updatedRes = await getDb().query(
-      `UPDATE products SET
-        name = $1,
-        description = $2,
-        image_url = $3,
-        base_price = $4,
-        toppings_price = $5,
-        stock_units = $6,
-        low_stock_threshold = $7,
-        purchase_unit = $8,
-        consumption_unit = $9,
-        scoops_per_packet = $10,
-        is_active = $11,
-        updated_at = NOW()
-       WHERE id = $12
-       RETURNING *`,
-      [
-        d.name ?? existing.name,
-        d.description === undefined ? existing.description : d.description,
-        d.image_url === undefined ? existing.image_url : d.image_url,
-        d.base_price ?? existing.base_price,
-        d.toppings_price === undefined ? existing.toppings_price : d.toppings_price,
-        d.stock_units ?? existing.stock_units,
-        d.low_stock_threshold ?? existing.low_stock_threshold,
-        d.purchase_unit ?? existing.purchase_unit,
-        d.consumption_unit ?? existing.consumption_unit,
-        d.scoops_per_packet ?? existing.scoops_per_packet,
-        d.is_active ?? existing.is_active,
-        req.params.id,
-      ]
-    );
-
-    const updated = updatedRes.rows[0];
-    if (d.stock_units !== undefined && Number(d.stock_units) !== Number(existing.stock_units)) {
-      const delta = Number(d.stock_units) - Number(existing.stock_units);
-      await getDb().query(
-        `INSERT INTO product_stock_movements (
-          product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
-        ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, 'product', $1, 'Manual stock adjustment via Catalog', $5)`,
-        [updated.id, updated.flavour_id ?? null, delta, Number(updated.stock_units), req.user!.id]
-      );
-    }
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'PRODUCT_UPDATED',
-      entityType: 'product',
-      entityId: updated.id,
-      details: d,
-      terminalId: req.terminalId,
-    });
 
     res.json({
       product: {
@@ -433,32 +451,117 @@ catalogRouter.patch('/flavours/:id', async (req, res, next) => {
       return;
     }
 
-    const existingRes = await getDb().query('SELECT * FROM flavours WHERE id = $1', [req.params.id]);
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const updated = await getDb().transaction(async (tx) => {
+      const existingRes = await tx.query('SELECT * FROM flavours WHERE id = $1 FOR UPDATE', [req.params.id]);
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        return null;
+      }
+
+      const d = parsed.data;
+      const updatedRes = await tx.query(
+        `UPDATE flavours SET
+          name = $1,
+          stock_units = $2,
+          low_stock_threshold = $3,
+          is_active = $4,
+          updated_at = NOW()
+         WHERE id = $5 RETURNING *`,
+        [
+          d.name ?? existing.name,
+          d.stock_units ?? existing.stock_units,
+          d.low_stock_threshold ?? existing.low_stock_threshold,
+          d.is_active ?? existing.is_active,
+          req.params.id,
+        ]
+      );
+
+      const row = updatedRes.rows[0];
+      if (d.stock_units !== undefined && Number(d.stock_units) !== Number(existing.stock_units)) {
+        const delta = Number(d.stock_units) - Number(existing.stock_units);
+        const linkedProducts = await tx.query<{ id: string; stock_units: number }>(
+          'SELECT id, stock_units FROM products WHERE flavour_id = $1 FOR UPDATE',
+          [row.id]
+        );
+        for (const prod of linkedProducts.rows) {
+          const nextProductStock = Math.max(0, Number(prod.stock_units) + delta);
+          const appliedDelta = nextProductStock - Number(prod.stock_units);
+          await tx.query(
+            'UPDATE products SET stock_units = $1, updated_at = NOW() WHERE id = $2',
+            [nextProductStock, prod.id]
+          );
+          await tx.query(
+            `INSERT INTO product_stock_movements (
+              product_id, flavour_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, reason, actor_id
+            ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, 'flavour', $2, 'Manual flavour stock adjustment via Catalog', $5)`,
+            [prod.id, row.id, appliedDelta, nextProductStock, req.user!.id]
+          );
+        }
+      }
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'FLAVOUR_UPDATED',
+          entityType: 'flavour',
+          entityId: row.id,
+          details: d,
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return row;
+    });
+
+    if (!updated) {
       res.status(404).json({ error: 'Flavour not found' });
       return;
     }
 
-    const d = parsed.data;
-    const updatedRes = await getDb().query(
-      `UPDATE flavours SET
-        name = $1,
-        stock_units = $2,
-        low_stock_threshold = $3,
-        is_active = $4,
-        updated_at = NOW()
-       WHERE id = $5 RETURNING *`,
-      [
-        d.name ?? existing.name,
-        d.stock_units ?? existing.stock_units,
-        d.low_stock_threshold ?? existing.low_stock_threshold,
-        d.is_active ?? existing.is_active,
-        req.params.id,
-      ]
+    res.json({ flavour: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Read-only diagnostic identifying any products whose stock_units differ from linked flavour stock_units
+catalogRouter.get('/stock-discrepancies', async (req, res, next) => {
+  try {
+    if (
+      req.user!.role !== 'ADMIN' &&
+      req.user!.role !== 'MANAGER' &&
+      !req.user!.can_manage_inventory
+    ) {
+      res.status(403).json({ error: 'Not authorized to inspect stock discrepancies' });
+      return;
+    }
+
+    const result = await getDb().query<{
+      product_id: string;
+      product_name: string;
+      category_name: string;
+      product_stock_units: number;
+      flavour_id: string;
+      flavour_name: string;
+      flavour_stock_units: number;
+      difference: number;
+    }>(
+      `SELECT p.id AS product_id, p.name AS product_name, c.name AS category_name,
+              p.stock_units::int AS product_stock_units,
+              f.id AS flavour_id, f.name AS flavour_name,
+              f.stock_units::int AS flavour_stock_units,
+              (p.stock_units - f.stock_units)::int AS difference
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       JOIN flavours f ON f.id = p.flavour_id
+       WHERE p.stock_units <> f.stock_units
+       ORDER BY c.sort_order ASC, p.name ASC`
     );
 
-    res.json({ flavour: updatedRes.rows[0] });
+    res.json({
+      discrepancies: result.rows,
+      count: result.rows.length,
+    });
   } catch (err) {
     next(err);
   }

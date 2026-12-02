@@ -182,8 +182,8 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
 
     for (const flavour of DAILY_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
-         VALUES ($1, $2, $3, 150, 250, $4)
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url, purchase_unit, consumption_unit, scoops_per_packet)
+         VALUES ($1, $2, $3, 150, 250, $4, 'Packet', 'Scoop', 23)
          ON CONFLICT (category_id, name) DO UPDATE SET
            image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
         [categoryIds['Daily Happiness Dose'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Daily Happiness Dose:${flavour}`] ?? null]
@@ -192,8 +192,8 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
 
     for (const flavour of EXOTIC_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
-         VALUES ($1, $2, $3, 200, 300, $4)
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url, purchase_unit, consumption_unit, scoops_per_packet)
+         VALUES ($1, $2, $3, 200, 300, $4, 'Packet', 'Scoop', 23)
          ON CONFLICT (category_id, name) DO UPDATE SET
            image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
         [categoryIds['Exotics'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Exotics:${flavour}`] ?? null]
@@ -212,8 +212,8 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
 
     for (const flavour of SORBET_FLAVOURS) {
       await tx.query(
-        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url)
-         VALUES ($1, $2, $3, 200, 300, $4)
+        `INSERT INTO products (category_id, flavour_id, name, base_price, toppings_price, image_url, purchase_unit, consumption_unit, scoops_per_packet)
+         VALUES ($1, $2, $3, 200, 300, $4, 'Packet', 'Scoop', 23)
          ON CONFLICT (category_id, name) DO UPDATE SET
            image_url = COALESCE(NULLIF(TRIM(products.image_url), ''), EXCLUDED.image_url)`,
         [categoryIds['Sorbets'], flavourIds[flavour], flavour, PRODUCT_IMAGES[`Sorbets:${flavour}`] ?? null]

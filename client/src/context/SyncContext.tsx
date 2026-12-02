@@ -26,6 +26,7 @@ import {
   Product,
   ShopSettings,
 } from '../types';
+import { applyOfflineStockDeltas } from '../utils/offlineStockMerge';
 import { useAuth } from './AuthContext';
 
 export type GlobalSyncStatus =
@@ -158,42 +159,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   // Apply local provisional stock adjustments from pending offline sales & purchases
-  const products = useMemo(() => {
-    if (pendingSales.length === 0 && pendingPurchases.length === 0) return rawProducts;
-    const deltaByProduct: Record<string, number> = {};
-    for (const s of pendingSales) {
-      for (const item of s.items) {
-        deltaByProduct[item.productId] = (deltaByProduct[item.productId] || 0) - item.quantity;
-      }
-    }
-    for (const p of pendingPurchases) {
-      const scoops = Math.round(p.packetsPurchased * p.scoopsPerPacket);
-      deltaByProduct[p.productId] = (deltaByProduct[p.productId] || 0) + scoops;
-    }
-    return rawProducts.map((prod) => {
-      const delta = deltaByProduct[prod.id] || 0;
-      if (delta === 0) return prod;
-      const nextUnits = Math.max(0, Number(prod.stock_units || 0) + delta);
-      return { ...prod, stock_units: nextUnits, in_stock: nextUnits > 0 };
-    });
-  }, [rawProducts, pendingSales, pendingPurchases]);
-
-  const flavours = useMemo(() => {
-    if (pendingSales.length === 0) return rawFlavours;
-    const deltaByFlavour: Record<string, number> = {};
-    for (const s of pendingSales) {
-      for (const item of s.items) {
-        if (item.flavourId) {
-          deltaByFlavour[item.flavourId] = (deltaByFlavour[item.flavourId] || 0) - item.quantity;
-        }
-      }
-    }
-    return rawFlavours.map((flav) => {
-      const delta = deltaByFlavour[flav.id] || 0;
-      if (delta === 0) return flav;
-      return { ...flav, stock_units: Math.max(0, Number(flav.stock_units || 0) + delta) };
-    });
-  }, [rawFlavours, pendingSales]);
+  const { products, flavours } = useMemo(
+    () => applyOfflineStockDeltas(rawProducts, rawFlavours, pendingSales, pendingPurchases),
+    [rawProducts, rawFlavours, pendingSales, pendingPurchases]
+  );
 
   const syncNow = useCallback(
     async (forceAll = false) => {
