@@ -13,6 +13,7 @@ import {
   verifyPaystackTransaction,
 } from '../services/payments/paystack.js';
 import { recordAudit } from '../utils/audit.js';
+import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 
 export const paymentsRouter = Router();
@@ -587,15 +588,41 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
       if (!unm) return { status: 404, error: 'Unmatched payment not found' };
       if (unm.status !== 'UNMATCHED') return { status: 400, error: `Already ${unm.status}` };
 
-      const payRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const payRes = await tx.query(
+        `SELECT p.*, s.status AS sale_status
+         FROM payments p
+         JOIN sales s ON s.id = p.sale_id
+         WHERE p.id = $1
+         FOR UPDATE OF p, s`,
+        [paymentId]
+      );
       const pay = payRes.rows[0];
       if (!pay) return { status: 404, error: 'Target payment not found' };
+      if (pay.status === 'REFUNDED' || pay.sale_status === 'REFUNDED') {
+        return { status: 400, error: 'Cannot allocate an unmatched payment to a refunded sale' };
+      }
       if (pay.status === 'PAID') return { status: 400, error: 'Target payment is already PAID' };
 
       if (Math.abs(Number(unm.trans_amount) - Number(pay.amount)) > 0.01) {
         return {
           status: 400,
           error: `Amount mismatch: M-Pesa received KSh ${unm.trans_amount}, target payment is KSh ${pay.amount}`,
+        };
+      }
+
+      const normalizedTransId = normalizeAndValidateMpesaRef(String(unm.trans_id || ''));
+      if (!normalizedTransId) {
+        return {
+          status: 400,
+          error: 'Unmatched M-Pesa transaction reference has an invalid format',
+        };
+      }
+
+      await lockMpesaRef(tx, normalizedTransId);
+      if (await isMpesaRefUsed(tx, normalizedTransId, pay.id)) {
+        return {
+          status: 409,
+          error: `M-Pesa transaction reference ${normalizedTransId} has already been used`,
         };
       }
 
@@ -608,7 +635,7 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
           verified_by = $2,
           verified_at = NOW()
          WHERE id = $3`,
-        [unm.trans_id, req.user!.id, pay.id]
+        [normalizedTransId, req.user!.id, pay.id]
       );
 
       await tx.query(
@@ -657,7 +684,7 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
 
 const verifyPaymentSchema = z
   .object({
-    transactionReference: z.string().trim().min(3).max(120).optional(),
+    transactionReference: z.string().trim().min(1).max(120).optional(),
     confirmShopPhone: z.boolean().optional(),
     receivedAmount: z.number().positive().optional(),
     payerPhone: z.string().trim().max(24).optional(),
@@ -677,6 +704,16 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
 
     const paymentId = String(req.params.id);
     const { transactionReference, confirmShopPhone, receivedAmount, payerPhone, transTime } = parsed.data;
+    let normalizedRef: string | null = null;
+    if (transactionReference !== undefined) {
+      normalizedRef = normalizeAndValidateMpesaRef(transactionReference);
+      if (!normalizedRef) {
+        res.status(400).json({
+          error: 'Invalid M-Pesa transaction reference format (use 5–64 alphanumeric characters, hyphens, or underscores)',
+        });
+        return;
+      }
+    }
     let normalizedPayerPhone: string | null = null;
     if (payerPhone) {
       try {
@@ -713,16 +750,13 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
         };
       }
 
-      // Prevent reuse of an M-Pesa transaction code across payments
-      if (payment.method === 'MPESA' && transactionReference) {
-        const dupCode = await tx.query(
-          'SELECT id FROM payments WHERE mpesa_receipt_number = $1 AND id != $2',
-          [transactionReference, paymentId]
-        );
-        if (dupCode.rows[0]) {
+      // Prevent reuse of an M-Pesa transaction code across payments and in-house settlements (case-insensitive)
+      if (payment.method === 'MPESA' && normalizedRef) {
+        await lockMpesaRef(tx, normalizedRef);
+        if (await isMpesaRefUsed(tx, normalizedRef, paymentId)) {
           return {
             status: 409,
-            error: `M-Pesa transaction code ${transactionReference} has already been used`,
+            error: `M-Pesa transaction code ${normalizedRef} has already been used`,
           };
         }
       }
@@ -738,7 +772,7 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
           verified_by = $4,
           verified_at = NOW()
          WHERE id = $5`,
-        [transactionReference ?? null, normalizedPayerPhone, transTime ?? null, req.user!.id, paymentId]
+        [normalizedRef, normalizedPayerPhone, transTime ?? null, req.user!.id, paymentId]
       );
       const saleCompleted = await settleSaleIfFullyPaid(
         payment.sale_id,
@@ -756,7 +790,7 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
             method: payment.method,
             mpesa_mode: payment.mpesa_mode,
             confirm_shop_phone: Boolean(confirmShopPhone),
-            transaction_reference: transactionReference ?? null,
+            transaction_reference: normalizedRef,
             received_amount: receivedAmount ?? Number(payment.amount),
             sale_completed: saleCompleted,
           },
@@ -925,6 +959,23 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
     }
 
     const paymentId = idCheck.data;
+    let normalizedSettlementRef: string | null = null;
+    if (parsed.data.settledMethod === 'MPESA') {
+      if (!parsed.data.transactionReference) {
+        res.status(400).json({ error: 'A valid M-Pesa transaction reference is required for M-Pesa settlements' });
+        return;
+      }
+      normalizedSettlementRef = normalizeAndValidateMpesaRef(parsed.data.transactionReference);
+      if (!normalizedSettlementRef) {
+        res.status(400).json({
+          error: 'Invalid M-Pesa transaction reference format (use 5–64 alphanumeric characters, hyphens, or underscores)',
+        });
+        return;
+      }
+    } else if (parsed.data.transactionReference) {
+      normalizedSettlementRef = parsed.data.transactionReference.trim().toUpperCase();
+    }
+
     const outcome = await getDb().transaction(async (tx) => {
       if (parsed.data.clientSettlementId) {
         const dupRes = await tx.query(
@@ -936,11 +987,31 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
         }
       }
 
-      const payRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const payRes = await tx.query(
+        `SELECT p.*, s.status AS sale_status
+         FROM payments p
+         JOIN sales s ON s.id = p.sale_id
+         WHERE p.id = $1
+         FOR UPDATE OF p, s`,
+        [paymentId]
+      );
       const pay = payRes.rows[0];
       if (!pay) return { status: 404, error: 'Payment not found' };
+      if (pay.status === 'REFUNDED' || pay.sale_status === 'REFUNDED') {
+        return { status: 400, error: 'Cannot settle an in-house payment on a refunded sale' };
+      }
       if (pay.method !== 'IN_HOUSE') {
         return { status: 400, error: 'Only IN-HOUSE consumption records can be settled here' };
+      }
+
+      if (parsed.data.settledMethod === 'MPESA' && normalizedSettlementRef) {
+        await lockMpesaRef(tx, normalizedSettlementRef);
+        if (await isMpesaRefUsed(tx, normalizedSettlementRef)) {
+          return {
+            status: 409,
+            error: `M-Pesa transaction reference ${normalizedSettlementRef} has already been used`,
+          };
+        }
       }
 
       const originalValue = Number(pay.amount);
@@ -978,7 +1049,7 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
           parsed.data.clientSettlementId ?? null,
           settleAmount,
           parsed.data.settledMethod,
-          parsed.data.transactionReference ?? null,
+          normalizedSettlementRef,
           req.user!.id,
           parsed.data.notes ?? null,
         ]
@@ -1000,7 +1071,7 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
           isFullySettled,
           parsed.data.settledMethod,
           req.user!.id,
-          parsed.data.transactionReference ?? null,
+          normalizedSettlementRef,
           paymentId,
         ]
       );
@@ -1019,7 +1090,7 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
             outstanding_balance: newRemaining,
             in_house_status: newStatus,
             settled_method: parsed.data.settledMethod,
-            transaction_reference: parsed.data.transactionReference ?? null,
+            transaction_reference: normalizedSettlementRef,
           },
           terminalId: req.terminalId,
         },

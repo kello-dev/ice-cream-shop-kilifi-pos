@@ -8,6 +8,7 @@ import {
   verifyDiscountAuthToken,
   verifyLegacySalePayloadMatch,
 } from '../utils/discountAuth.js';
+import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 import { deductRecipeIngredientsForSale } from './inventoryService.js';
 import { initiateDarajaStkPush, isDarajaConfigured } from './payments/daraja.js';
@@ -457,6 +458,41 @@ export async function processSale(
         }
         discountAuthorizerId = authRow.authorizer_id;
         consumedDiscountJti = lockedOrder.discount_authorization_jti;
+      }
+    }
+
+    // Validate, normalize, lock, and deduplicate any M-Pesa transaction references before stock/sale mutations
+    const mpesaRefsInBatch = new Set<string>();
+    for (const leg of paymentLegs) {
+      const isMpesaRefLeg =
+        leg.method === 'MPESA' ||
+        (leg.method === 'IN_HOUSE' &&
+          leg.inHouseStatus === 'PAID' &&
+          (leg.inHousePaidMethod ?? 'CASH') === 'MPESA');
+      if (isMpesaRefLeg && leg.transactionReference !== undefined) {
+        const normalized = normalizeAndValidateMpesaRef(leg.transactionReference);
+        if (!normalized) {
+          throw new ServiceError(
+            400,
+            'Invalid M-Pesa transaction reference format (use 5–64 alphanumeric characters, hyphens, or underscores)'
+          );
+        }
+        if (mpesaRefsInBatch.has(normalized)) {
+          throw new ServiceError(
+            409,
+            `Duplicate M-Pesa transaction reference ${normalized} in payment legs`
+          );
+        }
+        mpesaRefsInBatch.add(normalized);
+        leg.transactionReference = normalized;
+      } else if (leg.transactionReference !== undefined) {
+        leg.transactionReference = leg.transactionReference.trim() || undefined;
+      }
+    }
+    for (const ref of [...mpesaRefsInBatch].sort()) {
+      await lockMpesaRef(tx, ref);
+      if (await isMpesaRefUsed(tx, ref)) {
+        throw new ServiceError(409, `M-Pesa transaction reference ${ref} has already been used`);
       }
     }
 
