@@ -1,6 +1,7 @@
 const { app, BrowserWindow, Menu, ipcMain, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
 
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
 
@@ -9,29 +10,25 @@ function loadConfig() {
     if (fs.existsSync(CONFIG_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
       if (parsed && typeof parsed.serverUrl === 'string' && parsed.serverUrl.trim()) {
-        return { serverUrl: parsed.serverUrl.trim().replace(/\/+$/, '') };
+        return { serverUrl: validateServerUrl(parsed.serverUrl) };
       }
     }
   } catch {
-    // ignore corrupt config and fall back to setup
+    // ignore corrupt/insecure config and fall back to setup
   }
-  return { serverUrl: process.env.KILIFI_POS_URL ? process.env.KILIFI_POS_URL.trim().replace(/\/+$/, '') : '' };
-}
-
-function isValidHttpUrl(raw) {
-  try {
-    const u = new URL(String(raw || '').trim());
-    return u.protocol === 'http:' || u.protocol === 'https:';
-  } catch {
-    return false;
+  const envUrl = process.env.KILIFI_POS_URL ? process.env.KILIFI_POS_URL.trim() : '';
+  if (envUrl) {
+    try {
+      return { serverUrl: validateServerUrl(envUrl) };
+    } catch {
+      return { serverUrl: '' };
+    }
   }
+  return { serverUrl: '' };
 }
 
 function saveConfig(serverUrl) {
-  const normalized = String(serverUrl || '').trim().replace(/\/+$/, '');
-  if (!isValidHttpUrl(normalized)) {
-    throw new Error('Invalid server URL. Must be http:// or https://');
-  }
+  const normalized = validateServerUrl(serverUrl);
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify({ serverUrl: normalized }, null, 2));
   return normalized;
@@ -104,14 +101,19 @@ function createWindow() {
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     // Allowlist only WhatsApp click-to-chat receipts externally
-    if (url.startsWith('https://wa.me/')) {
-      shell.openExternal(url);
+    try {
+      const parsed = new URL(String(url || ''));
+      if (parsed.protocol === 'https:' && parsed.hostname === 'wa.me') {
+        shell.openExternal(parsed.toString());
+      }
+    } catch {
+      // ignore invalid URL
     }
     return { action: 'deny' };
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (targetUrl.startsWith('file://')) return;
+    if (isTrustedLocalFileUrl(targetUrl, __dirname)) return;
     const { serverUrl } = loadConfig();
     if (serverUrl) {
       try {
@@ -134,16 +136,41 @@ function createWindow() {
   loadConfiguredApp();
 }
 
-ipcMain.handle('get-server-url', () => loadConfig().serverUrl);
-ipcMain.handle('save-server-url', async (_event, url) => {
+ipcMain.handle('get-server-url', (event) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: loadConfig().serverUrl,
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
+  return loadConfig().serverUrl;
+});
+ipcMain.handle('save-server-url', async (event, url) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    allowConfiguredOrigin: false,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
   const saved = saveConfig(url);
   await loadConfiguredApp();
   return saved;
 });
-ipcMain.handle('retry-connect', async () => {
+ipcMain.handle('retry-connect', async (event) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: loadConfig().serverUrl,
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
   await loadConfiguredApp();
 });
-ipcMain.handle('open-setup', async () => {
+ipcMain.handle('open-setup', async (event) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: loadConfig().serverUrl,
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
   if (mainWindow) await mainWindow.loadFile(path.join(__dirname, 'setup.html'));
 });
 

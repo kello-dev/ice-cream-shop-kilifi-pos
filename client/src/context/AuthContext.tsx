@@ -1,6 +1,14 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { apiRequest, getAuthToken, getTerminalId, setAuthToken } from '../api/client';
+import { clearNonEssentialSessionCaches } from '../db/indexedDb';
 import { User } from '../types';
+import {
+  AUTH_META_KEY,
+  CACHED_USER_KEY,
+  clearClientSessionStorage as clearStorageKeys,
+  parseJwtClaims,
+  readVerifiedCachedUser,
+} from '../utils/offlineAuth';
 
 interface AuthContextValue {
   user: User | null;
@@ -13,25 +21,15 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-const CACHED_USER_KEY = 'kilifi_cached_user';
-const AUTH_META_KEY = 'kilifi_auth_meta';
 const MAX_OFFLINE_SESSION_MS = 24 * 60 * 60 * 1000;
 
-function parseJwtExpMs(token: string): number | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = JSON.parse(atob(base64));
-    return typeof json.exp === 'number' ? json.exp * 1000 : null;
-  } catch {
-    return null;
-  }
+function clearClientSessionStorage(): void {
+  clearStorageKeys(clearNonEssentialSessionCaches);
 }
 
 function computeOfflineExpiry(token: string): string {
   const now = Date.now();
-  const jwtExp = parseJwtExpMs(token);
+  const jwtExp = parseJwtClaims(token).expMs;
   const maxOffline = now + MAX_OFFLINE_SESSION_MS;
   const expiresMs = jwtExp ? Math.min(jwtExp, maxOffline) : maxOffline;
   return new Date(expiresMs).toISOString();
@@ -40,9 +38,12 @@ function computeOfflineExpiry(token: string): string {
 function isOfflineSessionValid(): { valid: boolean; expiresAt: string | null } {
   const token = getAuthToken();
   if (!token) return { valid: false, expiresAt: null };
-  const jwtExp = parseJwtExpMs(token);
-  if (jwtExp && Date.now() >= jwtExp) {
-    return { valid: false, expiresAt: new Date(jwtExp).toISOString() };
+  const claims = parseJwtClaims(token);
+  if (claims.expMs && Date.now() >= claims.expMs) {
+    return { valid: false, expiresAt: new Date(claims.expMs).toISOString() };
+  }
+  if (!claims.sub || !claims.role) {
+    return { valid: false, expiresAt: null };
   }
   try {
     const rawMeta = localStorage.getItem(AUTH_META_KEY);
@@ -51,6 +52,9 @@ function isOfflineSessionValid(): { valid: boolean; expiresAt: string | null } {
     if (!meta.offlineExpiresAt) return { valid: false, expiresAt: null };
     if (Date.now() >= new Date(meta.offlineExpiresAt).getTime()) {
       return { valid: false, expiresAt: meta.offlineExpiresAt };
+    }
+    if (!readVerifiedCachedUser(token)) {
+      return { valid: false, expiresAt: null };
     }
     return { valid: true, expiresAt: meta.offlineExpiresAt };
   } catch {
@@ -61,10 +65,11 @@ function isOfflineSessionValid(): { valid: boolean; expiresAt: string | null } {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(() => {
     try {
+      const token = getAuthToken();
+      if (!token) return null;
       const check = isOfflineSessionValid();
       if (!check.valid) return null;
-      const raw = localStorage.getItem(CACHED_USER_KEY);
-      return raw ? (JSON.parse(raw) as User) : null;
+      return readVerifiedCachedUser(token);
     } catch {
       return null;
     }
@@ -96,8 +101,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const check = isOfflineSessionValid();
       if (!check.valid) {
         setAuthToken(null);
-        localStorage.removeItem(CACHED_USER_KEY);
-        localStorage.removeItem(AUTH_META_KEY);
+        clearClientSessionStorage();
         setUser(null);
         setOfflineExpiresAt(null);
       } else {
@@ -123,16 +127,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       .catch(() => {
         if (navigator.onLine) {
           setAuthToken(null);
-          localStorage.removeItem(CACHED_USER_KEY);
-          localStorage.removeItem(AUTH_META_KEY);
+          clearClientSessionStorage();
           setUser(null);
           setOfflineExpiresAt(null);
         } else {
           const check = isOfflineSessionValid();
           if (!check.valid) {
             setAuthToken(null);
-            localStorage.removeItem(CACHED_USER_KEY);
-            localStorage.removeItem(AUTH_META_KEY);
+            clearClientSessionStorage();
             setUser(null);
           } else {
             setAuthMode('OFFLINE_CACHED');
@@ -143,6 +145,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const login = async (username: string, password: string) => {
+    const previousRaw = localStorage.getItem(CACHED_USER_KEY);
+    let previousUserId: string | null = null;
+    try {
+      previousUserId = previousRaw ? (JSON.parse(previousRaw) as { id?: string }).id ?? null : null;
+    } catch {
+      previousUserId = null;
+    }
+
     const res = await apiRequest<{ token: string; user: User }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({
@@ -151,6 +161,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         terminalId: getTerminalId(),
       }),
     });
+
+    if (previousUserId && previousUserId !== res.user.id) {
+      // Clear previous cashier's cart and cached UI state on user switch while preserving pending offline queue
+      clearClientSessionStorage();
+    }
+
     const expIso = computeOfflineExpiry(res.token);
     setAuthToken(res.token);
     localStorage.setItem(CACHED_USER_KEY, JSON.stringify(res.user));
@@ -169,8 +185,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       apiRequest('/auth/logout', { method: 'POST' }).catch(() => {});
     }
     setAuthToken(null);
-    localStorage.removeItem(CACHED_USER_KEY);
-    localStorage.removeItem(AUTH_META_KEY);
+    clearClientSessionStorage();
     setUser(null);
     setOfflineExpiresAt(null);
   };

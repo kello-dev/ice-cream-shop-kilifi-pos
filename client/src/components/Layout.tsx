@@ -30,6 +30,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
 
   const handleLogout = () => {
+    if (totalPendingCount > 0) {
+      const confirmed = window.confirm(
+        `You have ${totalPendingCount} pending offline transaction(s) queued for sync. Logging out will clear your active session and cart, while preserving the pending offline queue on this device until synced. Continue logging out?`
+      );
+      if (!confirmed) return;
+    }
     logout();
     navigate('/login');
   };
@@ -163,6 +169,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
+
+      {authMode === 'OFFLINE_CACHED' && (
+        <div
+          role="status"
+          className="no-print border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900"
+        >
+          Offline Cached Session — Server authorization cannot currently be verified. Privileged actions and queued sync items will be verified by the server when reconnected.
+        </div>
+      )}
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 md:p-6">{children}</main>
       {showSyncCentre && <SyncCentreModal onClose={() => setShowSyncCentre(false)} />}

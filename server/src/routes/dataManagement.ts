@@ -331,16 +331,23 @@ dataManagementRouter.post('/clear', dataMgmtRateLimiter, async (req, res, next) 
   }
 });
 
-dataManagementRouter.post('/backup', async (req, res, next) => {
+dataManagementRouter.post('/backup', dataMgmtRateLimiter, async (req, res, next) => {
   try {
     const backup = await createVerifiedBackup('ALL', req.user!.id);
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'BACKUP_CREATED',
+      entityType: 'system',
+      details: { backupFile: backup.filename, backupSha256: backup.sha256 },
+      terminalId: req.terminalId,
+    });
     res.json({ success: true, backupFile: backup.filename, backupSha256: backup.sha256 });
   } catch (err) {
     next(err);
   }
 });
 
-dataManagementRouter.get('/backups', (_req, res) => {
+dataManagementRouter.get('/backups', dataMgmtRateLimiter, (_req, res) => {
   const dir = getBackupDir();
   const files = fs
     .readdirSync(dir)

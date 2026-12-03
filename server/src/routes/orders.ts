@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import { getDb } from '../db/pool.js';
+import { DbExecutor, getDb } from '../db/pool.js';
 import { requireAuth } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
 import {
@@ -22,8 +22,90 @@ const orderItemSchema = z.object({
   flavourName: z.string().nullable().optional(),
   hasToppings: z.boolean().default(false),
   quantity: z.number().int().min(1).max(500),
-  unitPrice: z.number().min(0),
+  unitPrice: z.number().min(0).optional(),
 });
+
+type OrderItemInput = z.infer<typeof orderItemSchema>;
+
+async function resolveAuthoritativeOrderItems(
+  tx: DbExecutor,
+  rawItems: OrderItemInput[]
+): Promise<
+  | { ok: true; items: Array<OrderItemInput & { unitPrice: number }> }
+  | { ok: false; status: 400; error: string }
+> {
+  const productIds = Array.from(new Set(rawItems.map((i) => i.productId)));
+  const prodRes = await tx.query<{
+    id: string;
+    name: string;
+    base_price: string;
+    toppings_price: string | null;
+    has_toppings_option: boolean;
+    requires_flavour: boolean;
+    flavour_id: string | null;
+    is_active: boolean;
+  }>(
+    `SELECT p.id, p.name, p.base_price, p.toppings_price, p.flavour_id, p.is_active,
+            c.has_toppings_option, c.requires_flavour
+     FROM products p
+     JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ANY($1::uuid[])`,
+    [productIds]
+  );
+  const prodMap = new Map(prodRes.rows.map((p) => [p.id, p]));
+
+  const resolved: Array<OrderItemInput & { unitPrice: number }> = [];
+  for (const item of rawItems) {
+    const prod = prodMap.get(item.productId);
+    if (!prod) {
+      return { ok: false, status: 400, error: `Product not found: ${item.productId}` };
+    }
+    if (!prod.is_active) {
+      return { ok: false, status: 400, error: `${prod.name} is archived and cannot be ordered` };
+    }
+    const effectiveFlavourId = item.flavourId ?? prod.flavour_id ?? null;
+    if (prod.requires_flavour && !effectiveFlavourId) {
+      return { ok: false, status: 400, error: `Flavour selection is required for ${prod.name}` };
+    }
+    const hasToppings = Boolean(item.hasToppings && prod.has_toppings_option && prod.toppings_price !== null);
+    const authoritativeUnitPrice = hasToppings ? Number(prod.toppings_price) : Number(prod.base_price);
+
+    resolved.push({
+      ...item,
+      productName: prod.name,
+      flavourId: effectiveFlavourId,
+      hasToppings,
+      unitPrice: authoritativeUnitPrice,
+    });
+  }
+
+  return { ok: true, items: resolved };
+}
+
+async function computeOrderTotals(
+  tx: DbExecutor,
+  items: Array<{ unitPrice: number; quantity: number }>,
+  discountAmount: number
+) {
+  const subtotal = Number(
+    items.reduce((s, i) => s + Number(i.unitPrice) * Number(i.quantity), 0).toFixed(2)
+  );
+  if (discountAmount > subtotal) {
+    return { ok: false as const, status: 400 as const, error: 'Discount cannot exceed subtotal' };
+  }
+  const netAfterDiscount = Math.max(0, Number((subtotal - discountAmount).toFixed(2)));
+  const taxSettingRes = await tx.query<{ value: { rate: number; inclusive: boolean } }>(
+    `SELECT value FROM settings WHERE key = 'tax_config'`
+  );
+  const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
+  const taxRate = Number(taxConfig.rate || 0);
+  const totalAmount =
+    taxRate > 0 && !taxConfig.inclusive
+      ? Number((netAfterDiscount + (netAfterDiscount * taxRate) / 100).toFixed(2))
+      : netAfterDiscount;
+
+  return { ok: true as const, subtotal, totalAmount };
+}
 
 const createOrderSchema = z.object({
   id: z.string().uuid().optional(),
@@ -91,19 +173,6 @@ ordersRouter.post('/', async (req, res, next) => {
 
     const d = parsed.data;
     const orderId = d.id ?? uuidv4();
-    const subtotal = Number(
-      d.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0).toFixed(2)
-    );
-    const netAfterDiscount = Math.max(0, Number((subtotal - d.discountAmount).toFixed(2)));
-    const taxSettingRes = await getDb().query<{ value: { rate: number; inclusive: boolean } }>(
-      `SELECT value FROM settings WHERE key = 'tax_config'`
-    );
-    const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
-    const taxRate = Number(taxConfig.rate || 0);
-    const totalAmount =
-      taxRate > 0 && !taxConfig.inclusive
-        ? Number((netAfterDiscount + (netAfterDiscount * taxRate) / 100).toFixed(2))
-        : netAfterDiscount;
     const termPrefix = d.terminalId.replace(/[^A-Z0-9]/gi, '').slice(0, 4).toUpperCase() || 'POS';
     const orderRef = `ORD-${termPrefix}-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.floor(100 + Math.random() * 900)}`;
 
@@ -114,6 +183,17 @@ ordersRouter.post('/', async (req, res, next) => {
           return { status: 409 as const, error: 'Open order ID already exists' };
         }
       }
+
+      const resolvedItems = await resolveAuthoritativeOrderItems(tx, d.items);
+      if (!resolvedItems.ok) {
+        return { status: resolvedItems.status, error: resolvedItems.error };
+      }
+
+      const totals = await computeOrderTotals(tx, resolvedItems.items, d.discountAmount);
+      if (!totals.ok) {
+        return { status: totals.status, error: totals.error };
+      }
+      const { subtotal, totalAmount } = totals;
 
       let authorizerId: string | null = null;
       let boundJti: string | null = null;
@@ -156,7 +236,7 @@ ordersRouter.post('/', async (req, res, next) => {
           d.terminalId,
           req.user!.id,
           d.status,
-          JSON.stringify(d.items),
+          JSON.stringify(resolvedItems.items),
           subtotal,
           d.discountAmount,
           d.discountReason ?? null,
@@ -242,7 +322,12 @@ ordersRouter.patch('/:id', async (req, res, next) => {
       return;
     }
 
-    const orderId = String(req.params.id);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+    const orderId = idCheck.data;
     const d = parsed.data;
 
     const outcome = await getDb().transaction(async (tx) => {
@@ -262,23 +347,18 @@ ordersRouter.patch('/:id', async (req, res, next) => {
         return { status: 409, error: 'Order was updated elsewhere. Refresh order queue and retry.' };
       }
 
-      const nextItems = d.items ?? existing.items;
-      const subtotal = Number(
-        (nextItems as Array<{ unitPrice: number; quantity: number }>)
-          .reduce((s, i) => s + Number(i.unitPrice) * Number(i.quantity), 0)
-          .toFixed(2)
-      );
+      const rawNextItems = (d.items ?? existing.items) as OrderItemInput[];
+      const resolvedItems = await resolveAuthoritativeOrderItems(tx, rawNextItems);
+      if (!resolvedItems.ok) {
+        return { status: resolvedItems.status, error: resolvedItems.error };
+      }
+      const nextItems = resolvedItems.items;
       const nextDiscount = d.discountAmount ?? Number(existing.discount_amount);
-      const netAfterDiscount = Math.max(0, Number((subtotal - nextDiscount).toFixed(2)));
-      const taxSettingRes = await tx.query<{ value: { rate: number; inclusive: boolean } }>(
-        `SELECT value FROM settings WHERE key = 'tax_config'`
-      );
-      const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
-      const taxRate = Number(taxConfig.rate || 0);
-      const totalAmount =
-        taxRate > 0 && !taxConfig.inclusive
-          ? Number((netAfterDiscount + (netAfterDiscount * taxRate) / 100).toFixed(2))
-          : netAfterDiscount;
+      const totals = await computeOrderTotals(tx, nextItems, nextDiscount);
+      if (!totals.ok) {
+        return { status: totals.status, error: totals.error };
+      }
+      const { subtotal, totalAmount } = totals;
 
       let nextAuthorizedBy: string | null = existing.discount_authorized_by ?? null;
       let nextJti: string | null = existing.discount_authorization_jti ?? null;
@@ -380,6 +460,24 @@ ordersRouter.patch('/:id', async (req, res, next) => {
         ]
       );
 
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'OPEN_ORDER_UPDATED',
+          entityType: 'open_order',
+          entityId: orderId,
+          details: {
+            status: d.status ?? existing.status,
+            subtotal,
+            discount_amount: nextDiscount,
+            total_amount: totalAmount,
+            version: Number(updatedRes.rows[0].version),
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
       return { status: 200, order: updatedRes.rows[0] };
     });
 
@@ -419,7 +517,12 @@ ordersRouter.post('/:id/cancel', async (req, res, next) => {
       return;
     }
 
-    const orderId = String(req.params.id);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+    const orderId = idCheck.data;
     const outcome = await getDb().transaction(async (tx) => {
       const existingRes = await tx.query('SELECT * FROM open_orders WHERE id = $1 FOR UPDATE', [orderId]);
       const existing = existingRes.rows[0];

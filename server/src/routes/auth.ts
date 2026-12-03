@@ -186,6 +186,14 @@ authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req,
     );
     const targetCashier = targetCashierRes.rows[0];
     if (!targetCashier || !targetCashier.is_active) {
+      await recordAudit({
+        actorId: req.user!.id,
+        action: 'DISCOUNT_AUTHORIZATION_FAILED',
+        entityType: 'user',
+        entityId: targetCashierId,
+        details: { reason: 'Target cashier inactive or not found', targetType },
+        terminalId: req.terminalId,
+      });
       res.status(403).json({ error: 'Target cashier account is invalid or inactive' });
       return;
     }
@@ -206,11 +214,27 @@ authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req,
 
     const authorizer = result.rows[0];
     if (!authorizer || !authorizer.is_active || !(await verifyPassword(password, authorizer.password_hash))) {
+      await recordAudit({
+        actorId: req.user!.id,
+        action: 'DISCOUNT_AUTHORIZATION_FAILED',
+        entityType: 'user',
+        entityId: authorizer?.id ?? null,
+        details: { reason: 'Invalid authorizer credentials', authorizer_username: username, targetType },
+        terminalId: req.terminalId,
+      });
       res.status(401).json({ error: 'Invalid authorizer credentials' });
       return;
     }
 
     if (authorizer.role !== 'ADMIN' && !authorizer.can_authorize_discounts) {
+      await recordAudit({
+        actorId: req.user!.id,
+        action: 'DISCOUNT_AUTHORIZATION_FAILED',
+        entityType: 'user',
+        entityId: authorizer.id,
+        details: { reason: 'Authorizer lacks discount permission', authorizer_username: authorizer.username, targetType },
+        terminalId: req.terminalId,
+      });
       res.status(403).json({ error: 'User is not authorized to approve discounts' });
       return;
     }

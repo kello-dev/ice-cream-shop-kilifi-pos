@@ -8,6 +8,10 @@ export const shiftsRouter = Router();
 
 shiftsRouter.use(requireAuth);
 
+function canManageShifts(user: Express.Request['user']) {
+  return Boolean(user && (user.role === 'ADMIN' || (user.role === 'MANAGER' && user.can_manage_shifts)));
+}
+
 async function computeShiftTotals(shiftId: string, openingFloat: number, db: DbExecutor) {
   const [payRes, movRes] = await Promise.all([
     db.query<{ method: string; total: string }>(
@@ -152,29 +156,61 @@ shiftsRouter.post('/:id/cash-movement', async (req, res, next) => {
       return;
     }
 
-    const shiftId = String(req.params.id);
-    const shiftRes = await getDb().query('SELECT * FROM shifts WHERE id = $1', [shiftId]);
-    const shift = shiftRes.rows[0];
-    if (!shift) {
-      res.status(404).json({ error: 'Shift not found' });
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid shift ID' });
       return;
     }
-    if (shift.status !== 'OPEN') {
-      res.status(400).json({ error: 'Can only record cash movements on an OPEN shift' });
-      return;
-    }
-    if (shift.cashier_id !== req.user!.id && req.user!.role === 'CASHIER') {
-      res.status(403).json({ error: 'Cannot modify another cashier shift' });
+    const shiftId = idCheck.data;
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const shiftRes = await tx.query('SELECT * FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+      const shift = shiftRes.rows[0];
+      if (!shift) {
+        return { status: 404 as const, error: 'Shift not found' };
+      }
+      if (shift.cashier_id !== req.user!.id && !canManageShifts(req.user)) {
+        return { status: 403 as const, error: 'Cannot modify another cashier shift' };
+      }
+      if (shift.status !== 'OPEN') {
+        return { status: 400 as const, error: 'Can only record cash movements on an OPEN shift' };
+      }
+
+      const movRes = await tx.query(
+        `INSERT INTO shift_cash_movements (shift_id, type, amount, reason, actor_id)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [shiftId, parsed.data.type, parsed.data.amount, parsed.data.reason, req.user!.id]
+      );
+      const movement = movRes.rows[0];
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_CASH_MOVEMENT',
+          entityType: 'shift',
+          entityId: shiftId,
+          details: {
+            movement_id: movement.id,
+            type: parsed.data.type,
+            amount: parsed.data.amount,
+            reason: parsed.data.reason,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 201 as const, movement };
+    });
+
+    if (outcome.status !== 201) {
+      res.status(outcome.status).json({ error: outcome.error });
       return;
     }
 
-    const movRes = await getDb().query(
-      `INSERT INTO shift_cash_movements (shift_id, type, amount, reason, actor_id)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [shiftId, parsed.data.type, parsed.data.amount, parsed.data.reason, req.user!.id]
-    );
-
-    res.status(201).json({ movement: { ...movRes.rows[0], amount: Number(movRes.rows[0].amount) } });
+    res.status(201).json({
+      movement: { ...outcome.movement, amount: Number(outcome.movement.amount) },
+    });
   } catch (err) {
     next(err);
   }
@@ -193,65 +229,79 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
       return;
     }
 
-    const shiftId = String(req.params.id);
-    const db = getDb();
-    const shiftRes = await db.query('SELECT * FROM shifts WHERE id = $1', [shiftId]);
-    const shift = shiftRes.rows[0];
-    if (!shift) {
-      res.status(404).json({ error: 'Shift not found' });
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid shift ID' });
       return;
     }
-    if (shift.status !== 'OPEN') {
-      res.status(400).json({ error: 'Shift is already closed' });
-      return;
-    }
-    if (shift.cashier_id !== req.user!.id && req.user!.role === 'CASHIER') {
-      res.status(403).json({ error: 'Cannot close another cashier shift' });
-      return;
-    }
+    const shiftId = idCheck.data;
 
-    const totals = await computeShiftTotals(shiftId, Number(shift.opening_float), db);
-    const variance = Number((parsed.data.actualClosingCash - totals.expected_closing_cash).toFixed(2));
+    const outcome = await getDb().transaction(async (tx) => {
+      const shiftRes = await tx.query('SELECT * FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+      const shift = shiftRes.rows[0];
+      if (!shift) {
+        return { status: 404 as const, error: 'Shift not found' };
+      }
+      if (shift.cashier_id !== req.user!.id && !canManageShifts(req.user)) {
+        return { status: 403 as const, error: 'Cannot close another cashier shift' };
+      }
+      if (shift.status !== 'OPEN') {
+        return { status: 409 as const, error: 'Shift is already closed' };
+      }
 
-    const updated = await db.query(
-      `UPDATE shifts SET
-        status = 'CLOSED',
-        closed_at = NOW(),
-        actual_closing_cash = $1,
-        expected_closing_cash = $2,
-        cash_variance = $3,
-        closing_notes = $4
-       WHERE id = $5 RETURNING *`,
-      [
-        parsed.data.actualClosingCash,
-        totals.expected_closing_cash,
-        variance,
-        parsed.data.closingNotes ?? null,
-        shiftId,
-      ]
-    );
+      const totals = await computeShiftTotals(shiftId, Number(shift.opening_float), tx);
+      const variance = Number((parsed.data.actualClosingCash - totals.expected_closing_cash).toFixed(2));
 
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'SHIFT_CLOSED',
-      entityType: 'shift',
-      entityId: shiftId,
-      details: {
-        expected_closing_cash: totals.expected_closing_cash,
-        actual_closing_cash: parsed.data.actualClosingCash,
-        cash_variance: variance,
-      },
-      terminalId: req.terminalId,
+      const updated = await tx.query(
+        `UPDATE shifts SET
+          status = 'CLOSED',
+          closed_at = NOW(),
+          actual_closing_cash = $1,
+          expected_closing_cash = $2,
+          cash_variance = $3,
+          closing_notes = $4
+         WHERE id = $5 RETURNING *`,
+        [
+          parsed.data.actualClosingCash,
+          totals.expected_closing_cash,
+          variance,
+          parsed.data.closingNotes ?? null,
+          shiftId,
+        ]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_CLOSED',
+          entityType: 'shift',
+          entityId: shiftId,
+          details: {
+            expected_closing_cash: totals.expected_closing_cash,
+            actual_closing_cash: parsed.data.actualClosingCash,
+            cash_variance: variance,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200 as const, totals, updated: updated.rows[0] };
     });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
 
     res.json({
       shift: {
-        ...totals,
-        ...updated.rows[0],
-        opening_float: Number(updated.rows[0].opening_float),
-        actual_closing_cash: Number(updated.rows[0].actual_closing_cash),
-        expected_closing_cash: Number(updated.rows[0].expected_closing_cash),
-        cash_variance: Number(updated.rows[0].cash_variance),
+        ...outcome.totals,
+        ...outcome.updated,
+        opening_float: Number(outcome.updated.opening_float),
+        actual_closing_cash: Number(outcome.updated.actual_closing_cash),
+        expected_closing_cash: Number(outcome.updated.expected_closing_cash),
+        cash_variance: Number(outcome.updated.cash_variance),
       },
     });
   } catch (err) {
@@ -262,9 +312,9 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
 shiftsRouter.get('/', async (req, res, next) => {
   try {
     const db = getDb();
-    const isCashier = req.user!.role === 'CASHIER';
-    const where = isCashier ? 'WHERE sh.cashier_id = $1' : '';
-    const params = isCashier ? [req.user!.id] : [];
+    const ownOnly = !canManageShifts(req.user);
+    const where = ownOnly ? 'WHERE sh.cashier_id = $1' : '';
+    const params = ownOnly ? [req.user!.id] : [];
 
     const shiftsRes = await db.query(
       `SELECT sh.*, u.full_name AS cashier_name, u.username AS cashier_username,
@@ -303,34 +353,56 @@ shiftsRouter.get('/', async (req, res, next) => {
 
 shiftsRouter.post('/:id/reconcile', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
-    const shiftId = String(req.params.id);
+    if (!canManageShifts(req.user)) {
+      res.status(403).json({ error: 'Not authorized to reconcile shifts' });
+      return;
+    }
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid shift ID' });
+      return;
+    }
+    const shiftId = idCheck.data;
     const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : null;
 
-    const shiftRes = await getDb().query('SELECT * FROM shifts WHERE id = $1', [shiftId]);
-    const shift = shiftRes.rows[0];
-    if (!shift) {
-      res.status(404).json({ error: 'Shift not found' });
-      return;
-    }
-    if (shift.status !== 'CLOSED') {
-      res.status(400).json({ error: 'Only CLOSED shifts can be reconciled' });
-      return;
-    }
+    const outcome = await getDb().transaction(async (tx) => {
+      const shiftRes = await tx.query('SELECT * FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+      const shift = shiftRes.rows[0];
+      if (!shift) {
+        return { status: 404 as const, error: 'Shift not found' };
+      }
+      if (shift.status === 'RECONCILED') {
+        return { status: 409 as const, error: 'Shift is already reconciled' };
+      }
+      if (shift.status !== 'CLOSED') {
+        return { status: 400 as const, error: 'Only CLOSED shifts can be reconciled' };
+      }
 
-    await getDb().query(
-      `UPDATE shifts SET status = 'RECONCILED', reconciled_by = $1, reconciled_at = NOW(), reconciliation_notes = $2
-       WHERE id = $3`,
-      [req.user!.id, notes, shiftId]
-    );
+      await tx.query(
+        `UPDATE shifts SET status = 'RECONCILED', reconciled_by = $1, reconciled_at = NOW(), reconciliation_notes = $2
+         WHERE id = $3`,
+        [req.user!.id, notes, shiftId]
+      );
 
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'SHIFT_RECONCILED',
-      entityType: 'shift',
-      entityId: shiftId,
-      details: { notes },
-      terminalId: req.terminalId,
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_RECONCILED',
+          entityType: 'shift',
+          entityId: shiftId,
+          details: { notes },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200 as const };
     });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
 
     res.json({ message: 'Shift reconciled successfully' });
   } catch (err) {

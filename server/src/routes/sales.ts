@@ -5,6 +5,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { processSale, ServiceError } from '../services/salesService.js';
 import { reverseRecipeIngredientsForSale } from '../services/inventoryService.js';
 import { recordAudit } from '../utils/audit.js';
+import { parseDateQueryParam } from '../utils/validation.js';
 
 export const salesRouter = Router();
 
@@ -110,13 +111,19 @@ salesRouter.get('/', async (req, res, next) => {
       conditions.push(`s.status = $${params.length}`);
     }
 
-    if (typeof req.query.from === 'string' && req.query.from) {
-      params.push(req.query.from);
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    if (fromCheck.value) {
+      params.push(fromCheck.value);
       conditions.push(`s.sold_at >= $${params.length}::timestamptz`);
     }
 
-    if (typeof req.query.to === 'string' && req.query.to) {
-      params.push(req.query.to);
+    if (toCheck.value) {
+      params.push(toCheck.value);
       conditions.push(`s.sold_at <= $${params.length}::timestamptz`);
     }
 

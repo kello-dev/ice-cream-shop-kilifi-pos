@@ -18,6 +18,7 @@
     },
     "files": [
       "main.cjs",
+      "ipcSecurity.cjs",
       "preload.cjs",
       "setup.html",
       "offline.html",

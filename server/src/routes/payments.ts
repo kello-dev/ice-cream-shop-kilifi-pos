@@ -15,6 +15,7 @@ import {
 import { recordAudit } from '../utils/audit.js';
 import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
+import { parseDateQueryParam, parseUuid } from '../utils/validation.js';
 
 export const paymentsRouter = Router();
 
@@ -577,7 +578,11 @@ paymentsRouter.post('/unmatched/:id/allocate', requireRole('ADMIN', 'MANAGER'), 
       return;
     }
 
-    const unmatchedId = String(req.params.id);
+    const unmatchedId = parseUuid(req.params.id);
+    if (!unmatchedId) {
+      res.status(400).json({ error: 'Invalid unmatched payment ID' });
+      return;
+    }
     const { paymentId, notes } = parsed.data;
 
     const outcome = await getDb().transaction(async (tx) => {
@@ -702,7 +707,11 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
       return;
     }
 
-    const paymentId = String(req.params.id);
+    const paymentId = parseUuid(req.params.id);
+    if (!paymentId) {
+      res.status(400).json({ error: 'Invalid payment ID' });
+      return;
+    }
     const { transactionReference, confirmShopPhone, receivedAmount, payerPhone, transTime } = parsed.data;
     let normalizedRef: string | null = null;
     if (transactionReference !== undefined) {
@@ -820,21 +829,59 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
 
 paymentsRouter.post('/:id/fail', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
-    const paymentId = String(req.params.id);
-    const paymentRes = await getDb().query('SELECT * FROM payments WHERE id = $1', [paymentId]);
-    if (!paymentRes.rows[0]) {
-      res.status(404).json({ error: 'Payment not found' });
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid payment ID' });
       return;
     }
+    const paymentId = idCheck.data;
 
-    await getDb().query(`UPDATE payments SET status = 'FAILED' WHERE id = $1`, [paymentId]);
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'PAYMENT_MARKED_FAILED',
-      entityType: 'payment',
-      entityId: paymentId,
-      terminalId: req.terminalId,
+    const outcome = await getDb().transaction(async (tx) => {
+      const paymentRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const payment = paymentRes.rows[0];
+      if (!payment) {
+        return { status: 404 as const, error: 'Payment not found' };
+      }
+
+      const saleRes = await tx.query('SELECT id, status FROM sales WHERE id = $1 FOR UPDATE', [payment.sale_id]);
+      const sale = saleRes.rows[0];
+      if (!sale) {
+        return { status: 404 as const, error: 'Associated sale not found' };
+      }
+
+      if (payment.status === 'PAID' || payment.status === 'REFUNDED' || sale.status === 'REFUNDED') {
+        return {
+          status: 409 as const,
+          error: `Cannot mark ${payment.status} payment as FAILED`,
+        };
+      }
+      if (payment.status !== 'PENDING') {
+        return {
+          status: 409 as const,
+          error: `Cannot mark payment in status ${payment.status} as FAILED`,
+        };
+      }
+
+      await tx.query(`UPDATE payments SET status = 'FAILED' WHERE id = $1`, [paymentId]);
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PAYMENT_MARKED_FAILED',
+          entityType: 'payment',
+          entityId: paymentId,
+          details: { sale_id: payment.sale_id, previous_status: payment.status },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200 as const };
     });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
 
     res.json({ message: 'Payment marked as FAILED' });
   } catch (err) {
@@ -846,8 +893,14 @@ paymentsRouter.get('/in-house', requireRole('ADMIN', 'MANAGER'), async (req, res
   try {
     const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
     const personParam = typeof req.query.person === 'string' ? req.query.person.trim() : '';
-    const fromParam = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const toParam = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const fromParam = fromCheck.value;
+    const toParam = toCheck.value;
 
     const conditions = [`p.method = 'IN_HOUSE'`, `s.status != 'REFUNDED'`];
     const params: any[] = [];
@@ -1136,7 +1189,11 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
 // Verify a pending Paystack M-Pesa payment on demand (fallback if webhook is delayed)
 paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
   try {
-    const paymentId = String(req.params.id);
+    const paymentId = parseUuid(req.params.id);
+    if (!paymentId) {
+      res.status(400).json({ error: 'Invalid payment ID' });
+      return;
+    }
     const payRes = await getDb().query(
       `SELECT p.id, p.sale_id, p.amount, p.status, p.checkout_request_id, p.transaction_reference,
               s.cashier_id, s.status AS sale_status
@@ -1175,8 +1232,17 @@ paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
 
     const verification = await verifyPaystackTransaction(ref);
     if (verification.status !== 'success') {
+      const checkedStatus = verification.status === 'failed' ? 'FAILED' : 'PENDING';
+      await recordAudit({
+        actorId: req.user!.id,
+        action: 'PAYSTACK_STATUS_CHECKED',
+        entityType: 'payment',
+        entityId: paymentId,
+        details: { outcome: checkedStatus, reference: ref },
+        terminalId: req.terminalId,
+      });
       res.json({
-        status: verification.status === 'failed' ? 'FAILED' : 'PENDING',
+        status: checkedStatus,
         gatewayResponse: verification.gatewayResponse || verification.status,
       });
       return;
@@ -1186,6 +1252,14 @@ paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
       verification.currency.toUpperCase() !== 'KES' ||
       Math.abs(verification.amountKes - Number(existing.amount)) > 0.01
     ) {
+      await recordAudit({
+        actorId: req.user!.id,
+        action: 'PAYSTACK_STATUS_CHECKED',
+        entityType: 'payment',
+        entityId: paymentId,
+        details: { outcome: 'AMOUNT_CURRENCY_MISMATCH', reference: ref },
+        terminalId: req.terminalId,
+      });
       res.status(400).json({ error: 'Paystack verified amount/currency mismatch' });
       return;
     }
@@ -1225,6 +1299,17 @@ paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
         req.terminalId ?? null,
         tx
       );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'PAYSTACK_STATUS_CHECKED',
+          entityType: 'payment',
+          entityId: paymentId,
+          details: { outcome: 'PAID', reference: verification.reference, saleCompleted },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
       return { status: 200, saleCompleted };
     });
 
@@ -1253,7 +1338,11 @@ paymentsRouter.post('/:id/initiate-stk', async (req, res, next) => {
       return;
     }
 
-    const paymentId = String(req.params.id);
+    const paymentId = parseUuid(req.params.id);
+    if (!paymentId) {
+      res.status(400).json({ error: 'Invalid payment ID' });
+      return;
+    }
     const normalizedPhone = normalizeKenyanPhone(parsed.data.mpesaPhone);
 
     const prep = await getDb().transaction(async (tx) => {

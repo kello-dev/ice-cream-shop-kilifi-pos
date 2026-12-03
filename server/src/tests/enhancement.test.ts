@@ -51,6 +51,7 @@ describe('Kilifi POS Enhancement: Recipes, Inventory, Costing, Shifts & Split Pa
         can_manage_recipes: false,
         can_manage_inventory: true,
         can_manage_suppliers_purchases: true,
+        can_manage_shifts: true,
       });
 
     await request(app)

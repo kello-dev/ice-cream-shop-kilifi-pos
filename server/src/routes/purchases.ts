@@ -51,6 +51,14 @@ purchasesRouter.post('/suppliers', async (req, res, next) => {
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
       [d.name, d.contact_person ?? null, d.phone ?? null, d.email || null, d.address ?? null, d.notes ?? null]
     );
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'SUPPLIER_CREATED',
+      entityType: 'supplier',
+      entityId: result.rows[0].id,
+      details: { name: result.rows[0].name },
+      terminalId: req.terminalId,
+    });
     res.status(201).json({ supplier: result.rows[0] });
   } catch (err: any) {
     if (err?.code === '23505') {
@@ -204,13 +212,37 @@ purchasesRouter.post('/orders/:id/receive', async (req, res, next) => {
       return;
     }
 
-    const poId = String(req.params.id);
-    const result = await getDb().transaction(async (tx) => {
-      const poRes = await tx.query('SELECT * FROM purchase_orders WHERE id = $1', [poId]);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid purchase order ID' });
+      return;
+    }
+    const poId = idCheck.data;
+
+    // Aggregate duplicate item IDs in the same request and sort by ID for consistent lock ordering
+    const aggregatedItems = new Map<string, { purchaseOrderItemId: string; receivedQty: number; unitCost?: number }>();
+    for (const item of parsed.data.items) {
+      const existing = aggregatedItems.get(item.purchaseOrderItemId);
+      if (existing) {
+        existing.receivedQty = round4(existing.receivedQty + item.receivedQty);
+        if (item.unitCost !== undefined) existing.unitCost = item.unitCost;
+      } else {
+        aggregatedItems.set(item.purchaseOrderItemId, { ...item });
+      }
+    }
+    const sortedItems = Array.from(aggregatedItems.values()).sort((a, b) =>
+      a.purchaseOrderItemId.localeCompare(b.purchaseOrderItemId)
+    );
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const poRes = await tx.query('SELECT * FROM purchase_orders WHERE id = $1 FOR UPDATE', [poId]);
       const po = poRes.rows[0];
-      if (!po) return null;
-      if (po.status === 'CANCELLED' || po.status === 'RECEIVED') {
-        throw new Error(`Cannot receive goods for PO in status ${po.status}`);
+      if (!po) return { httpStatus: 404 as const, error: 'Purchase order not found' };
+      if (po.status === 'CANCELLED') {
+        return { httpStatus: 400 as const, error: `Cannot receive goods for PO in status ${po.status}` };
+      }
+      if (po.status === 'RECEIVED') {
+        return { httpStatus: 409 as const, error: 'Purchase order has already been fully received' };
       }
 
       const grRes = await tx.query<{ id: string }>(
@@ -220,17 +252,28 @@ purchasesRouter.post('/orders/:id/receive', async (req, res, next) => {
       );
       const goodsReceiptId = grRes.rows[0].id;
 
-      for (const rec of parsed.data.items) {
+      for (const rec of sortedItems) {
         const poiRes = await tx.query<any>(
           `SELECT poi.*, i.conversion_factor, i.purchase_cost
            FROM purchase_order_items poi
            JOIN ingredients i ON i.id = poi.ingredient_id
-           WHERE poi.id = $1 AND poi.purchase_order_id = $2`,
+           WHERE poi.id = $1 AND poi.purchase_order_id = $2
+           FOR UPDATE OF poi`,
           [rec.purchaseOrderItemId, poId]
         );
         const poi = poiRes.rows[0];
         if (!poi) {
           throw new Error(`PO item not found: ${rec.purchaseOrderItemId}`);
+        }
+
+        const remainingQty = round4(Number(poi.ordered_qty) - Number(poi.received_qty));
+        if (remainingQty <= 0) {
+          throw new Error(`PO item already fully received: ${rec.purchaseOrderItemId}`);
+        }
+        if (rec.receivedQty > remainingQty + 0.0001) {
+          throw new Error(
+            `Cannot receive ${rec.receivedQty} for PO item ${rec.purchaseOrderItemId}; only ${remainingQty} remaining`
+          );
         }
 
         const nextReceived = round4(Number(poi.received_qty) + rec.receivedQty);
@@ -293,17 +336,20 @@ purchasesRouter.post('/orders/:id/receive', async (req, res, next) => {
         tx
       );
 
-      return { status: nextStatus, goodsReceiptId };
+      return { httpStatus: 200 as const, status: nextStatus, goodsReceiptId };
     });
 
-    if (!result) {
-      res.status(404).json({ error: 'Purchase order not found' });
+    if (outcome.httpStatus !== 200) {
+      res.status(outcome.httpStatus).json({ error: outcome.error });
       return;
     }
 
-    res.json(result);
+    res.json({ status: outcome.status, goodsReceiptId: outcome.goodsReceiptId });
   } catch (err: any) {
-    if (err?.message?.startsWith('Cannot receive') || err?.message?.startsWith('PO item')) {
+    if (
+      err?.message?.startsWith('Cannot receive') ||
+      err?.message?.startsWith('PO item')
+    ) {
       res.status(400).json({ error: err.message });
       return;
     }

@@ -5,6 +5,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordIngredientMovement } from '../services/inventoryService.js';
 import { inferConversionFactor, round6 } from '../utils/units.js';
 import { recordAudit } from '../utils/audit.js';
+import { parseUuid } from '../utils/validation.js';
 
 export const ingredientsRouter = Router();
 
@@ -14,8 +15,9 @@ function canManageInventory(user: Express.Request['user']) {
   return Boolean(user && (user.role === 'ADMIN' || user.can_manage_inventory));
 }
 
-ingredientsRouter.get('/', async (_req, res, next) => {
+ingredientsRouter.get('/', async (req, res, next) => {
   try {
+    const canViewFinancialCost = req.user!.role === 'ADMIN' || req.user!.role === 'MANAGER';
     const result = await getDb().query(
       `SELECT i.*, s.name AS supplier_name
        FROM ingredients i
@@ -28,15 +30,22 @@ ingredientsRouter.get('/', async (_req, res, next) => {
       const conversionFactor = Number(row.conversion_factor || 1);
       const currentStock = Number(row.current_stock);
       const reorderLevel = Number(row.reorder_level);
-      return {
+      const base = {
         ...row,
         pack_size: Number(row.pack_size),
         conversion_factor: conversionFactor,
-        purchase_cost: purchaseCost,
-        cost_per_consumption_unit: round6(purchaseCost / conversionFactor),
         current_stock: currentStock,
         reorder_level: reorderLevel,
         is_low_stock: currentStock <= reorderLevel,
+      };
+      if (!canViewFinancialCost) {
+        const { purchase_cost: _pc, ...withoutCost } = base;
+        return withoutCost;
+      }
+      return {
+        ...base,
+        purchase_cost: purchaseCost,
+        cost_per_consumption_unit: round6(purchaseCost / conversionFactor),
       };
     });
 
@@ -174,7 +183,11 @@ ingredientsRouter.patch('/:id', async (req, res, next) => {
       return;
     }
 
-    const id = String(req.params.id);
+    const id = parseUuid(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid ingredient ID' });
+      return;
+    }
     const existingRes = await getDb().query('SELECT * FROM ingredients WHERE id = $1', [id]);
     const existing = existingRes.rows[0];
     if (!existing) {
@@ -241,7 +254,11 @@ ingredientsRouter.post('/:id/wastage', async (req, res, next) => {
       return;
     }
 
-    const id = String(req.params.id);
+    const id = parseUuid(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid ingredient ID' });
+      return;
+    }
     const result = await getDb().transaction(async (tx) => {
       const mov = await recordIngredientMovement(
         {
@@ -293,11 +310,19 @@ ingredientsRouter.post('/:id/adjust', async (req, res, next) => {
       return;
     }
 
-    const id = String(req.params.id);
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid ingredient ID' });
+      return;
+    }
+    const id = idCheck.data;
     const result = await getDb().transaction(async (tx) => {
-      const ingRes = await tx.query<{ current_stock: string }>('SELECT current_stock FROM ingredients WHERE id = $1', [id]);
+      const ingRes = await tx.query<{ current_stock: string }>(
+        'SELECT current_stock FROM ingredients WHERE id = $1 FOR UPDATE',
+        [id]
+      );
       if (!ingRes.rows[0]) {
-        throw new Error('Ingredient not found');
+        return null;
       }
       const delta = parsed.data.newStockQuantity - Number(ingRes.rows[0].current_stock);
       const mov = await recordIngredientMovement(
@@ -324,6 +349,11 @@ ingredientsRouter.post('/:id/adjust', async (req, res, next) => {
       );
       return mov;
     });
+
+    if (!result) {
+      res.status(404).json({ error: 'Ingredient not found' });
+      return;
+    }
 
     res.json({ message: 'Stock adjusted', balanceAfter: result.balanceAfter });
   } catch (err) {

@@ -355,3 +355,22 @@ export async function getSyncLogs() {
   const all = await db.getAll('sync_logs');
   return all.reverse().slice(0, 50);
 }
+
+/**
+ * Clears non-essential cached UI/sync/order state on logout or user switch
+ * while preserving queued offline sales, purchases, and expenditures.
+ */
+export async function clearNonEssentialSessionCaches(): Promise<void> {
+  try {
+    const db = await withIdbTimeout(getIdb());
+    const tx = db.transaction(['data_cache', 'sync_logs', 'open_orders'], 'readwrite');
+    await Promise.all([
+      tx.objectStore('data_cache').clear(),
+      tx.objectStore('sync_logs').clear(),
+      tx.objectStore('open_orders').clear(),
+    ]);
+    await tx.done;
+  } catch {
+    // Ignore IndexedDB unavailability in restricted/test environments
+  }
+}

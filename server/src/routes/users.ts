@@ -156,7 +156,12 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
       return;
     }
 
-    const targetId = String(req.params.id);
+    const targetIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!targetIdCheck.success) {
+      res.status(400).json({ error: 'Invalid user ID' });
+      return;
+    }
+    const targetId = targetIdCheck.data;
     const data = parsed.data;
 
     if (targetId === req.user!.id && data.is_active === false) {
@@ -291,7 +296,12 @@ usersRouter.post('/:id/change-password', requireRole('ADMIN'), async (req, res, 
       return;
     }
 
-    const targetId = String(req.params.id);
+    const targetIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!targetIdCheck.success) {
+      res.status(400).json({ error: 'Invalid user ID' });
+      return;
+    }
+    const targetId = targetIdCheck.data;
     const existingRes = await getDb().query<{
       id: string;
       username: string;

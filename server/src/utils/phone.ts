@@ -1,9 +1,22 @@
 /**
  * Validates and normalizes Kenyan mobile numbers to Safaricom Daraja format (2547XXXXXXXX or 2541XXXXXXXX).
- * Throws an Error if invalid.
+ * Throws a validation Error on malformed, null, or empty inputs.
  */
-export function normalizeKenyanPhone(raw: string): string {
-  const cleaned = raw.replace(/[\s\-()]/g, '');
+export function normalizeKenyanPhone(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error(
+      'Invalid Kenyan M-Pesa phone number. Use 07XXXXXXXX, 01XXXXXXXX, or 2547XXXXXXXX.'
+    );
+  }
+
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      'Invalid Kenyan M-Pesa phone number. Use 07XXXXXXXX, 01XXXXXXXX, or 2547XXXXXXXX.'
+    );
+  }
+
+  const cleaned = trimmed.replace(/[\s\-()]/g, '');
 
   let normalized = '';
   if (/^\+254(7|1)\d{8}$/.test(cleaned)) {

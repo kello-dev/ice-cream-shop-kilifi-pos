@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { escapeCsvCell, parseDateQueryParam } from '../utils/validation.js';
 
 export const reportsRouter = Router();
 
@@ -527,10 +528,14 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
 
 reportsRouter.get('/cashier', requireRole('ADMIN', 'MANAGER', 'CASHIER'), async (req, res, next) => {
   try {
-    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
     const cashierOnlyId = req.user!.role === 'CASHIER' ? req.user!.id : null;
-    const report = await buildSalesReport(from, to, cashierOnlyId);
+    const report = await buildSalesReport(fromCheck.value, toCheck.value, cashierOnlyId);
     res.json(report);
   } catch (err) {
     next(err);
@@ -541,9 +546,13 @@ reportsRouter.use(requireRole('ADMIN', 'MANAGER'));
 
 reportsRouter.get('/overview', async (req, res, next) => {
   try {
-    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
-    const report = await buildSalesReport(from, to, null);
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const report = await buildSalesReport(fromCheck.value, toCheck.value, null);
     res.json(report);
   } catch (err) {
     next(err);
@@ -552,9 +561,13 @@ reportsRouter.get('/overview', async (req, res, next) => {
 
 reportsRouter.get('/stock-balance', async (req, res, next) => {
   try {
-    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
-    const report = await buildSalesReport(from, to, null);
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const report = await buildSalesReport(fromCheck.value, toCheck.value, null);
     res.json({ stockBalance: report.stockBalance });
   } catch (err) {
     next(err);
@@ -563,8 +576,14 @@ reportsRouter.get('/stock-balance', async (req, res, next) => {
 
 reportsRouter.get('/export', async (req, res, next) => {
   try {
-    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const from = fromCheck.value;
+    const to = toCheck.value;
     const params: any[] = [];
     const conditions: string[] = [];
     if (from) {
@@ -619,11 +638,6 @@ reportsRouter.get('/export', async (req, res, next) => {
       'Sync Status',
     ];
 
-    const escapeCsv = (val: unknown) => {
-      const str = val === null || val === undefined ? '' : String(val);
-      return `"${str.replace(/"/g, '""')}"`;
-    };
-
     const lines = [
       headers.join(','),
       ...rowsRes.rows.map((r) =>
@@ -643,7 +657,7 @@ reportsRouter.get('/export', async (req, res, next) => {
           r.created_offline ? 'Yes' : 'No',
           r.sync_status,
         ]
-          .map(escapeCsv)
+          .map(escapeCsvCell)
           .join(',')
       ),
     ];

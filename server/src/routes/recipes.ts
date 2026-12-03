@@ -178,7 +178,12 @@ recipesRouter.get('/', async (_req, res, next) => {
 
 recipesRouter.get('/:id/versions', async (req, res, next) => {
   try {
-    const recipeId = String(req.params.id);
+    const recipeIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!recipeIdCheck.success) {
+      res.status(400).json({ error: 'Invalid recipe ID' });
+      return;
+    }
+    const recipeId = recipeIdCheck.data;
     const versionsRes = await getDb().query(
       `SELECT rv.*, u.full_name AS created_by_name
        FROM recipe_versions rv
@@ -283,7 +288,12 @@ recipesRouter.put('/:id', async (req, res, next) => {
       return;
     }
 
-    const recipeId = String(req.params.id);
+    const recipeIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!recipeIdCheck.success) {
+      res.status(400).json({ error: 'Invalid recipe ID' });
+      return;
+    }
+    const recipeId = recipeIdCheck.data;
     const updated = await getDb().transaction(async (tx) => {
       const existingRes = await tx.query<{ id: string }>('SELECT id FROM recipes WHERE id = $1', [recipeId]);
       if (!existingRes.rows[0]) {
@@ -339,7 +349,12 @@ recipesRouter.post('/:id/duplicate', async (req, res, next) => {
       return;
     }
 
-    const sourceId = String(req.params.id);
+    const sourceIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!sourceIdCheck.success) {
+      res.status(400).json({ error: 'Invalid recipe ID' });
+      return;
+    }
+    const sourceId = sourceIdCheck.data;
     const duplicated = await getDb().transaction(async (tx) => {
       const srcRes = await tx.query<any>('SELECT * FROM recipes WHERE id = $1', [sourceId]);
       const src = srcRes.rows[0];
@@ -379,6 +394,18 @@ recipesRouter.post('/:id/duplicate', async (req, res, next) => {
         tx
       );
 
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'RECIPE_DUPLICATED',
+          entityType: 'recipe',
+          entityId: newId,
+          details: { source_recipe_id: sourceId, name: `${src.name} (Copy)` },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
       return { recipeId: newId, ...ver };
     });
 
@@ -399,7 +426,12 @@ recipesRouter.patch('/:id/status', async (req, res, next) => {
       return;
     }
     const isActive = Boolean(req.body?.is_active);
-    const recipeId = String(req.params.id);
+    const recipeIdCheck = z.string().uuid().safeParse(req.params.id);
+    if (!recipeIdCheck.success) {
+      res.status(400).json({ error: 'Invalid recipe ID' });
+      return;
+    }
+    const recipeId = recipeIdCheck.data;
     await getDb().query('UPDATE recipes SET is_active = $1, updated_at = NOW() WHERE id = $2', [
       isActive,
       recipeId,
