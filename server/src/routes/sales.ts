@@ -270,18 +270,17 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
       return;
     }
     const saleId = idCheck.data;
-    const saleRes = await getDb().query('SELECT * FROM sales WHERE id = $1', [saleId]);
-    const sale = saleRes.rows[0];
-    if (!sale) {
-      res.status(404).json({ error: 'Sale not found' });
-      return;
-    }
-    if (sale.status === 'REFUNDED') {
-      res.status(400).json({ error: 'Sale is already refunded' });
-      return;
-    }
 
-    await getDb().transaction(async (tx) => {
+    const outcome = await getDb().transaction(async (tx) => {
+      const saleRes = await tx.query('SELECT * FROM sales WHERE id = $1 FOR UPDATE', [saleId]);
+      const sale = saleRes.rows[0];
+      if (!sale) {
+        return { status: 404 as const, error: 'Sale not found' };
+      }
+      if (sale.status === 'REFUNDED') {
+        return { status: 409 as const, error: 'Sale is already refunded' };
+      }
+
       await tx.query(
         `UPDATE sales SET status = 'REFUNDED', refunded_by = $1, refund_reason = $2, refunded_at = NOW()
          WHERE id = $3`,
@@ -362,7 +361,13 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
         },
         tx
       );
+      return { status: 200 as const };
     });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
 
     res.json({ message: 'Sale refunded successfully' });
   } catch (err) {

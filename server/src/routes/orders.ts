@@ -169,7 +169,7 @@ ordersRouter.post('/', async (req, res, next) => {
       if (boundJti) {
         const bindRes = await tx.query(
           `UPDATE discount_authorizations
-           SET bound_order_id = $1
+           SET bound_order_id = $1, order_was_bound = TRUE
            WHERE jti = $2
              AND target_type = 'ORDER'
              AND bound_order_id IS NULL
@@ -326,7 +326,7 @@ ordersRouter.patch('/:id', async (req, res, next) => {
         }
         const bindRes = await tx.query(
           `UPDATE discount_authorizations
-           SET bound_order_id = $1
+           SET bound_order_id = $1, order_was_bound = TRUE
            WHERE jti = $2
              AND target_type = 'ORDER'
              AND bound_order_id IS NULL

@@ -259,9 +259,19 @@ dataManagementRouter.post('/clear', dataMgmtRateLimiter, async (req, res, next) 
         deletedCounts.shift_cash_movements = scm.rowCount ?? 0;
         deletedCounts.shifts = sh.rowCount ?? 0;
       } else if (category === 'OPEN_ORDERS') {
+        await tx.query(
+          `UPDATE discount_authorizations
+           SET revoked_at = NOW()
+           WHERE bound_order_id IS NOT NULL AND consumed_at IS NULL AND revoked_at IS NULL`
+        );
         const oo = await tx.query('DELETE FROM open_orders');
         deletedCounts.open_orders = oo.rowCount ?? 0;
       } else if (category === 'ALL') {
+        await tx.query(
+          `UPDATE discount_authorizations
+           SET revoked_at = NOW()
+           WHERE bound_order_id IS NOT NULL AND consumed_at IS NULL AND revoked_at IS NULL`
+        );
         const ihs = await tx.query('DELETE FROM in_house_settlements');
         const alloc = await tx.query('DELETE FROM sale_split_allocations');
         const unm = await tx.query('DELETE FROM unmatched_mpesa_payments');
