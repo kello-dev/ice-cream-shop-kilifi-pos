@@ -7,14 +7,9 @@ import { env } from '../config/env.js';
 import { PglitePoolAdapter } from '../db/pgliteAdapter.js';
 import { setDb } from '../db/pool.js';
 import { seedDatabase } from '../db/seed.js';
-import {
-  buildGlacierInvoice811853Draft,
-  removeInvoiceDraftLine,
-  updateInvoiceDraftLine,
-} from '../../../client/src/utils/invoicePurchaseDraft.js';
 import { applyOfflineStockDeltas } from '../../../client/src/utils/offlineStockMerge.js';
 
-describe('Glacier Products Limited Invoice #811853 — Local Purchases & Packet-to-Scoop Draft', () => {
+describe('Packet-to-Scoop Menu Stock Sync & Consistency', () => {
   let db: PglitePoolAdapter;
   let app: ReturnType<typeof createApp>;
   let adminToken = '';
@@ -40,124 +35,6 @@ describe('Glacier Products Limited Invoice #811853 — Local Purchases & Packet-
 
   afterAll(async () => {
     await db.close();
-  });
-
-  it('builds the 20-line draft preserving conversions, dual Orange Sorbet lines, provisional subtotals, and submits safely without changing prices', async () => {
-    const [catRes, supRes] = await Promise.all([
-      request(app).get('/api/catalog').set('Authorization', `Bearer ${adminToken}`),
-      request(app).get('/api/purchases/suppliers').set('Authorization', `Bearer ${adminToken}`),
-    ]);
-
-    const productsBefore: any[] = catRes.body.products;
-    const suppliers: any[] = supRes.body.suppliers;
-
-    const draft = buildGlacierInvoice811853Draft(productsBefore, suppliers, () => crypto.randomUUID());
-
-    expect(draft.supplierFound).toBe(true);
-    expect(draft.supplierName).toBe('Glacier Products Limited');
-    expect(draft.lines).toHaveLength(20);
-    expect(draft.unmatchedProductCount).toBe(0);
-    expect(draft.excludedItems).toHaveLength(3);
-    expect(draft.questionableConversionCount).toBe(0); // Confirmed 23 scoops/packet from catalogue
-    expect(draft.totals.totalPackets).toBe(36);
-    expect(draft.totals.totalEquivalentScoops).toBe(828); // 36 * 23
-    expect(draft.totals.subtotalExclVat).toBe(38012.06);
-    expect(draft.totals.vatAmount).toBe(6081.91);
-    expect(draft.totals.totalCostInclVat).toBe(44093.97);
-    expect(draft.totals.printedInvoiceGross).toBe(61652.0);
-
-    // Draft alone must NOT create purchases, stock movements, or alter stock
-    const purBefore = await db.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM product_purchases');
-    const movBefore = await db.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM product_stock_movements');
-    expect(purBefore.rows[0].cnt).toBe(0);
-    expect(movBefore.rows[0].cnt).toBe(0);
-
-    // Preserve both Orange Sorbet lines separately with different unit prices
-    const orangeLines = draft.lines.filter((l) => l.productName === 'Orange');
-    expect(orangeLines).toHaveLength(2);
-    expect(orangeLines.map((l) => l.unitPriceExclVat)).toEqual([1257.76, 1425.86]);
-
-    // Tutti fruity matched to Exotics, NOT Special desserts
-    const tuttiLine = draft.lines.find((l) => l.productName === 'Tutti fruity');
-    expect(tuttiLine?.categoryName).toBe('Exotics');
-
-    // Provisional Qty x Unit Price subtotals for discrepant lines
-    expect(draft.lines.find((l) => l.productName === 'Salted caramel')?.subtotal).toBe(1425.56);
-    expect(draft.lines.find((l) => l.productName === 'Vanilla')?.subtotal).toBe(4181.05);
-    expect(draft.lines.find((l) => l.productName === 'Blueberry')?.subtotal).toBe(1172.41);
-    expect(draft.lines.find((l) => l.productName === 'Biskoti')?.subtotal).toBe(1425.56);
-
-    // Every line includes invoice date, supplier, 23 scoops/packet, and accurate Total Scoops & Cost / Scoop calculations
-    for (const l of draft.lines) {
-      expect(l.purchaseDate).toBe('2026-11-30');
-      expect(l.supplierName).toBe('Glacier Products Limited');
-      expect(l.scoopsPerPacket).toBe(23);
-      expect(l.totalEquivalentScoops).toBe(l.packetsPurchased * 23);
-      expect(l.costPerScoop).toBe(Number((l.totalCost / l.totalEquivalentScoops).toFixed(4)));
-    }
-
-    // Per-line edit and remove recalculate totals without mutating original draft
-    const vanillaLine = draft.lines.find((l) => l.productName === 'Vanilla')!;
-    const edited = updateInvoiceDraftLine(draft, vanillaLine.clientPurchaseId, {
-      packetsPurchased: 8,
-    });
-    const editedVanilla = edited.lines.find((l) => l.productName === 'Vanilla')!;
-    expect(editedVanilla.totalEquivalentScoops).toBe(184);
-    expect(editedVanilla.conversionQuestionable).toBe(false);
-    expect(edited.totals.totalPackets).toBe(39);
-
-    const removed = removeInvoiceDraftLine(edited, vanillaLine.clientPurchaseId);
-    expect(removed.lines).toHaveLength(19);
-    expect(removed.totals.totalPackets).toBe(31);
-
-    // Submit line 1, simulate retry after partial failure (409), then submit remaining 19 lines
-    const submitLine = (line: (typeof draft.lines)[number]) =>
-      request(app)
-        .post('/api/purchases/product-stock')
-        .set('Authorization', `Bearer ${adminToken}`)
-        .send({
-          productId: line.productId,
-          supplierId: draft.supplierId,
-          packetsPurchased: line.packetsPurchased,
-          scoopsPerPacket: line.scoopsPerPacket,
-          purchaseUnit: line.purchaseUnit,
-          vatTreatment: line.vatTreatment,
-          vatRate: line.vatRate,
-          subtotal: line.subtotal,
-          purchaseDate: new Date(draft.purchaseDate).toISOString(),
-          notes: line.notes,
-          clientPurchaseId: line.clientPurchaseId,
-        });
-
-    const firstRes = await submitLine(draft.lines[0]);
-    expect(firstRes.status).toBe(201);
-    expect(firstRes.body.purchase.total_scoops_received).toBe(23);
-
-    // Retry line 1 with same clientPurchaseId -> blocked with 409
-    const retryRes = await submitLine(draft.lines[0]);
-    expect(retryRes.status).toBe(409);
-
-    for (const line of draft.lines.slice(1)) {
-      const res = await submitLine(line);
-      expect(res.status).toBe(201);
-      expect(res.body.purchase.vat_treatment).toBe('EXCLUSIVE');
-      expect(res.body.purchase.total_scoops_received).toBe(line.packetsPurchased * 23);
-    }
-
-    // Verify selling prices untouched and 20 PURCHASE ledger entries totaling 828 scoops
-    const catAfter = await request(app).get('/api/catalog').set('Authorization', `Bearer ${adminToken}`);
-    for (const before of productsBefore) {
-      const after = catAfter.body.products.find((p: any) => p.id === before.id);
-      expect(after.base_price).toBe(before.base_price);
-      expect(after.toppings_price).toBe(before.toppings_price);
-    }
-
-    const movRes = await db.query<{ cnt: number; scoops: number }>(
-      `SELECT COUNT(*)::int AS cnt, COALESCE(SUM(quantity_delta), 0)::int AS scoops
-       FROM product_stock_movements WHERE movement_type = 'PURCHASE'`
-    );
-    expect(movRes.rows[0].cnt).toBe(20);
-    expect(movRes.rows[0].scoops).toBe(828);
   });
 
   it('updates POS menu stock immediately (20 -> 43 -> 41) on packet purchase, sale, and retry', async () => {

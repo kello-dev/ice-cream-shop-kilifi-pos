@@ -13,7 +13,7 @@ describe('Static Assets, SPA Fallback, Cache Headers & Service Worker', () => {
     const app = createApp();
 
     // Missing hashed CSS must return 404, NOT index.html (text/html)
-    const missingCss = await request(app).get('/assets/index-BUYK38GG.css');
+    const missingCss = await request(app).get('/assets/index-NONEXISTENT999.css');
     expect(missingCss.status).toBe(404);
     expect(missingCss.headers['content-type']).not.toContain('text/html');
 
