@@ -1,0 +1,83 @@
+name: PostgreSQL Concurrency Verification
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-concurrency:
+    name: Real PostgreSQL 16 Concurrency & Regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pos_ci_user
+          POSTGRES_PASSWORD: pos_ci_test_password
+          POSTGRES_DB: kilifi_pos_ci_concurrency
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pos_ci_user -d kilifi_pos_ci_concurrency"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Verify disposable PostgreSQL service health
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: pos_ci_user
+          PGPASSWORD: pos_ci_test_password
+          PGDATABASE: kilifi_pos_ci_concurrency
+        run: pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE"
+
+      - name: Run real PostgreSQL concurrency test suite
+        working-directory: server
+        env:
+          NODE_ENV: test
+          POSTGRES_CONCURRENCY_ALLOWED: 'true'
+          DATABASE_URL: postgresql://pos_ci_user:pos_ci_test_password@127.0.0.1:5432/kilifi_pos_ci_concurrency
+          PG_POOL_MAX: '20'
+          JWT_SECRET: ci-ephemeral-jwt-secret-key-minimum-32-chars
+        run: npm run test:postgres-concurrency
+
+      - name: Run server PGlite regression suite
+        working-directory: server
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-ephemeral-jwt-secret-key-minimum-32-chars
+        run: npm test
+
+      - name: Build server
+        working-directory: server
+        run: npm run build
+
+      - name: Install and build client
+        working-directory: client
+        run: npm ci && npm run build
