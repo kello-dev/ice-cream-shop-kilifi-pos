@@ -2,6 +2,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { DbPool, getDb } from '../db/pool.js';
 import { AuthenticatedUser } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import {
+  computeSalePayloadHash,
+  isAuthorizerActiveAndPrivileged,
+  verifyDiscountAuthToken,
+  verifyLegacySalePayloadMatch,
+} from '../utils/discountAuth.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 import { deductRecipeIngredientsForSale } from './inventoryService.js';
 import { initiateDarajaStkPush, isDarajaConfigured } from './payments/daraja.js';
@@ -56,6 +62,7 @@ export interface CreateSaleInput {
   discountAmount?: number;
   discountReason?: string;
   discountAuthorizedBy?: string | null;
+  discountAuthToken?: string;
   // Support either split payments array OR legacy single paymentMethod
   payments?: PaymentLegInput[];
   splitAllocations?: SplitAllocationInput[];
@@ -74,7 +81,8 @@ export interface CreateSaleInput {
 export class ServiceError extends Error {
   constructor(
     public statusCode: number,
-    message: string
+    message: string,
+    public code?: string
   ) {
     super(message);
   }
@@ -87,22 +95,6 @@ export async function processSale(
   darajaFetchFn?: typeof fetch
 ) {
   const clientTxId = input.clientTxId || uuidv4();
-
-  // 1. Idempotency check
-  const existingSaleRes = await db.query('SELECT * FROM sales WHERE client_tx_id = $1', [clientTxId]);
-  if (existingSaleRes.rows[0]) {
-    const existingSale = existingSaleRes.rows[0];
-    const [itemsRes, paymentsRes] = await Promise.all([
-      db.query('SELECT * FROM sale_items WHERE sale_id = $1', [existingSale.id]),
-      db.query('SELECT * FROM payments WHERE sale_id = $1', [existingSale.id]),
-    ]);
-    return {
-      sale: existingSale,
-      items: itemsRes.rows,
-      payments: paymentsRes.rows,
-      deduplicated: true,
-    };
-  }
 
   const paymentLegs: PaymentLegInput[] =
     input.payments && input.payments.length > 0
@@ -125,6 +117,51 @@ export async function processSale(
 
   if (paymentLegs.length === 0) {
     throw new ServiceError(400, 'At least one payment method is required');
+  }
+
+  const hashInput = {
+    terminalId: input.terminalId,
+    openOrderId: input.openOrderId ?? null,
+    discountAmount: Number(input.discountAmount || 0),
+    discountReason: input.discountReason ?? null,
+    items: input.items,
+    paymentLegs,
+    splitAllocations: input.splitAllocations,
+  };
+  const payloadHash = computeSalePayloadHash(hashInput);
+
+  // 1. Idempotency & payload integrity check
+  const existingSaleRes = await db.query('SELECT * FROM sales WHERE client_tx_id = $1', [clientTxId]);
+  if (existingSaleRes.rows[0]) {
+    const existingSale = existingSaleRes.rows[0];
+    if (existingSale.cashier_id !== actor.id) {
+      throw new ServiceError(409, 'Transaction ID belongs to another cashier');
+    }
+    const [itemsRes, paymentsRes] = await Promise.all([
+      db.query('SELECT * FROM sale_items WHERE sale_id = $1', [existingSale.id]),
+      db.query('SELECT * FROM payments WHERE sale_id = $1', [existingSale.id]),
+    ]);
+    if (existingSale.payload_hash) {
+      if (existingSale.payload_hash !== payloadHash) {
+        throw new ServiceError(409, 'Transaction ID reused with modified payload');
+      }
+    } else {
+      const legacyMatches = verifyLegacySalePayloadMatch(
+        existingSale,
+        itemsRes.rows,
+        paymentsRes.rows,
+        hashInput
+      );
+      if (!legacyMatches) {
+        throw new ServiceError(409, 'Transaction ID reused with modified payload');
+      }
+    }
+    return {
+      sale: existingSale,
+      items: itemsRes.rows,
+      payments: paymentsRes.rows,
+      deduplicated: true,
+    };
   }
 
   if (input.createdOffline && paymentLegs.some((p) => p.method === 'CARD')) {
@@ -161,29 +198,8 @@ export async function processSale(
     }
   }
 
-  // 2. Validate discount authorization
+  // 2. Discount authorization is validated & consumed atomically inside db.transaction below
   const discountAmount = Number(input.discountAmount || 0);
-  let discountAuthorizerId: string | null = null;
-  if (discountAmount > 0) {
-    const candidateId = input.discountAuthorizedBy || actor.id;
-    const authUserRes = await db.query<{
-      id: string;
-      role: string;
-      is_active: boolean;
-      can_authorize_discounts: boolean;
-    }>(
-      `SELECT id, role, is_active, can_authorize_discounts FROM users WHERE id = $1`,
-      [candidateId]
-    );
-    const authUser = authUserRes.rows[0];
-    if (!authUser || !authUser.is_active) {
-      throw new ServiceError(403, 'Discount authorizer account is invalid or inactive');
-    }
-    if (authUser.role !== 'ADMIN' && !authUser.can_authorize_discounts) {
-      throw new ServiceError(403, 'Only Administrators or authorized Managers can approve discounts');
-    }
-    discountAuthorizerId = authUser.id;
-  }
 
   // 3. Load tax config
   const taxSettingRes = await db.query<{ value: { rate: number; inclusive: boolean } }>(
@@ -194,9 +210,26 @@ export async function processSale(
 
   // 4. Execute transactional sale creation
   const result = await db.transaction(async (tx) => {
+    let lockedOrder: {
+      id: string;
+      status: string;
+      cashier_id: string;
+      discount_amount: string;
+      discount_authorized_by: string | null;
+      discount_authorization_jti: string | null;
+    } | null = null;
+
     if (input.openOrderId) {
-      const ordRes = await tx.query<{ id: string; status: string; cashier_id: string }>(
-        'SELECT id, status, cashier_id FROM open_orders WHERE id = $1 FOR UPDATE',
+      const ordRes = await tx.query<{
+        id: string;
+        status: string;
+        cashier_id: string;
+        discount_amount: string;
+        discount_authorized_by: string | null;
+        discount_authorization_jti: string | null;
+      }>(
+        `SELECT id, status, cashier_id, discount_amount, discount_authorized_by, discount_authorization_jti
+         FROM open_orders WHERE id = $1 FOR UPDATE`,
         [input.openOrderId]
       );
       const ord = ordRes.rows[0];
@@ -209,6 +242,221 @@ export async function processSale(
       }
       if (actor.role === 'CASHIER' && ord.cashier_id !== actor.id) {
         throw new ServiceError(403, 'Cannot complete another cashier active order');
+      }
+      lockedOrder = ord;
+    }
+
+    let discountAuthorizerId: string | null = null;
+    let consumedDiscountJti: string | null = null;
+
+    if (discountAmount > 0) {
+      if (actor.role === 'ADMIN' || actor.can_authorize_discounts) {
+        if (lockedOrder?.discount_authorization_jti) {
+          await tx.query(
+            `UPDATE discount_authorizations
+             SET revoked_at = NOW()
+             WHERE jti = $1 AND bound_order_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+            [lockedOrder.discount_authorization_jti, lockedOrder.id]
+          );
+        }
+        discountAuthorizerId = actor.id;
+      } else if (!lockedOrder) {
+        // Direct or offline sale by CASHIER: strict SALE token bound to clientTxId
+        if (!input.discountAuthToken) {
+          throw new ServiceError(
+            403,
+            'Discount authorization token is required',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        const claims = verifyDiscountAuthToken(input.discountAuthToken);
+        if (
+          !claims ||
+          claims.targetType !== 'SALE' ||
+          claims.clientTxId !== clientTxId ||
+          claims.cashierId !== actor.id ||
+          discountAmount > claims.maxDiscountAmount
+        ) {
+          throw new ServiceError(
+            403,
+            'Discount authorization token is invalid, expired, or does not match this sale',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        if (!(await isAuthorizerActiveAndPrivileged(tx, claims.authorizerId))) {
+          throw new ServiceError(
+            403,
+            'Discount authorizer account is inactive or lacks permission',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        const consumeRes = await tx.query<{ jti: string }>(
+          `UPDATE discount_authorizations
+           SET consumed_at = NOW()
+           WHERE jti = $1
+             AND target_type = 'SALE'
+             AND bound_client_tx_id = $2
+             AND bound_order_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [claims.jti, clientTxId, actor.id, claims.authorizerId, discountAmount]
+        );
+        if ((consumeRes.rowCount ?? 0) === 0) {
+          throw new ServiceError(
+            403,
+            'Discount authorization is expired, revoked, or already used',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        discountAuthorizerId = claims.authorizerId;
+        consumedDiscountJti = claims.jti;
+      } else if (input.discountAuthToken) {
+        // Fresh ORDER token presented at held-order checkout: revoke replaced, bind, then consume
+        const claims = verifyDiscountAuthToken(input.discountAuthToken);
+        if (
+          !claims ||
+          claims.targetType !== 'ORDER' ||
+          claims.orderId !== lockedOrder.id ||
+          claims.cashierId !== actor.id ||
+          discountAmount > claims.maxDiscountAmount
+        ) {
+          throw new ServiceError(
+            403,
+            'Order discount authorization token is invalid, expired, or mismatched',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        if (!(await isAuthorizerActiveAndPrivileged(tx, claims.authorizerId))) {
+          throw new ServiceError(
+            403,
+            'Discount authorizer account is inactive or lacks permission',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+
+        const jtisToLock = [lockedOrder.discount_authorization_jti, claims.jti]
+          .filter((v): v is string => Boolean(v))
+          .sort();
+        if (jtisToLock.length > 0) {
+          await tx.query('SELECT jti FROM discount_authorizations WHERE jti = ANY($1::uuid[]) FOR UPDATE', [
+            jtisToLock,
+          ]);
+        }
+
+        if (lockedOrder.discount_authorization_jti && lockedOrder.discount_authorization_jti !== claims.jti) {
+          await tx.query(
+            `UPDATE discount_authorizations
+             SET revoked_at = NOW()
+             WHERE jti = $1 AND bound_order_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+            [lockedOrder.discount_authorization_jti, lockedOrder.id]
+          );
+        }
+
+        const bindRes = await tx.query<{ jti: string }>(
+          `UPDATE discount_authorizations
+           SET bound_order_id = $1
+           WHERE jti = $2
+             AND target_type = 'ORDER'
+             AND bound_order_id IS NULL
+             AND bound_client_tx_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [lockedOrder.id, claims.jti, actor.id, claims.authorizerId, discountAmount]
+        );
+        if ((bindRes.rowCount ?? 0) === 0) {
+          throw new ServiceError(
+            403,
+            'Order discount authorization is expired, revoked, or already bound',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+
+        await tx.query(
+          `UPDATE open_orders
+           SET discount_authorization_jti = $1, discount_authorized_by = $2
+           WHERE id = $3`,
+          [claims.jti, claims.authorizerId, lockedOrder.id]
+        );
+
+        const consumeRes = await tx.query<{ jti: string }>(
+          `UPDATE discount_authorizations
+           SET consumed_at = NOW()
+           WHERE jti = $1
+             AND target_type = 'ORDER'
+             AND bound_order_id = $2
+             AND bound_client_tx_id IS NULL
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [claims.jti, lockedOrder.id]
+        );
+        if ((consumeRes.rowCount ?? 0) === 0) {
+          throw new ServiceError(403, 'Failed to consume order discount authorization');
+        }
+        discountAuthorizerId = claims.authorizerId;
+        consumedDiscountJti = claims.jti;
+      } else {
+        // Prefer existing bound authorization on the held order
+        if (!lockedOrder.discount_authorization_jti || discountAmount > Number(lockedOrder.discount_amount || 0)) {
+          throw new ServiceError(
+            403,
+            'Fresh order discount authorization token is required',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        const authRowRes = await tx.query<{ authorizer_id: string }>(
+          `SELECT authorizer_id FROM discount_authorizations WHERE jti = $1 FOR UPDATE`,
+          [lockedOrder.discount_authorization_jti]
+        );
+        const authRow = authRowRes.rows[0];
+        if (!authRow || !(await isAuthorizerActiveAndPrivileged(tx, authRow.authorizer_id))) {
+          throw new ServiceError(
+            403,
+            'Discount authorizer account is inactive or lacks permission',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        const consumeRes = await tx.query<{ jti: string }>(
+          `UPDATE discount_authorizations
+           SET consumed_at = NOW()
+           WHERE jti = $1
+             AND target_type = 'ORDER'
+             AND bound_order_id = $2
+             AND bound_client_tx_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [
+            lockedOrder.discount_authorization_jti,
+            lockedOrder.id,
+            actor.id,
+            authRow.authorizer_id,
+            discountAmount,
+          ]
+        );
+        if ((consumeRes.rowCount ?? 0) === 0) {
+          throw new ServiceError(
+            403,
+            'Held order discount authorization has expired or was already used; fresh approval required',
+            'NEEDS_DISCOUNT_APPROVAL'
+          );
+        }
+        discountAuthorizerId = authRow.authorizer_id;
+        consumedDiscountJti = lockedOrder.discount_authorization_jti;
       }
     }
 
@@ -436,8 +684,8 @@ export async function processSale(
         client_tx_id, receipt_number, terminal_id, cashier_id, shift_id,
         subtotal, discount_amount, discount_reason, discount_authorized_by,
         tax_rate, tax_amount, total_amount, status, sync_status, sync_notes,
-        created_offline, sold_at, synced_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
+        created_offline, sold_at, synced_at, payload_hash
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), $18)
       RETURNING *`,
       [
         clientTxId,
@@ -457,10 +705,17 @@ export async function processSale(
         syncNotes.length > 0 ? syncNotes.join('; ') : null,
         Boolean(input.createdOffline),
         input.soldAt ? new Date(input.soldAt) : new Date(),
+        payloadHash,
       ]
     );
 
     const sale = saleInsert.rows[0];
+    if (consumedDiscountJti) {
+      await tx.query(
+        `UPDATE discount_authorizations SET consumed_sale_id = $1 WHERE jti = $2`,
+        [sale.id, consumedDiscountJti]
+      );
+    }
     const insertedItems = [];
 
     for (const item of resolvedItems) {

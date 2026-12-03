@@ -21,6 +21,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
   const dateFilter = dateConditions.length > 0 ? `AND ${dateConditions.join(' AND ')}` : '';
   const db = getDb();
 
+  const cashierParams = cashierOnlyId ? [...params, cashierOnlyId] : params;
+  const cashierSalesFilter = cashierOnlyId ? `AND s.cashier_id = $${cashierParams.length}` : '';
+  const cashierUserFilter = cashierOnlyId ? `AND u.id = $${cashierParams.length}` : '';
+
   const settlementDateFilter = dateFilter.replace(/s\.sold_at/g, 'ihs.settled_at');
   const expDateFilter = dateFilter.replace(/s\.sold_at/g, 'de.submitted_at');
   const purDateFilter = dateFilter.replace(/s\.sold_at/g, 'pp.purchase_date');
@@ -60,8 +64,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COUNT(*) FILTER (WHERE s.status = 'PENDING_PAYMENT')::int AS pending_orders,
          COALESCE(SUM(s.total_amount) FILTER (WHERE s.status = 'PENDING_PAYMENT'), 0)::float AS pending_amount
        FROM sales s
-       WHERE 1=1 ${dateFilter}`,
-      params
+       WHERE 1=1 ${dateFilter} ${cashierSalesFilter}`,
+      cashierParams
     ),
     db.query(
       `SELECT
@@ -75,8 +79,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COALESCE(SUM(GREATEST(p.amount - p.in_house_amount_paid, 0)) FILTER (WHERE p.method = 'IN_HOUSE' AND s.status != 'REFUNDED'), 0)::float AS in_house_outstanding_value
        FROM payments p
        JOIN sales s ON s.id = p.sale_id
-       WHERE 1=1 ${dateFilter}`,
-      params
+       WHERE 1=1 ${dateFilter} ${cashierSalesFilter}`,
+      cashierParams
     ),
     db.query(
       `SELECT
@@ -84,53 +88,73 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
          COALESCE(SUM(ihs.amount) FILTER (WHERE ihs.settled_method = 'MPESA' AND s.status != 'REFUNDED'), 0)::float AS settled_mpesa
        FROM in_house_settlements ihs
        JOIN sales s ON s.id = ihs.sale_id
-       WHERE 1=1 ${settlementDateFilter}`,
-      params
+       WHERE 1=1 ${settlementDateFilter} ${cashierSalesFilter}`,
+      cashierParams
     ),
-    db.query(
-      `SELECT
-         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'APPROVED'), 0)::float AS approved_expenditure_total,
-         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'PENDING_APPROVAL'), 0)::float AS pending_expenditure_total,
-         COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'REJECTED'), 0)::float AS rejected_expenditure_total
-       FROM daily_expenditures de
-       WHERE 1=1 ${expDateFilter}`,
-      params
-    ),
-    db.query(
-      `SELECT
-         COALESCE(SUM(COALESCE(NULLIF(pp.subtotal, 0), pp.total_cost)), 0)::float AS stock_purchase_subtotal,
-         COALESCE(SUM(pp.vat_amount), 0)::float AS stock_purchase_vat,
-         COALESCE(SUM(pp.total_cost), 0)::float AS stock_purchase_total
-       FROM product_purchases pp
-       WHERE COALESCE(pp.status, 'ACTIVE') = 'ACTIVE' ${purDateFilter}`,
-      params
-    ),
+    cashierOnlyId
+      ? Promise.resolve({
+          rows: [
+            {
+              approved_expenditure_total: 0,
+              pending_expenditure_total: 0,
+              rejected_expenditure_total: 0,
+            },
+          ],
+        })
+      : db.query(
+          `SELECT
+             COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'APPROVED'), 0)::float AS approved_expenditure_total,
+             COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'PENDING_APPROVAL'), 0)::float AS pending_expenditure_total,
+             COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'REJECTED'), 0)::float AS rejected_expenditure_total
+           FROM daily_expenditures de
+           WHERE 1=1 ${expDateFilter}`,
+          params
+        ),
+    cashierOnlyId
+      ? Promise.resolve({
+          rows: [
+            {
+              stock_purchase_subtotal: 0,
+              stock_purchase_vat: 0,
+              stock_purchase_total: 0,
+            },
+          ],
+        })
+      : db.query(
+          `SELECT
+             COALESCE(SUM(COALESCE(NULLIF(pp.subtotal, 0), pp.total_cost)), 0)::float AS stock_purchase_subtotal,
+             COALESCE(SUM(pp.vat_amount), 0)::float AS stock_purchase_vat,
+             COALESCE(SUM(pp.total_cost), 0)::float AS stock_purchase_total
+           FROM product_purchases pp
+           WHERE COALESCE(pp.status, 'ACTIVE') = 'ACTIVE' ${purDateFilter}`,
+          params
+        ),
     db.query(
       `SELECT TO_CHAR(DATE_TRUNC('day', s.sold_at), 'YYYY-MM-DD') AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s
-       WHERE s.status = 'COMPLETED' ${dateFilter}
+       WHERE s.status = 'COMPLETED' ${dateFilter} ${cashierSalesFilter}
        GROUP BY 1 ORDER BY 1 DESC LIMIT 30`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT TO_CHAR(DATE_TRUNC('week', s.sold_at), 'IYYY-"W"IW') AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s
-       WHERE s.status = 'COMPLETED' ${dateFilter}
+       WHERE s.status = 'COMPLETED' ${dateFilter} ${cashierSalesFilter}
        GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT TO_CHAR(DATE_TRUNC('month', s.sold_at), 'YYYY-MM') AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s
-       WHERE s.status = 'COMPLETED' ${dateFilter}
+       WHERE s.status = 'COMPLETED' ${dateFilter} ${cashierSalesFilter}
        GROUP BY 1 ORDER BY 1 DESC LIMIT 12`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT si.product_name_snapshot AS product_name,
@@ -139,10 +163,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
               COALESCE(SUM(si.line_total), 0)::float AS revenue
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'COMPLETED' ${dateFilter}
+       WHERE s.status = 'COMPLETED' ${dateFilter} ${cashierSalesFilter}
        GROUP BY si.product_name_snapshot, si.category_name_snapshot
        ORDER BY revenue DESC`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT f.id AS flavour_id,
@@ -152,10 +176,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
               COALESCE(SUM(si.line_total) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS revenue
        FROM flavours f
        LEFT JOIN sale_items si ON si.flavour_id = f.id
-       LEFT JOIN sales s ON s.id = si.sale_id ${dateFilter}
+       LEFT JOIN sales s ON s.id = si.sale_id ${dateFilter} ${cashierSalesFilter}
        GROUP BY f.id, f.name, f.stock_units
        ORDER BY quantity_sold DESC, revenue DESC, f.name ASC`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT CASE WHEN si.has_toppings THEN 'With Toppings' ELSE 'Plain' END AS variant,
@@ -163,10 +187,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
               COALESCE(SUM(si.line_total), 0)::float AS revenue
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE s.status = 'COMPLETED' ${dateFilter}
+       WHERE s.status = 'COMPLETED' ${dateFilter} ${cashierSalesFilter}
        GROUP BY 1
        ORDER BY revenue DESC`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT u.id AS cashier_id,
@@ -177,10 +201,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
               COALESCE(SUM(s.discount_amount), 0)::float AS discounts_issued
        FROM users u
        LEFT JOIN sales s ON s.cashier_id = u.id AND s.status = 'COMPLETED' ${dateFilter}
-       WHERE u.is_active = TRUE
+       WHERE u.is_active = TRUE ${cashierUserFilter}
        GROUP BY u.id, u.full_name, u.username
        ORDER BY revenue DESC`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT p.method,
@@ -189,10 +213,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
               COALESCE(SUM(p.amount), 0)::float AS total_amount
        FROM payments p
        JOIN sales s ON s.id = p.sale_id
-       WHERE 1=1 ${dateFilter}
+       WHERE 1=1 ${dateFilter} ${cashierSalesFilter}
        GROUP BY p.method, p.status
        ORDER BY p.method, p.status`,
-      params
+      cashierParams
     ),
     db.query(
       `SELECT p.id AS product_id, p.name AS product_name, c.name AS category_name,
@@ -495,8 +519,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     plainVsToppings: toppingsPerfRes.rows,
     salesPerCashier,
     paymentBreakdown: paymentBreakdownRes.rows,
-    stockRecommendations,
-    stockBalance,
+    stockRecommendations: cashierOnlyId ? [] : stockRecommendations,
+    stockBalance: cashierOnlyId ? [] : stockBalance,
     recommendationsPreliminary: isPreliminary,
   };
 }
@@ -539,16 +563,43 @@ reportsRouter.get('/stock-balance', async (req, res, next) => {
 
 reportsRouter.get('/export', async (req, res, next) => {
   try {
+    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
+    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const params: any[] = [];
+    const conditions: string[] = [];
+    if (from) {
+      params.push(from);
+      conditions.push(`s.sold_at >= $${params.length}::timestamptz`);
+    }
+    if (to) {
+      params.push(to);
+      conditions.push(`s.sold_at <= $${params.length}::timestamptz`);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
     const rowsRes = await getDb().query(
       `SELECT s.receipt_number, s.sold_at, s.terminal_id, u.full_name AS cashier_name,
               s.status AS sale_status, s.subtotal, s.discount_amount, s.tax_amount, s.total_amount,
-              p.method AS payment_method, p.status AS payment_status, p.transaction_reference,
+              COALESCE(
+                (SELECT STRING_AGG(p.method, ' + ' ORDER BY p.created_at) FROM payments p WHERE p.sale_id = s.id),
+                ''
+              ) AS payment_method,
+              COALESCE(
+                (SELECT STRING_AGG(p.status, ' + ' ORDER BY p.created_at) FROM payments p WHERE p.sale_id = s.id),
+                ''
+              ) AS payment_status,
+              COALESCE(
+                (SELECT STRING_AGG(p.transaction_reference, ', ' ORDER BY p.created_at)
+                 FROM payments p WHERE p.sale_id = s.id AND p.transaction_reference IS NOT NULL),
+                ''
+              ) AS transaction_reference,
               s.created_offline, s.sync_status
        FROM sales s
        JOIN users u ON u.id = s.cashier_id
-       LEFT JOIN payments p ON p.sale_id = s.id
+       ${whereClause}
        ORDER BY s.sold_at DESC
-       LIMIT 2000`
+       LIMIT 2000`,
+      params
     );
 
     const headers = [
@@ -675,14 +726,31 @@ reportsRouter.get('/inventory-analytics', async (_req, res, next) => {
                 rv.cost_per_serving::float AS recipe_cost,
                 COALESCE(SUM(si.quantity) FILTER (WHERE s.status = 'COMPLETED'), 0)::int AS units_sold,
                 COALESCE(SUM(si.line_total) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS revenue,
-                COALESCE(SUM(si.quantity * COALESCE(si.recipe_cost_per_serving_snapshot, rv.cost_per_serving, 0)) FILTER (WHERE s.status = 'COMPLETED'), 0)::float AS total_cogs
+                COALESCE(SUM(
+                  CASE
+                    WHEN s.status = 'COMPLETED' THEN
+                      si.quantity * COALESCE(
+                        si.recipe_cost_per_serving_snapshot,
+                        rv.cost_per_serving,
+                        CASE WHEN p.last_purchase_cost > 0 THEN p.last_purchase_cost / NULLIF(p.scoops_per_packet, 0) ELSE NULL END,
+                        0
+                      )
+                    ELSE 0
+                  END
+                ), 0)::float AS total_cogs,
+                COALESCE(SUM(si.quantity) FILTER (
+                  WHERE s.status = 'COMPLETED'
+                    AND si.recipe_cost_per_serving_snapshot IS NULL
+                    AND rv.cost_per_serving IS NULL
+                    AND NOT (p.last_purchase_cost > 0 AND p.scoops_per_packet > 0)
+                ), 0)::int AS units_missing_cost
          FROM products p
          JOIN categories c ON c.id = p.category_id
          LEFT JOIN recipes r ON r.product_id = p.id AND r.is_active = TRUE
          LEFT JOIN recipe_versions rv ON rv.id = r.active_version_id
          LEFT JOIN sale_items si ON si.product_id = p.id
          LEFT JOIN sales s ON s.id = si.sale_id
-         GROUP BY p.id, p.name, c.name, p.base_price, rv.cost_per_serving
+         GROUP BY p.id, p.name, c.name, p.base_price, rv.cost_per_serving, p.last_purchase_cost, p.scoops_per_packet
          ORDER BY revenue DESC, p.name ASC`
       ),
       db.query(
@@ -735,11 +803,18 @@ reportsRouter.get('/inventory-analytics', async (_req, res, next) => {
       lowStockAlerts: lowStockRes.rows,
       ingredientConsumption: consumptionRes.rows,
       recipeCostChanges: recipeCostChangesRes.rows,
-      productProfitability: profitabilityRes.rows.map((r) => ({
-        ...r,
-        has_recipe: r.recipe_cost !== null,
-        gross_profit: Number((r.revenue - r.total_cogs).toFixed(2)),
-      })),
+      productProfitability: profitabilityRes.rows.map((r) => {
+        const costComplete = Number(r.units_missing_cost || 0) === 0;
+        return {
+          ...r,
+          has_recipe: r.recipe_cost !== null,
+          cost_data_complete: costComplete,
+          total_cogs: costComplete ? Number(Number(r.total_cogs || 0).toFixed(2)) : null,
+          gross_profit: costComplete
+            ? Number((Number(r.revenue || 0) - Number(r.total_cogs || 0)).toFixed(2))
+            : null,
+        };
+      }),
       wastage: wastageRes.rows,
       stockAdjustments: adjustmentsRes.rows,
       purchaseHistory: purchaseHistoryRes.rows,

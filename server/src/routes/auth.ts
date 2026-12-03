@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
@@ -11,6 +12,7 @@ import {
 } from '../services/emailService.js';
 import { hashPassword, verifyPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
+import { DISCOUNT_AUTH_TTL_SECONDS, signDiscountAuthToken } from '../utils/discountAuth.js';
 
 export const authRouter = Router();
 
@@ -122,21 +124,73 @@ authRouter.get('/me', requireAuth, (req, res) => {
   res.json({ user: req.user });
 });
 
+authRouter.post('/logout', requireAuth, async (req, res, next) => {
+  try {
+    await getDb().query(
+      'UPDATE users SET token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = $1',
+      [req.user!.id]
+    );
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'USER_LOGOUT',
+      entityType: 'user',
+      entityId: req.user!.id,
+      terminalId: req.terminalId ?? null,
+    });
+    res.json({ message: 'Signed out' });
+  } catch (err) {
+    next(err);
+  }
+});
+
 const authorizeDiscountSchema = z.object({
   username: z.string().trim().min(1),
   password: z.string().min(1),
+  targetType: z.enum(['SALE', 'ORDER']),
+  clientTxId: z.string().uuid().optional(),
+  orderId: z.string().uuid().optional(),
+  cashierId: z.string().uuid().optional(),
+  maxDiscountAmount: z.number().positive().max(1000000),
 });
 
 authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req, res, next) => {
   try {
     const parsed = authorizeDiscountSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Authorizer credentials are required' });
+      res.status(400).json({ error: 'Authorizer credentials, target type, and discount amount are required' });
       return;
     }
 
-    const { username, password } = parsed.data;
-    const result = await getDb().query<{
+    const { username, password, targetType, clientTxId, orderId, cashierId, maxDiscountAmount } =
+      parsed.data;
+
+    if (targetType === 'SALE' && (!clientTxId || orderId)) {
+      res.status(400).json({ error: 'SALE discount authorization requires clientTxId and no orderId' });
+      return;
+    }
+    if (targetType === 'ORDER' && (!orderId || clientTxId)) {
+      res.status(400).json({ error: 'ORDER discount authorization requires orderId and no clientTxId' });
+      return;
+    }
+
+    const targetCashierId = cashierId ?? req.user!.id;
+    if (targetCashierId !== req.user!.id && req.user!.role === 'CASHIER') {
+      res.status(403).json({ error: 'Cashiers cannot request discount approvals for other users' });
+      return;
+    }
+
+    const db = getDb();
+    const targetCashierRes = await db.query<{ id: string; is_active: boolean }>(
+      'SELECT id, is_active FROM users WHERE id = $1',
+      [targetCashierId]
+    );
+    const targetCashier = targetCashierRes.rows[0];
+    if (!targetCashier || !targetCashier.is_active) {
+      res.status(403).json({ error: 'Target cashier account is invalid or inactive' });
+      return;
+    }
+
+    const result = await db.query<{
       id: string;
       username: string;
       full_name: string;
@@ -161,6 +215,36 @@ authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req,
       return;
     }
 
+    const jti = crypto.randomUUID();
+    const roundedMax = Number(maxDiscountAmount.toFixed(2));
+    const expiresAt = new Date(Date.now() + DISCOUNT_AUTH_TTL_SECONDS * 1000);
+
+    await db.query(
+      `INSERT INTO discount_authorizations (
+        jti, target_type, authorizer_id, cashier_id, max_discount_amount,
+        bound_client_tx_id, bound_order_id, expires_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)`,
+      [
+        jti,
+        targetType,
+        authorizer.id,
+        targetCashier.id,
+        roundedMax,
+        targetType === 'SALE' ? clientTxId! : null,
+        expiresAt.toISOString(),
+      ]
+    );
+
+    const discountAuthToken = signDiscountAuthToken({
+      jti,
+      targetType,
+      clientTxId: targetType === 'SALE' ? clientTxId! : null,
+      orderId: targetType === 'ORDER' ? orderId! : null,
+      authorizerId: authorizer.id,
+      cashierId: targetCashier.id,
+      maxDiscountAmount: roundedMax,
+    });
+
     res.json({
       authorizedBy: {
         id: authorizer.id,
@@ -168,6 +252,9 @@ authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req,
         full_name: authorizer.full_name,
         role: authorizer.role,
       },
+      discountAuthToken,
+      jti,
+      expiresAt: expiresAt.toISOString(),
     });
   } catch (err) {
     next(err);

@@ -171,17 +171,37 @@ export async function removePendingOfflineSale(clientTxId: string): Promise<void
 export async function markOfflineSaleError(
   clientTxId: string,
   error: string,
-  status: 'ERROR' | 'CONFLICT' = 'ERROR'
+  status: 'ERROR' | 'CONFLICT' | 'NEEDS_DISCOUNT_APPROVAL' | 'REAUTH_REQUIRED' = 'ERROR'
 ): Promise<void> {
   const db = await getIdb();
   const existing = await db.get('pending_sales', clientTxId);
   if (existing) {
     const retryCount = (existing.retryCount || 0) + 1;
-    const backoffMs = Math.min(300000, Math.pow(2, Math.min(retryCount, 6)) * 5000);
+    const backoffMs =
+      status === 'NEEDS_DISCOUNT_APPROVAL' || status === 'REAUTH_REQUIRED'
+        ? 365 * 24 * 60 * 60 * 1000 // Pause background auto-retry until supervisor/cashier resolves
+        : Math.min(300000, Math.pow(2, Math.min(retryCount, 6)) * 5000);
     existing.syncStatus = status;
     existing.retryCount = retryCount;
     existing.nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
     existing.lastError = error;
+    await db.put('pending_sales', existing);
+  }
+}
+
+export async function updateOfflineSaleDiscountAuth(
+  clientTxId: string,
+  discountAuthToken: string,
+  discountAuthorizedBy: string
+): Promise<void> {
+  const db = await getIdb();
+  const existing = await db.get('pending_sales', clientTxId);
+  if (existing) {
+    existing.discountAuthToken = discountAuthToken;
+    existing.discountAuthorizedBy = discountAuthorizedBy;
+    existing.syncStatus = 'PENDING';
+    existing.nextRetryAt = undefined;
+    existing.lastError = undefined;
     await db.put('pending_sales', existing);
   }
 }

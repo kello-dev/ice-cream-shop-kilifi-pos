@@ -179,6 +179,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
     const nextRole = data.role ?? existing.role;
     const nextPasswordHash = data.password ? await hashPassword(data.password) : existing.password_hash;
     const passwordChanged = Boolean(data.password);
+    const nextIsActive = data.is_active ?? Boolean(existing.is_active);
 
     const canManageProducts = nextRole === 'ADMIN' ? true : (data.can_manage_products ?? existing.can_manage_products);
     const canManageInventory = nextRole === 'ADMIN' ? true : (data.can_manage_inventory ?? existing.can_manage_inventory);
@@ -206,6 +207,12 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         : nextRole === 'CASHIER'
         ? false
         : (data.can_manage_shifts ?? existing.can_manage_shifts);
+
+    const shouldBumpTokenVersion =
+      passwordChanged ||
+      nextRole !== existing.role ||
+      Boolean(canAuthorizeDiscounts) !== Boolean(existing.can_authorize_discounts) ||
+      nextIsActive !== Boolean(existing.is_active);
 
     const updatedRes = await getDb().query(
       `UPDATE users SET
@@ -239,7 +246,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         canManageSuppliers,
         canManageShifts,
         targetId,
-        passwordChanged,
+        shouldBumpTokenVersion,
       ]
     );
 

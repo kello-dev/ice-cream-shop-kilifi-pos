@@ -17,7 +17,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { apiRequest, getTerminalId } from '../api/client';
+import { apiRequest, getAuthToken, getTerminalId } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import {
@@ -106,9 +106,12 @@ export function PosPage() {
   const [flavourPickerProduct, setFlavourPickerProduct] = useState<Product | null>(null);
 
   // Discount state (Admin or authorized Manager only)
+  const [draftClientTxId, setDraftClientTxId] = useState<string>(() => uuidv4());
+  const [draftOrderId, setDraftOrderId] = useState<string>(() => uuidv4());
   const [discountAmount, setDiscountAmount] = useState<number>(0);
   const [discountReason, setDiscountReason] = useState<string>('');
   const [discountAuthorizedBy, setDiscountAuthorizedBy] = useState<string | null>(null);
+  const [discountAuthToken, setDiscountAuthToken] = useState<string | null>(null);
   const [showDiscountModal, setShowDiscountModal] = useState(false);
   const [authUsername, setAuthUsername] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -356,9 +359,12 @@ export function PosPage() {
 
   const resetActiveCart = () => {
     setCart([]);
+    setDraftClientTxId(uuidv4());
+    setDraftOrderId(uuidv4());
     setDiscountAmount(0);
     setDiscountReason('');
     setDiscountAuthorizedBy(null);
+    setDiscountAuthToken(null);
     setActiveOrderId(null);
     setActiveOrderVersion(undefined);
     setActiveOrderRef(null);
@@ -423,6 +429,7 @@ export function PosPage() {
             discountAmount,
             discountReason: discountReason || null,
             discountAuthorizedBy,
+            ...(discountAuthToken ? { discountAuthToken } : {}),
             expectedVersion: activeOrderVersion,
           }),
         });
@@ -433,6 +440,7 @@ export function PosPage() {
         await apiRequest('/orders', {
           method: 'POST',
           body: JSON.stringify({
+            id: draftOrderId,
             customerLabel: customerLabel || undefined,
             terminalId: getTerminalId(),
             status: 'HELD',
@@ -440,6 +448,8 @@ export function PosPage() {
             discountAmount,
             discountReason: discountReason || undefined,
             discountAuthorizedBy,
+            ...(discountAuthToken ? { discountAuthToken } : {}),
+            ...(discountAuthToken ? { discountAuthToken } : {}),
           }),
         });
       }
@@ -455,9 +465,11 @@ export function PosPage() {
 
   const handleResumeOrder = (ord: OpenOrder) => {
     setCart(ord.items);
+    setDraftClientTxId(uuidv4());
     setDiscountAmount(ord.discount_amount || 0);
     setDiscountReason(ord.discount_reason || '');
     setDiscountAuthorizedBy(ord.discount_authorized_by || null);
+    setDiscountAuthToken(null);
     setActiveOrderId(ord.id);
     setActiveOrderVersion(ord.version);
     setActiveOrderRef(ord.order_reference);
@@ -557,13 +569,24 @@ export function PosPage() {
     }
 
     try {
-      const res = await apiRequest<{ authorizedBy: { id: string } }>('/auth/authorize-discount', {
+      const isExistingServerOrder = Boolean(activeOrderId && !activeOrderId.startsWith('local-'));
+      const res = await apiRequest<{
+        authorizedBy: { id: string };
+        discountAuthToken: string;
+      }>('/auth/authorize-discount', {
         method: 'POST',
-        body: JSON.stringify({ username: authUsername, password: authPassword }),
+        body: JSON.stringify({
+          username: authUsername,
+          password: authPassword,
+          targetType: isExistingServerOrder ? 'ORDER' : 'SALE',
+          ...(isExistingServerOrder ? { orderId: activeOrderId } : { clientTxId: draftClientTxId }),
+          maxDiscountAmount: val,
+        }),
       });
       setDiscountAmount(val);
       setDiscountReason(pendingDiscountReason || 'Manager/Admin authorized discount');
       setDiscountAuthorizedBy(res.authorizedBy.id);
+      setDiscountAuthToken(res.discountAuthToken);
       setShowDiscountModal(false);
     } catch (err: any) {
       setAuthError(err?.message || 'Authorization failed');
@@ -726,7 +749,7 @@ export function PosPage() {
     }
 
     setProcessing(true);
-    const clientTxId = uuidv4();
+    const clientTxId = draftClientTxId;
     const terminalId = getTerminalId();
     const receiptNumber = `KLF-${terminalId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6)}-${Date.now()
       .toString(36)
@@ -764,6 +787,7 @@ export function PosPage() {
             discountAmount,
             discountReason: discountReason || undefined,
             discountAuthorizedBy,
+            ...(discountAuthToken ? { discountAuthToken } : {}),
             ...(splitLegs
               ? {
                   payments: splitLegs,
@@ -894,11 +918,13 @@ export function PosPage() {
           terminalId,
           cashierId: user!.id,
           cashierName: user!.full_name,
+          creatorAuthToken: getAuthToken(),
           items: offlineItems,
           subtotal,
           discountAmount,
           discountReason: discountReason || undefined,
           discountAuthorizedBy,
+          discountAuthToken,
           taxRate,
           taxAmount,
           totalAmount,
@@ -1145,7 +1171,7 @@ export function PosPage() {
                         {product.description}
                       </p>
                     )}
-                    {product.requires_flavour && !product.flavour_id && (
+                    {product.requires_flavour && !product.flavour_id && product.category_name === 'Milkshakes' && (
                       <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
                         Choose from {activeFlavours.length} menu flavours
                       </p>

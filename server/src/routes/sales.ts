@@ -59,6 +59,7 @@ const createSaleSchema = z.object({
   discountAmount: z.number().min(0).optional(),
   discountReason: z.string().trim().max(240).optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  discountAuthToken: z.string().min(16).max(2048).optional(),
   payments: z.array(paymentLegSchema).min(1).optional(),
   splitAllocations: z.array(splitAllocationSchema).optional(),
   paymentMethod: z.enum(['CASH', 'MPESA', 'CARD', 'IN_HOUSE']).optional(),
@@ -292,10 +293,35 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
         flavour_id: string | null;
         quantity: number;
       }>(`SELECT product_id, flavour_id, quantity FROM sale_items WHERE sale_id = $1`, [saleId]);
+      const saleMovRes = await tx.query<{
+        product_id: string;
+        flavour_id: string | null;
+        deducted_qty: number;
+      }>(
+        `SELECT product_id, flavour_id, COALESCE(SUM(-quantity_delta), 0)::int AS deducted_qty
+         FROM product_stock_movements
+         WHERE reference_type = 'sale' AND reference_id = $1 AND movement_type = 'SALE'
+         GROUP BY product_id, flavour_id`,
+        [saleId]
+      );
+      const hasSaleMovements = saleMovRes.rows.length > 0;
+      const remainingToRestore = new Map<string, number>();
+      for (const m of saleMovRes.rows) {
+        const key = `${m.product_id}:${m.flavour_id ?? ''}`;
+        remainingToRestore.set(key, Math.max(0, Number(m.deducted_qty || 0)));
+      }
       for (const item of saleItemsRes.rows) {
+        const key = `${item.product_id}:${item.flavour_id ?? ''}`;
+        const restoreQty = hasSaleMovements
+          ? Math.min(Number(item.quantity), remainingToRestore.get(key) ?? 0)
+          : Number(item.quantity);
+        if (hasSaleMovements) {
+          remainingToRestore.set(key, Math.max(0, (remainingToRestore.get(key) ?? 0) - restoreQty));
+        }
+        if (restoreQty <= 0) continue;
         const updRes = await tx.query<{ stock_units: number }>(
           `UPDATE products SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units`,
-          [item.quantity, item.product_id]
+          [restoreQty, item.product_id]
         );
         await tx.query(
           `INSERT INTO product_stock_movements (
@@ -304,7 +330,7 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
           [
             item.product_id,
             item.flavour_id ?? null,
-            Number(item.quantity),
+            restoreQty,
             Number(updRes.rows[0]?.stock_units ?? 0),
             saleId,
             parsed.data.reason,
@@ -314,7 +340,7 @@ salesRouter.post('/:id/refund', requireRole('ADMIN', 'MANAGER'), async (req, res
         if (item.flavour_id) {
           await tx.query(
             `UPDATE flavours SET stock_units = stock_units + $1, updated_at = NOW() WHERE id = $2`,
-            [item.quantity, item.flavour_id]
+            [restoreQty, item.flavour_id]
           );
         }
       }

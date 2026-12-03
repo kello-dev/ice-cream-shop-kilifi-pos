@@ -165,6 +165,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = () => {
+    if (navigator.onLine && getAuthToken()) {
+      apiRequest('/auth/logout', { method: 'POST' }).catch(() => {});
+    }
     setAuthToken(null);
     localStorage.removeItem(CACHED_USER_KEY);
     localStorage.removeItem(AUTH_META_KEY);

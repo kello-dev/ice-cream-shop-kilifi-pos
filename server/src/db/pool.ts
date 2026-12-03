@@ -21,10 +21,20 @@ class PgPoolAdapter implements DbPool {
   private pool: Pool;
 
   constructor(connectionString: string) {
+    const useSsl = env.nodeEnv === 'production' && !connectionString.includes('localhost');
+    const sslCa = process.env.PG_SSL_CA?.replace(/\\n/g, '\n');
+    const rejectUnauthorized =
+      Boolean(sslCa) || process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true';
     this.pool = new Pool({
       connectionString,
-      ssl: env.nodeEnv === 'production' && !connectionString.includes('localhost')
-        ? { rejectUnauthorized: false }
+      max: Number(process.env.PG_POOL_MAX || 20),
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      ssl: useSsl
+        ? {
+            rejectUnauthorized,
+            ...(sslCa ? { ca: sslCa } : {}),
+          }
         : undefined,
     });
   }

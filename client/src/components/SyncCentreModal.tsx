@@ -19,8 +19,14 @@ export function SyncCentreModal({ onClose }: { onClose: () => void }) {
     syncNow,
     retryItem,
     discardFailedItem,
+    approveOfflineSaleDiscount,
   } = useSync();
   const [logs, setLogs] = useState<any[]>([]);
+  const [approvingTxId, setApprovingTxId] = useState<string | null>(null);
+  const [supUsername, setSupUsername] = useState('');
+  const [supPassword, setSupPassword] = useState('');
+  const [supError, setSupError] = useState('');
+  const [supSubmitting, setSupSubmitting] = useState(false);
 
   useEffect(() => {
     getSyncLogs().then(setLogs);
@@ -96,33 +102,102 @@ export function SyncCentreModal({ onClose }: { onClose: () => void }) {
         ) : (
           <div className="space-y-2 max-h-60 overflow-y-auto">
             {pendingSales.map((s) => (
-              <div key={s.clientTxId} className="rounded-xl border border-kilifi-cream-border p-3 text-xs flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-bold">
-                    Sale {s.receiptNumber} • KSh {s.totalAmount.toLocaleString()} ({s.paymentMethod})
+              <div key={s.clientTxId} className="rounded-xl border border-kilifi-cream-border p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold">
+                      Sale {s.receiptNumber} • KSh {s.totalAmount.toLocaleString()} ({s.paymentMethod})
+                      {s.cashierName ? ` • ${s.cashierName}` : ''}
+                    </div>
+                    <div className="text-[11px] text-kilifi-chocolate-soft">
+                      {new Date(s.soldAt).toLocaleString()} • Status: {s.syncStatus}
+                      {s.lastError ? ` — ${s.lastError}` : ''}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-kilifi-chocolate-soft">
-                    {new Date(s.soldAt).toLocaleString()} • Status: {s.syncStatus}
-                    {s.lastError ? ` — ${s.lastError}` : ''}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => retryItem('SALE', s.clientTxId)}
-                    disabled={!isOnline || syncing}
-                    className="rounded-lg border border-kilifi-cream-border px-2 py-1 text-[11px] font-semibold hover:bg-kilifi-cream disabled:opacity-40"
-                  >
-                    Retry
-                  </button>
-                  {canDiscard && s.syncStatus === 'ERROR' && (
+                  <div className="flex items-center gap-1">
+                    {s.syncStatus === 'NEEDS_DISCOUNT_APPROVAL' && (
+                      <button
+                        onClick={() => {
+                          setApprovingTxId(s.clientTxId);
+                          setSupUsername('');
+                          setSupPassword('');
+                          setSupError('');
+                        }}
+                        disabled={!isOnline || syncing}
+                        className="rounded-lg bg-kilifi-pink px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-40"
+                      >
+                        Approve &amp; Sync
+                      </button>
+                    )}
                     <button
-                      onClick={() => discardFailedItem('SALE', s.clientTxId)}
-                      className="rounded-lg border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                      onClick={() => retryItem('SALE', s.clientTxId)}
+                      disabled={!isOnline || syncing}
+                      className="rounded-lg border border-kilifi-cream-border px-2 py-1 text-[11px] font-semibold hover:bg-kilifi-cream disabled:opacity-40"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      Retry
                     </button>
-                  )}
+                    {canDiscard && s.syncStatus === 'ERROR' && (
+                      <button
+                        onClick={() => discardFailedItem('SALE', s.clientTxId)}
+                        className="rounded-lg border border-red-200 px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {approvingTxId === s.clientTxId && (
+                  <div className="rounded-xl border border-kilifi-pink/30 bg-kilifi-cream/40 p-2.5 space-y-2">
+                    <div className="font-semibold text-[11px] text-kilifi-chocolate">
+                      Supervisor Approval for KSh {s.discountAmount.toLocaleString()} Discount
+                    </div>
+                    {supError && <div className="text-[11px] text-red-700">{supError}</div>}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        placeholder="Manager / Admin username"
+                        value={supUsername}
+                        onChange={(e) => setSupUsername(e.target.value)}
+                        className="rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <input
+                        type="password"
+                        placeholder="Password"
+                        value={supPassword}
+                        onChange={(e) => setSupPassword(e.target.value)}
+                        className="rounded-lg border border-kilifi-cream-border bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setApprovingTxId(null)}
+                        className="px-2 py-1 text-[11px] text-kilifi-chocolate-soft"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={supSubmitting || !supUsername.trim() || !supPassword}
+                        onClick={async () => {
+                          setSupError('');
+                          setSupSubmitting(true);
+                          try {
+                            await approveOfflineSaleDiscount(s.clientTxId, supUsername.trim(), supPassword);
+                            setApprovingTxId(null);
+                          } catch (err: any) {
+                            setSupError(err?.message || 'Approval failed');
+                          } finally {
+                            setSupSubmitting(false);
+                          }
+                        }}
+                        className="rounded-lg bg-kilifi-pink px-3 py-1 text-[11px] font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
+                      >
+                        {supSubmitting ? 'Approving...' : 'Confirm & Sync'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
             {pendingPurchases.map((p) => (

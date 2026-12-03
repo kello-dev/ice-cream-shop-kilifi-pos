@@ -689,9 +689,19 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
 
     const outcome = await getDb().transaction(async (tx) => {
       // Lock payment row first (consistent lock order: payments -> sales)
-      const paymentRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId]);
+      const paymentRes = await tx.query(
+        `SELECT p.*, s.status AS sale_status
+         FROM payments p
+         JOIN sales s ON s.id = p.sale_id
+         WHERE p.id = $1
+         FOR UPDATE OF p`,
+        [paymentId]
+      );
       const payment = paymentRes.rows[0];
       if (!payment) return { status: 404, error: 'Payment not found' };
+      if (payment.status === 'REFUNDED' || payment.sale_status === 'REFUNDED') {
+        return { status: 400, error: 'Cannot verify a payment on a refunded sale' };
+      }
       if (payment.status === 'PAID' || payment.verification_status === 'CONFIRMED') {
         return { status: 400, error: 'Payment is already confirmed as PAID' };
       }
@@ -1055,19 +1065,30 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
 // Verify a pending Paystack M-Pesa payment on demand (fallback if webhook is delayed)
 paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
   try {
-    if (!isPaystackConfigured()) {
-      res.status(400).json({ error: 'Paystack is not configured' });
-      return;
-    }
-
     const paymentId = String(req.params.id);
     const payRes = await getDb().query(
-      'SELECT id, sale_id, amount, status, checkout_request_id, transaction_reference FROM payments WHERE id = $1',
+      `SELECT p.id, p.sale_id, p.amount, p.status, p.checkout_request_id, p.transaction_reference,
+              s.cashier_id, s.status AS sale_status
+       FROM payments p
+       JOIN sales s ON s.id = p.sale_id
+       WHERE p.id = $1`,
       [paymentId]
     );
     const existing = payRes.rows[0];
     if (!existing) {
       res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    if (req.user!.role === 'CASHIER' && existing.cashier_id !== req.user!.id) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    if (!isPaystackConfigured()) {
+      res.status(400).json({ error: 'Paystack is not configured' });
+      return;
+    }
+    if (existing.status === 'REFUNDED' || existing.sale_status === 'REFUNDED') {
+      res.status(400).json({ error: 'Cannot check Paystack status for a refunded sale' });
       return;
     }
     if (existing.status === 'PAID') {
@@ -1161,26 +1182,28 @@ paymentsRouter.post('/:id/initiate-stk', async (req, res, next) => {
       return;
     }
 
-    if (!isPaystackConfigured() && !isDarajaConfigured()) {
-      res.status(400).json({
-        error: 'No online M-Pesa STK Push provider is configured on the server',
-      });
-      return;
-    }
-
     const paymentId = String(req.params.id);
     const normalizedPhone = normalizeKenyanPhone(parsed.data.mpesaPhone);
 
     const prep = await getDb().transaction(async (tx) => {
       const payRes = await tx.query(
-        `SELECT p.*, s.receipt_number
+        `SELECT p.*, s.receipt_number, s.cashier_id, s.status AS sale_status
          FROM payments p
          JOIN sales s ON s.id = p.sale_id
-         WHERE p.id = $1 FOR UPDATE`,
+         WHERE p.id = $1 FOR UPDATE OF p`,
         [paymentId]
       );
       const pay = payRes.rows[0];
       if (!pay) return { status: 404, error: 'Payment not found' };
+      if (req.user!.role === 'CASHIER' && pay.cashier_id !== req.user!.id) {
+        return { status: 403, error: 'Access denied' };
+      }
+      if (!isPaystackConfigured() && !isDarajaConfigured()) {
+        return { status: 400, error: 'No online M-Pesa STK Push provider is configured on the server' };
+      }
+      if (pay.status === 'REFUNDED' || pay.sale_status === 'REFUNDED') {
+        return { status: 400, error: 'Cannot initiate STK Push on a refunded sale' };
+      }
       if (pay.method !== 'MPESA') return { status: 400, error: 'Only M-Pesa payments support STK Push' };
       if (pay.status === 'PAID' || pay.verification_status === 'CONFIRMED') {
         return { status: 400, error: 'Payment is already confirmed as PAID' };

@@ -155,6 +155,8 @@ export interface PendingOfflineSale {
   discountAmount: number;
   discountReason?: string;
   discountAuthorizedBy?: string | null;
+  discountAuthToken?: string | null;
+  creatorAuthToken?: string | null;
   taxRate: number;
   taxAmount: number;
   totalAmount: number;
@@ -164,7 +166,7 @@ export interface PendingOfflineSale {
   amountTendered: number;
   changeGiven: number;
   soldAt: string;
-  syncStatus: 'PENDING' | 'CONFLICT' | 'ERROR';
+  syncStatus: 'PENDING' | 'CONFLICT' | 'ERROR' | 'NEEDS_DISCOUNT_APPROVAL' | 'REAUTH_REQUIRED';
   retryCount?: number;
   nextRetryAt?: string;
   lastError?: string;

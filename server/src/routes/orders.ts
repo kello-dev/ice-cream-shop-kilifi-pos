@@ -1,8 +1,13 @@
 import { Router } from 'express';
+import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import {
+  isAuthorizerActiveAndPrivileged,
+  verifyDiscountAuthToken,
+} from '../utils/discountAuth.js';
 
 export const ordersRouter = Router();
 
@@ -21,6 +26,7 @@ const orderItemSchema = z.object({
 });
 
 const createOrderSchema = z.object({
+  id: z.string().uuid().optional(),
   customerLabel: z.string().trim().max(120).optional(),
   terminalId: z.string().trim().min(1).max(64).default('WEB-POS-1'),
   status: z.enum(['OPEN', 'HELD']).default('HELD'),
@@ -28,6 +34,7 @@ const createOrderSchema = z.object({
   discountAmount: z.number().min(0).default(0),
   discountReason: z.string().trim().max(240).optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  discountAuthToken: z.string().min(16).max(2048).optional(),
 });
 
 ordersRouter.get('/', async (req, res, next) => {
@@ -83,44 +90,126 @@ ordersRouter.post('/', async (req, res, next) => {
     }
 
     const d = parsed.data;
+    const orderId = d.id ?? uuidv4();
     const subtotal = Number(
       d.items.reduce((s, i) => s + i.unitPrice * i.quantity, 0).toFixed(2)
     );
-    const totalAmount = Math.max(0, Number((subtotal - d.discountAmount).toFixed(2)));
+    const netAfterDiscount = Math.max(0, Number((subtotal - d.discountAmount).toFixed(2)));
+    const taxSettingRes = await getDb().query<{ value: { rate: number; inclusive: boolean } }>(
+      `SELECT value FROM settings WHERE key = 'tax_config'`
+    );
+    const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
+    const taxRate = Number(taxConfig.rate || 0);
+    const totalAmount =
+      taxRate > 0 && !taxConfig.inclusive
+        ? Number((netAfterDiscount + (netAfterDiscount * taxRate) / 100).toFixed(2))
+        : netAfterDiscount;
     const termPrefix = d.terminalId.replace(/[^A-Z0-9]/gi, '').slice(0, 4).toUpperCase() || 'POS';
     const orderRef = `ORD-${termPrefix}-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.floor(100 + Math.random() * 900)}`;
 
-    const result = await getDb().query(
-      `INSERT INTO open_orders (
-        order_reference, customer_label, terminal_id, cashier_id, status,
-        items, subtotal, discount_amount, discount_reason, discount_authorized_by, total_amount
-      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
-      RETURNING *`,
-      [
-        orderRef,
-        d.customerLabel || null,
-        d.terminalId,
-        req.user!.id,
-        d.status,
-        JSON.stringify(d.items),
-        subtotal,
-        d.discountAmount,
-        d.discountReason ?? null,
-        d.discountAuthorizedBy ?? null,
-        totalAmount,
-      ]
-    );
+    const outcome = await getDb().transaction(async (tx) => {
+      if (d.id) {
+        const dup = await tx.query('SELECT id FROM open_orders WHERE id = $1', [orderId]);
+        if (dup.rows[0]) {
+          return { status: 409 as const, error: 'Open order ID already exists' };
+        }
+      }
 
-    const created = result.rows[0];
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'OPEN_ORDER_CREATED',
-      entityType: 'open_order',
-      entityId: created.id,
-      details: { order_reference: orderRef, status: d.status, total_amount: totalAmount },
-      terminalId: d.terminalId,
+      let authorizerId: string | null = null;
+      let boundJti: string | null = null;
+      if (d.discountAmount > 0) {
+        if (req.user!.role === 'ADMIN' || req.user!.can_authorize_discounts) {
+          authorizerId = req.user!.id;
+        } else {
+          if (!d.discountAuthToken) {
+            return { status: 403 as const, error: 'Discount authorization token is required for held orders' };
+          }
+          const claims = verifyDiscountAuthToken(d.discountAuthToken);
+          if (
+            !claims ||
+            claims.targetType !== 'ORDER' ||
+            claims.orderId !== orderId ||
+            claims.cashierId !== req.user!.id ||
+            d.discountAmount > claims.maxDiscountAmount
+          ) {
+            return { status: 403 as const, error: 'Invalid or mismatched order discount authorization token' };
+          }
+          if (!(await isAuthorizerActiveAndPrivileged(tx, claims.authorizerId))) {
+            return { status: 403 as const, error: 'Discount authorizer is inactive or lacks permission' };
+          }
+          authorizerId = claims.authorizerId;
+          boundJti = claims.jti;
+        }
+      }
+
+      const result = await tx.query(
+        `INSERT INTO open_orders (
+          id, order_reference, customer_label, terminal_id, cashier_id, status,
+          items, subtotal, discount_amount, discount_reason, discount_authorized_by,
+          discount_authorization_jti, total_amount
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
+        RETURNING *`,
+        [
+          orderId,
+          orderRef,
+          d.customerLabel || null,
+          d.terminalId,
+          req.user!.id,
+          d.status,
+          JSON.stringify(d.items),
+          subtotal,
+          d.discountAmount,
+          d.discountReason ?? null,
+          authorizerId,
+          boundJti,
+          totalAmount,
+        ]
+      );
+
+      if (boundJti) {
+        const bindRes = await tx.query(
+          `UPDATE discount_authorizations
+           SET bound_order_id = $1
+           WHERE jti = $2
+             AND target_type = 'ORDER'
+             AND bound_order_id IS NULL
+             AND bound_client_tx_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [orderId, boundJti, req.user!.id, authorizerId, d.discountAmount]
+        );
+        if ((bindRes.rowCount ?? 0) === 0) {
+          return { status: 403 as const, error: 'Discount authorization is expired, revoked, or already bound' };
+        }
+      }
+
+      const created = result.rows[0];
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'OPEN_ORDER_CREATED',
+          entityType: 'open_order',
+          entityId: created.id,
+          details: { order_reference: orderRef, status: d.status, total_amount: totalAmount },
+          terminalId: d.terminalId,
+        },
+        tx
+      );
+
+      return { status: 201 as const, order: created };
     });
 
+    if (outcome.status !== 201) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const created = outcome.order;
     res.status(201).json({
       order: {
         ...created,
@@ -141,6 +230,7 @@ const updateOrderSchema = z.object({
   discountAmount: z.number().min(0).optional(),
   discountReason: z.string().trim().max(240).nullable().optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  discountAuthToken: z.string().min(16).max(2048).optional(),
   expectedVersion: z.number().int().positive().optional(),
 });
 
@@ -179,7 +269,87 @@ ordersRouter.patch('/:id', async (req, res, next) => {
           .toFixed(2)
       );
       const nextDiscount = d.discountAmount ?? Number(existing.discount_amount);
-      const totalAmount = Math.max(0, Number((subtotal - nextDiscount).toFixed(2)));
+      const netAfterDiscount = Math.max(0, Number((subtotal - nextDiscount).toFixed(2)));
+      const taxSettingRes = await tx.query<{ value: { rate: number; inclusive: boolean } }>(
+        `SELECT value FROM settings WHERE key = 'tax_config'`
+      );
+      const taxConfig = taxSettingRes.rows[0]?.value ?? { rate: 0, inclusive: true };
+      const taxRate = Number(taxConfig.rate || 0);
+      const totalAmount =
+        taxRate > 0 && !taxConfig.inclusive
+          ? Number((netAfterDiscount + (netAfterDiscount * taxRate) / 100).toFixed(2))
+          : netAfterDiscount;
+
+      let nextAuthorizedBy: string | null = existing.discount_authorized_by ?? null;
+      let nextJti: string | null = existing.discount_authorization_jti ?? null;
+
+      if (nextDiscount <= 0) {
+        if (nextJti) {
+          await tx.query(
+            `UPDATE discount_authorizations SET revoked_at = NOW()
+             WHERE jti = $1 AND bound_order_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+            [nextJti, orderId]
+          );
+        }
+        nextAuthorizedBy = null;
+        nextJti = null;
+      } else if (req.user!.role === 'ADMIN' || req.user!.can_authorize_discounts) {
+        if (nextJti) {
+          await tx.query(
+            `UPDATE discount_authorizations SET revoked_at = NOW()
+             WHERE jti = $1 AND bound_order_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+            [nextJti, orderId]
+          );
+        }
+        nextAuthorizedBy = req.user!.id;
+        nextJti = null;
+      } else if (d.discountAuthToken) {
+        const claims = verifyDiscountAuthToken(d.discountAuthToken);
+        if (
+          !claims ||
+          claims.targetType !== 'ORDER' ||
+          claims.orderId !== orderId ||
+          claims.cashierId !== req.user!.id ||
+          nextDiscount > claims.maxDiscountAmount
+        ) {
+          return { status: 403, error: 'Invalid or mismatched order discount authorization token' };
+        }
+        if (!(await isAuthorizerActiveAndPrivileged(tx, claims.authorizerId))) {
+          return { status: 403, error: 'Discount authorizer is inactive or lacks permission' };
+        }
+        if (nextJti && nextJti !== claims.jti) {
+          await tx.query(
+            `UPDATE discount_authorizations SET revoked_at = NOW()
+             WHERE jti = $1 AND bound_order_id = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+            [nextJti, orderId]
+          );
+        }
+        const bindRes = await tx.query(
+          `UPDATE discount_authorizations
+           SET bound_order_id = $1
+           WHERE jti = $2
+             AND target_type = 'ORDER'
+             AND bound_order_id IS NULL
+             AND bound_client_tx_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [orderId, claims.jti, req.user!.id, claims.authorizerId, nextDiscount]
+        );
+        if ((bindRes.rowCount ?? 0) === 0) {
+          return { status: 403, error: 'Discount authorization is expired, revoked, or already bound' };
+        }
+        nextAuthorizedBy = claims.authorizerId;
+        nextJti = claims.jti;
+      } else if (nextDiscount <= Number(existing.discount_amount) && nextJti) {
+        // Retain existing bound authorization without extending its original 15-minute expiry
+      } else {
+        return { status: 403, error: 'Discount authorization token is required to add or increase order discount' };
+      }
 
       const updatedRes = await tx.query(
         `UPDATE open_orders SET
@@ -190,10 +360,11 @@ ordersRouter.patch('/:id', async (req, res, next) => {
           discount_amount = $5,
           discount_reason = $6,
           discount_authorized_by = $7,
-          total_amount = $8,
+          discount_authorization_jti = $8,
+          total_amount = $9,
           version = version + 1,
           updated_at = NOW()
-         WHERE id = $9
+         WHERE id = $10
          RETURNING *`,
         [
           d.customerLabel === undefined ? existing.customer_label : d.customerLabel,
@@ -202,7 +373,8 @@ ordersRouter.patch('/:id', async (req, res, next) => {
           subtotal,
           nextDiscount,
           d.discountReason === undefined ? existing.discount_reason : d.discountReason,
-          d.discountAuthorizedBy === undefined ? existing.discount_authorized_by : d.discountAuthorizedBy,
+          nextAuthorizedBy,
+          nextJti,
           totalAmount,
           orderId,
         ]
@@ -265,6 +437,15 @@ ordersRouter.post('/:id/cancel', async (req, res, next) => {
           updated_at = NOW()
          WHERE id = $3`,
         [req.user!.id, parsed.data.reason, orderId]
+      );
+
+      await tx.query(
+        `UPDATE discount_authorizations
+         SET revoked_at = NOW()
+         WHERE bound_order_id = $1
+           AND consumed_at IS NULL
+           AND revoked_at IS NULL`,
+        [orderId]
       );
 
       await recordAudit(

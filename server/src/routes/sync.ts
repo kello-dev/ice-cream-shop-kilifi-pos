@@ -1,7 +1,9 @@
 import { Router } from 'express';
+import jwt from 'jsonwebtoken';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
-import { requireAuth } from '../middleware/auth.js';
+import { AuthenticatedUser, requireAuth } from '../middleware/auth.js';
 import { processSale, ServiceError } from '../services/salesService.js';
 import { recordAudit } from '../utils/audit.js';
 import { round4, round6 } from '../utils/units.js';
@@ -59,6 +61,9 @@ const syncTxSchema = z.object({
   discountAmount: z.number().min(0).optional(),
   discountReason: z.string().trim().max(240).optional(),
   discountAuthorizedBy: z.string().uuid().nullable().optional(),
+  discountAuthToken: z.string().min(16).max(2048).optional(),
+  cashierId: z.string().uuid().optional(),
+  creatorAuthToken: z.string().min(16).max(2048).optional(),
   payments: z.array(syncPaymentLegSchema).min(1).optional(),
   splitAllocations: z.array(syncSplitAllocationSchema).optional(),
   paymentMethod: z.enum(['CASH', 'MPESA', 'IN_HOUSE']).optional(),
@@ -85,7 +90,7 @@ syncRouter.post('/transactions', async (req, res, next) => {
 
     const results: Array<{
       clientTxId: string;
-      status: 'SYNCED' | 'DEDUPLICATED' | 'CONFLICT' | 'ERROR';
+      status: 'SYNCED' | 'DEDUPLICATED' | 'CONFLICT' | 'NEEDS_DISCOUNT_APPROVAL' | 'REAUTH_REQUIRED' | 'ERROR';
       saleId?: string;
       receiptNumber?: string;
       saleStatus?: string;
@@ -95,12 +100,63 @@ syncRouter.post('/transactions', async (req, res, next) => {
 
     for (const tx of parsed.data.transactions) {
       try {
+        let effectiveActor: AuthenticatedUser = req.user!;
+        if (tx.creatorAuthToken) {
+          let payload: { sub?: string; tv?: number };
+          try {
+            payload = jwt.verify(tx.creatorAuthToken, env.jwtSecret) as { sub?: string; tv?: number };
+          } catch {
+            results.push({
+              clientTxId: tx.clientTxId,
+              status: 'REAUTH_REQUIRED',
+              error: 'Original cashier session expired. Please re-authenticate to sync.',
+            });
+            continue;
+          }
+          if (!payload.sub || (tx.cashierId && tx.cashierId !== payload.sub)) {
+            results.push({
+              clientTxId: tx.clientTxId,
+              status: 'REAUTH_REQUIRED',
+              error: 'Offline creator credential does not match original cashier.',
+            });
+            continue;
+          }
+          const creatorRes = await getDb().query<AuthenticatedUser>(
+            `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version,
+                    role, is_active, can_manage_products, can_manage_inventory, can_authorize_discounts,
+                    can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+             FROM users WHERE id = $1`,
+            [payload.sub]
+          );
+          const creator = creatorRes.rows[0];
+          if (
+            !creator ||
+            !creator.is_active ||
+            (payload.tv !== undefined && Number(payload.tv) !== Number(creator.token_version))
+          ) {
+            results.push({
+              clientTxId: tx.clientTxId,
+              status: 'REAUTH_REQUIRED',
+              error: 'Original cashier account is inactive or session was invalidated.',
+            });
+            continue;
+          }
+          effectiveActor = creator;
+        } else if (tx.cashierId && tx.cashierId !== req.user!.id) {
+          results.push({
+            clientTxId: tx.clientTxId,
+            status: 'REAUTH_REQUIRED',
+            error: 'Original cashier authentication token is required to sync this sale.',
+          });
+          continue;
+        }
+
         const resSale = await processSale(
           {
             ...tx,
             createdOffline: true,
           },
-          req.user!
+          effectiveActor
         );
 
         results.push({
@@ -116,11 +172,19 @@ syncRouter.post('/transactions', async (req, res, next) => {
           syncNotes: resSale.sale.sync_notes,
         });
       } catch (err) {
-        results.push({
-          clientTxId: tx.clientTxId,
-          status: 'ERROR',
-          error: err instanceof ServiceError ? err.message : 'Failed to synchronize transaction',
-        });
+        if (err instanceof ServiceError && err.code === 'NEEDS_DISCOUNT_APPROVAL') {
+          results.push({
+            clientTxId: tx.clientTxId,
+            status: 'NEEDS_DISCOUNT_APPROVAL',
+            error: err.message,
+          });
+        } else {
+          results.push({
+            clientTxId: tx.clientTxId,
+            status: 'ERROR',
+            error: err instanceof ServiceError ? err.message : 'Failed to synchronize transaction',
+          });
+        }
       }
     }
 
@@ -236,15 +300,32 @@ syncRouter.post('/purchases', async (req, res, next) => {
             ]
           );
 
-          await tx.query(
+          const updProd = await tx.query<{ stock_units: number }>(
             `UPDATE products SET
               stock_units = stock_units + $1,
               scoops_per_packet = $2,
               purchase_unit = $3,
               last_purchase_cost = $4,
               updated_at = NOW()
-             WHERE id = $5`,
+             WHERE id = $5
+             RETURNING stock_units`,
             [totalScoops, conversionRate, purchaseUnit, totalCost, prod.id]
+          );
+
+          await tx.query(
+            `INSERT INTO product_stock_movements (
+              product_id, flavour_id, movement_type, quantity_delta, balance_after,
+              reference_type, reference_id, reason, actor_id
+            ) VALUES ($1, $2, 'PURCHASE', $3, $4, 'product_purchase', $5, $6, $7)`,
+            [
+              prod.id,
+              prod.flavour_id ?? null,
+              totalScoops,
+              Number(updProd.rows[0]?.stock_units ?? 0),
+              ins.rows[0].id,
+              d.notes?.trim() || 'Offline purchase sync',
+              req.user!.id,
+            ]
           );
 
           if (prod.flavour_id) {
@@ -275,11 +356,11 @@ syncRouter.post('/purchases', async (req, res, next) => {
         });
 
         results.push({ clientPurchaseId: d.clientPurchaseId, ...outcome });
-      } catch (err: any) {
+      } catch (err) {
         results.push({
           clientPurchaseId: d.clientPurchaseId,
           status: 'ERROR',
-          error: err?.message || 'Failed to sync purchase',
+          error: err instanceof ServiceError ? err.message : 'Failed to sync purchase',
         });
       }
     }
@@ -376,11 +457,11 @@ syncRouter.post('/expenditures', async (req, res, next) => {
         });
 
         results.push({ clientExpenseId: d.clientExpenseId, ...outcome });
-      } catch (err: any) {
+      } catch (err) {
         results.push({
           clientExpenseId: d.clientExpenseId,
           status: 'ERROR',
-          error: err?.message || 'Failed to sync expenditure',
+          error: err instanceof ServiceError ? err.message : 'Failed to sync expenditure',
         });
       }
     }

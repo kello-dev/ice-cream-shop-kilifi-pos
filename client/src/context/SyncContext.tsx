@@ -16,6 +16,7 @@ import {
   resetOfflinePurchaseRetry,
   resetOfflineSaleRetry,
   saveCatalogCache,
+  updateOfflineSaleDiscountAuth,
 } from '../db/indexedDb';
 import {
   Category,
@@ -57,6 +58,7 @@ interface SyncContextValue {
   syncNow: (forceAll?: boolean) => Promise<void>;
   retryItem: (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => Promise<void>;
   discardFailedItem: (kind: 'SALE' | 'PURCHASE' | 'EXPENDITURE', id: string) => Promise<void>;
+  approveOfflineSaleDiscount: (clientTxId: string, username: string, password: string) => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: ShopSettings = {
@@ -207,6 +209,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
                 discountAmount: q.discountAmount,
                 discountReason: q.discountReason,
                 discountAuthorizedBy: q.discountAuthorizedBy,
+                discountAuthToken: q.discountAuthToken ?? undefined,
+                cashierId: q.cashierId,
+                creatorAuthToken: q.creatorAuthToken ?? undefined,
                 paymentMethod:
                   q.paymentMethod === 'SPLIT' ? undefined : q.paymentMethod,
                 payments: q.payments,
@@ -219,7 +224,13 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             const res = await apiRequest<{
               results: Array<{
                 clientTxId: string;
-                status: 'SYNCED' | 'DEDUPLICATED' | 'CONFLICT' | 'ERROR';
+                status:
+                  | 'SYNCED'
+                  | 'DEDUPLICATED'
+                  | 'CONFLICT'
+                  | 'NEEDS_DISCOUNT_APPROVAL'
+                  | 'REAUTH_REQUIRED'
+                  | 'ERROR';
                 receiptNumber?: string;
                 syncNotes?: string | null;
                 error?: string;
@@ -241,8 +252,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
                   `${r.receiptNumber || r.clientTxId}: Synced with stock/price conflict notice (${r.syncNotes || 'conflict'})`
                 );
                 anySuccess = true;
+              } else if (r.status === 'NEEDS_DISCOUNT_APPROVAL' || r.status === 'REAUTH_REQUIRED') {
+                await markOfflineSaleError(
+                  r.clientTxId,
+                  r.error || 'Action required before sync',
+                  r.status
+                );
+                await addSyncLog('ERROR', `${r.clientTxId}: ${r.error || r.status}`);
               } else {
-                await markOfflineSaleError(r.clientTxId, r.error || 'Sync failed');
+                await markOfflineSaleError(r.clientTxId, r.error || 'Sync failed', 'ERROR');
                 await addSyncLog('ERROR', `${r.clientTxId}: ${r.error || 'Sync failed'}`);
               }
             }
@@ -383,6 +401,32 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     [refreshPending]
   );
 
+  const approveOfflineSaleDiscount = useCallback(
+    async (clientTxId: string, username: string, password: string) => {
+      const sales = await getPendingOfflineSales();
+      const target = sales.find((s) => s.clientTxId === clientTxId);
+      if (!target) throw new Error('Pending offline sale not found');
+      const res = await apiRequest<{
+        authorizedBy: { id: string };
+        discountAuthToken: string;
+      }>('/auth/authorize-discount', {
+        method: 'POST',
+        body: JSON.stringify({
+          username,
+          password,
+          targetType: 'SALE',
+          clientTxId: target.clientTxId,
+          ...(target.cashierId ? { cashierId: target.cashierId } : {}),
+          maxDiscountAmount: target.discountAmount,
+        }),
+      });
+      await updateOfflineSaleDiscountAuth(clientTxId, res.discountAuthToken, res.authorizedBy.id);
+      await refreshPending();
+      await syncNow(true);
+    },
+    [refreshPending, syncNow]
+  );
+
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
@@ -454,6 +498,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         syncNow,
         retryItem,
         discardFailedItem,
+        approveOfflineSaleDiscount,
       }}
     >
       {children}

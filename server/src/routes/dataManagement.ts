@@ -5,6 +5,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import { recordAudit } from '../utils/audit.js';
 import { verifyPassword } from '../utils/password.js';
 
@@ -12,6 +13,13 @@ export const dataManagementRouter = Router();
 
 dataManagementRouter.use(requireAuth);
 dataManagementRouter.use(requireRole('ADMIN'));
+
+const dataMgmtRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 10,
+  keyGenerator: (req) => `${req.ip || req.socket.remoteAddress || 'unknown'}:${req.user?.id || ''}`,
+  message: 'Too many data management requests. Please wait 15 minutes and try again.',
+});
 
 const CLEAR_CATEGORIES = [
   'SALES',
@@ -51,6 +59,7 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
     shifts,
     shiftCashMovements,
     openOrders,
+    productStockMovements,
     productsStock,
   ] = await Promise.all([
     db.query('SELECT * FROM sales'),
@@ -67,6 +76,7 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
     db.query('SELECT * FROM shifts'),
     db.query('SELECT * FROM shift_cash_movements'),
     db.query('SELECT * FROM open_orders'),
+    db.query('SELECT * FROM product_stock_movements'),
     db.query('SELECT id, name, stock_units, purchase_unit, consumption_unit, scoops_per_packet FROM products'),
   ]);
 
@@ -90,6 +100,7 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
       shifts: shifts.rows,
       shift_cash_movements: shiftCashMovements.rows,
       open_orders: openOrders.rows,
+      product_stock_movements: productStockMovements.rows,
       products_stock_snapshot: productsStock.rows,
     },
   };
@@ -102,6 +113,7 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
   const filePath = path.join(getBackupDir(), filename);
 
   fs.writeFileSync(filePath, json, { encoding: 'utf8', flag: 'wx' });
+  fs.writeFileSync(`${filePath}.sha256`, sha256, { encoding: 'utf8', flag: 'wx' });
 
   // Verify backup by reading back and checking SHA-256 and JSON integrity
   const readBack = fs.readFileSync(filePath, 'utf8');
@@ -154,7 +166,7 @@ const clearSchema = z.object({
   confirmed: z.literal(true),
 });
 
-dataManagementRouter.post('/clear', async (req, res, next) => {
+dataManagementRouter.post('/clear', dataMgmtRateLimiter, async (req, res, next) => {
   if (clearLock) {
     res.status(409).json({ error: 'Another data clearing operation is already in progress.' });
     return;
@@ -329,15 +341,67 @@ dataManagementRouter.get('/backups', (_req, res) => {
   res.json({ backups: files });
 });
 
+const RESTORE_ALLOWED_TABLES = [
+  'shifts',
+  'shift_cash_movements',
+  'sales',
+  'sale_items',
+  'payments',
+  'sale_split_allocations',
+  'in_house_settlements',
+  'unmatched_mpesa_payments',
+  'open_orders',
+  'purchase_orders',
+  'purchase_order_items',
+  'goods_receipts',
+  'product_purchases',
+  'daily_expenditures',
+  'product_stock_movements',
+] as const;
+
+const restoreSchema = z.object({
+  password: z.string().min(1, 'Administrator password is required'),
+  confirmed: z.literal(true),
+});
+
+async function loadSchemaColumnAllowlist(tx: {
+  query: (sql: string, params?: any[]) => Promise<any>;
+}): Promise<Record<string, Set<string>>> {
+  const res = await tx.query(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+    [RESTORE_ALLOWED_TABLES]
+  );
+  const map: Record<string, Set<string>> = {};
+  for (const row of res.rows as Array<{ table_name: string; column_name: string }>) {
+    if (!map[row.table_name]) map[row.table_name] = new Set();
+    map[row.table_name].add(row.column_name);
+  }
+  return map;
+}
+
 async function restoreTableRows(
   tx: { query: (sql: string, params?: any[]) => Promise<any> },
+  allowlist: Record<string, Set<string>>,
   tableName: string,
   rows: Record<string, any>[],
   jsonColumns: string[] = []
 ) {
+  const allowedCols = allowlist[tableName];
+  if (!allowedCols) {
+    throw Object.assign(new Error(`Invalid restore table: ${tableName}`), { statusCode: 400 });
+  }
   for (const row of rows) {
     const cols = Object.keys(row);
     if (cols.length === 0) continue;
+    for (const col of cols) {
+      if (!allowedCols.has(col)) {
+        throw Object.assign(new Error(`Invalid column "${col}" for table "${tableName}"`), {
+          statusCode: 400,
+        });
+      }
+    }
     const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(',');
     const values = cols.map((col) =>
       jsonColumns.includes(col) && row[col] !== null && typeof row[col] === 'object'
@@ -351,42 +415,99 @@ async function restoreTableRows(
   }
 }
 
-dataManagementRouter.post('/backups/:filename/restore', async (req, res, next) => {
+dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, async (req, res, next) => {
+  if (clearLock) {
+    res.status(409).json({ error: 'Another data management operation is already in progress.' });
+    return;
+  }
+
+  clearLock = true;
   try {
-    const filename = path.basename(req.params.filename);
+    const parsedBody = restoreSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Administrator password and confirmation are required to restore.' });
+      return;
+    }
+
+    const db = getDb();
+    const adminRes = await db.query<{ id: string; password_hash: string; role: string }>(
+      'SELECT id, password_hash, role FROM users WHERE id = $1',
+      [req.user!.id]
+    );
+    const admin = adminRes.rows[0];
+    if (!admin || admin.role !== 'ADMIN') {
+      res.status(403).json({ error: 'Only administrators can restore backups.' });
+      return;
+    }
+    if (!(await verifyPassword(parsedBody.data.password, admin.password_hash))) {
+      res.status(401).json({ error: 'Incorrect administrator password.' });
+      return;
+    }
+
+    const filename = path.basename(String(req.params.filename));
     const filePath = path.join(getBackupDir(), filename);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Backup file not found' });
       return;
     }
+
     const raw = fs.readFileSync(filePath, 'utf8');
+    const actualSha256 = crypto.createHash('sha256').update(raw).digest('hex');
+    const shaSidecarPath = `${filePath}.sha256`;
+    if (fs.existsSync(shaSidecarPath)) {
+      const expectedFull = fs.readFileSync(shaSidecarPath, 'utf8').trim();
+      if (expectedFull !== actualSha256) {
+        res.status(400).json({ error: 'Backup integrity check failed (SHA-256 mismatch)' });
+        return;
+      }
+    } else {
+      const match = filename.match(/-([0-9a-f]{8})\.json$/i);
+      if (!match || match[1].toLowerCase() !== actualSha256.slice(0, 8)) {
+        res.status(400).json({ error: 'Backup integrity check failed (missing/invalid checksum)' });
+        return;
+      }
+    }
+
     const parsed = JSON.parse(raw);
     const t = parsed.tables || {};
-    const db = getDb();
 
     await db.transaction(async (tx) => {
-      await restoreTableRows(tx, 'shifts', t.shifts || []);
-      await restoreTableRows(tx, 'sales', t.sales || []);
-      await restoreTableRows(tx, 'sale_items', t.sale_items || []);
-      await restoreTableRows(tx, 'payments', t.payments || [], ['raw_callback']);
-      await restoreTableRows(tx, 'sale_split_allocations', t.sale_split_allocations || [], ['assigned_items']);
-      await restoreTableRows(tx, 'product_purchases', t.product_purchases || []);
-      await restoreTableRows(tx, 'daily_expenditures', t.daily_expenditures || []);
-      await restoreTableRows(tx, 'open_orders', t.open_orders || [], ['items']);
+      const allowlist = await loadSchemaColumnAllowlist(tx);
+      await restoreTableRows(tx, allowlist, 'shifts', t.shifts || []);
+      await restoreTableRows(tx, allowlist, 'shift_cash_movements', t.shift_cash_movements || []);
+      await restoreTableRows(tx, allowlist, 'sales', t.sales || []);
+      await restoreTableRows(tx, allowlist, 'sale_items', t.sale_items || []);
+      await restoreTableRows(tx, allowlist, 'payments', t.payments || [], ['raw_callback', 'provider_payload']);
+      await restoreTableRows(tx, allowlist, 'sale_split_allocations', t.sale_split_allocations || [], ['assigned_items']);
+      await restoreTableRows(tx, allowlist, 'in_house_settlements', t.in_house_settlements || []);
+      await restoreTableRows(tx, allowlist, 'unmatched_mpesa_payments', t.unmatched_mpesa_payments || [], ['raw_callback']);
+      await restoreTableRows(tx, allowlist, 'open_orders', t.open_orders || [], ['items']);
+      await restoreTableRows(tx, allowlist, 'purchase_orders', t.purchase_orders || []);
+      await restoreTableRows(tx, allowlist, 'purchase_order_items', t.purchase_order_items || []);
+      await restoreTableRows(tx, allowlist, 'goods_receipts', t.goods_receipts || []);
+      await restoreTableRows(tx, allowlist, 'product_purchases', t.product_purchases || []);
+      await restoreTableRows(tx, allowlist, 'daily_expenditures', t.daily_expenditures || []);
+      await restoreTableRows(tx, allowlist, 'product_stock_movements', t.product_stock_movements || []);
 
       await recordAudit(
         {
           actorId: req.user!.id,
           action: 'DATA_MANAGEMENT_RESTORE',
           entityType: 'operational_data',
-          details: { backupFile: filename },
+          details: { backupFile: filename, sha256: actualSha256 },
         },
         tx
       );
     });
 
-    res.json({ success: true, restoredFrom: filename });
-  } catch (err) {
+    res.json({ success: true, restoredFrom: filename, sha256: actualSha256 });
+  } catch (err: any) {
+    if (err?.statusCode === 400) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
     next(err);
+  } finally {
+    clearLock = false;
   }
 });

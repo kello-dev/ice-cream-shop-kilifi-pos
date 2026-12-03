@@ -27,12 +27,36 @@ export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use(helmet({ contentSecurityPolicy: false }));
   app.use(
-    cors({
-      origin: env.corsOrigin === '*' ? true : env.corsOrigin.split(',').map((s) => s.trim()),
-      credentials: true,
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          connectSrc: [
+            "'self'",
+            'https://api.paystack.co',
+            'https://sandbox.safaricom.co.ke',
+            'https://api.safaricom.co.ke',
+          ],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+        },
+      },
     })
+  );
+  app.use(
+    cors(
+      env.corsOrigin === '*'
+        ? { origin: '*', credentials: false }
+        : {
+            origin: env.corsOrigin.split(',').map((s) => s.trim()),
+            credentials: true,
+          }
+    )
   );
   app.use(
     express.json({
