@@ -67,6 +67,10 @@ jobs:
           JWT_SECRET: ci-ephemeral-jwt-secret-key-minimum-32-chars
         run: npm run test:postgres-concurrency
 
+      - name: Install and build client
+        working-directory: client
+        run: npm ci && npm run build
+
       - name: Run server PGlite regression suite
         working-directory: server
         env:
@@ -77,7 +81,3 @@ jobs:
       - name: Build server
         working-directory: server
         run: npm run build
-
-      - name: Install and build client
-        working-directory: client
-        run: npm ci && npm run build
