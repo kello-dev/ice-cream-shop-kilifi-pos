@@ -134,6 +134,7 @@ export function PosPage() {
   } | null>(null);
   const [amountTendered, setAmountTendered] = useState<string>('');
   const [mpesaAmountReceived, setMpesaAmountReceived] = useState<string>('');
+  const [mpesaRef, setMpesaRef] = useState<string>('');
   const [inHousePerson, setInHousePerson] = useState<string>('');
   const [inHouseStatus, setInHouseStatus] = useState<'UNPAID' | 'PAID'>('UNPAID');
   const [inHousePaidMethod, setInHousePaidMethod] = useState<'CASH' | 'MPESA'>('CASH');
@@ -371,6 +372,7 @@ export function PosPage() {
     setCustomerLabel('');
     setAmountTendered('');
     setMpesaAmountReceived('');
+    setMpesaRef('');
     setInHousePerson('');
     setInHouseStatus('UNPAID');
     setInHousePaidMethod('CASH');
@@ -651,6 +653,7 @@ export function PosPage() {
             method: 'MPESA',
             amount: Number(splitMpesa),
             mpesaMode: 'PAYBILL_MANUAL',
+            transactionReference: mpesaRef.trim() || undefined,
           });
         }
         if (Number(splitInHouse) > 0) {
@@ -804,6 +807,8 @@ export function PosPage() {
                   transactionReference:
                     singleMethod === 'IN_HOUSE' && inHouseStatus === 'PAID' && inHouseRef.trim()
                       ? inHouseRef.trim()
+                      : singleMethod === 'MPESA' && mpesaRef.trim()
+                      ? mpesaRef.trim()
                       : undefined,
                 }),
           }),
@@ -909,6 +914,7 @@ export function PosPage() {
                   method: 'MPESA',
                   amount: totalAmount,
                   mpesaMode: 'PAYBILL_MANUAL',
+                  transactionReference: mpesaRef.trim() || undefined,
                 },
           ];
 
@@ -1490,6 +1496,15 @@ export function PosPage() {
                           </div>
                         );
                       })()}
+                      {Number(splitMpesa) > 0 && (
+                        <input
+                          type="text"
+                          value={mpesaRef}
+                          onChange={(e) => setMpesaRef(e.target.value.toUpperCase())}
+                          placeholder="M-Pesa transaction reference (optional, e.g. SGR123ABC9)"
+                          className="w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs uppercase font-mono"
+                        />
+                      )}
                       {Number(splitInHouse) > 0 && (
                         <input
                           type="text"
@@ -1691,9 +1706,19 @@ export function PosPage() {
               {paymentMethod === 'MPESA' && (
                 <div className="space-y-2 rounded-xl bg-kilifi-cream-warm p-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-kilifi-chocolate">M-PESA</span>
-                    <span className="text-[11px] text-kilifi-chocolate-soft">Manual Entry</span>
+                    <span className="text-xs font-bold text-kilifi-chocolate">M-PESA (Manual)</span>
+                    <span className="text-[11px] text-kilifi-chocolate-soft">Pending Verification</span>
                   </div>
+                  <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
+                    M-PESA Transaction Reference (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={mpesaRef}
+                    onChange={(e) => setMpesaRef(e.target.value.toUpperCase())}
+                    placeholder="e.g. SGR123ABC9"
+                    className="w-full rounded-lg border border-kilifi-cream-border bg-white px-3 py-2 text-sm font-mono uppercase focus:border-kilifi-pink focus:outline-none"
+                  />
                   <label className="block text-xs font-semibold text-kilifi-chocolate-soft">
                     M-PESA Amount Received (KSh)
                   </label>
@@ -1719,6 +1744,9 @@ export function PosPage() {
                       KSh {(mpesaOverpayment > 0 ? mpesaOverpayment : mpesaRemaining).toLocaleString()}
                     </span>
                   </div>
+                  <p className="text-[11px] text-amber-800">
+                    Saved as <strong>PENDING</strong> until an authorized Admin/Manager verifies it.
+                  </p>
                 </div>
               )}
 

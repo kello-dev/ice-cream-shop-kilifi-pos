@@ -11,9 +11,6 @@ import {
 import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 import { deductRecipeIngredientsForSale } from './inventoryService.js';
-import { initiateDarajaStkPush, isDarajaConfigured } from './payments/daraja.js';
-import { initiatePaystackMpesaStkPush, isPaystackConfigured } from './payments/paystack.js';
-import { initiateCardPayment } from './payments/card.js';
 
 export interface SaleItemInput {
   productId: string;
@@ -23,11 +20,11 @@ export interface SaleItemInput {
   unitPrice?: number;
 }
 
-export type MpesaMode = 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+export type MpesaMode = 'PAYBILL_MANUAL' | 'SEND_MONEY';
 
 export interface PaymentLegInput {
   clientPaymentId?: string;
-  method: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
+  method: 'CASH' | 'MPESA' | 'IN_HOUSE';
   amount: number;
   amountTendered?: number;
   transactionReference?: string;
@@ -67,7 +64,7 @@ export interface CreateSaleInput {
   // Support either split payments array OR legacy single paymentMethod
   payments?: PaymentLegInput[];
   splitAllocations?: SplitAllocationInput[];
-  paymentMethod?: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE';
+  paymentMethod?: 'CASH' | 'MPESA' | 'IN_HOUSE';
   mpesaMode?: MpesaMode;
   amountTendered?: number;
   transactionReference?: string;
@@ -165,8 +162,8 @@ export async function processSale(
     };
   }
 
-  if (input.createdOffline && paymentLegs.some((p) => p.method === 'CARD')) {
-    throw new ServiceError(400, 'Offline sales do not support CARD payments');
+  if (paymentLegs.some((p) => (p.method as string) === 'CARD')) {
+    throw new ServiceError(400, 'CARD payments are disabled. Supported methods: CASH, MPESA, IN_HOUSE.');
   }
 
   for (const leg of paymentLegs) {
@@ -178,18 +175,15 @@ export async function processSale(
   // Validate & normalize Kenyan phone numbers before opening DB transaction
   for (const leg of paymentLegs) {
     if (leg.method === 'MPESA') {
-      const mode: MpesaMode = leg.mpesaMode ?? (leg.mpesaPhone ? 'PAYBILL_STK' : 'PAYBILL_MANUAL');
+      if ((leg.mpesaMode as string) === 'PAYBILL_STK') {
+        throw new ServiceError(
+          400,
+          'M-Pesa STK Push (PAYBILL_STK) is disabled. Use manual confirmation (PAYBILL_MANUAL or SEND_MONEY).'
+        );
+      }
+      const mode: MpesaMode = leg.mpesaMode ?? 'PAYBILL_MANUAL';
       leg.mpesaMode = mode;
-      if (mode === 'PAYBILL_STK') {
-        if (!leg.mpesaPhone) {
-          throw new ServiceError(400, 'Customer M-Pesa phone number is required for Paybill STK Push');
-        }
-        try {
-          leg.mpesaPhone = normalizeKenyanPhone(leg.mpesaPhone);
-        } catch (err: any) {
-          throw new ServiceError(400, err.message);
-        }
-      } else if (leg.mpesaPhone) {
+      if (leg.mpesaPhone) {
         try {
           leg.mpesaPhone = normalizeKenyanPhone(leg.mpesaPhone);
         } catch (err: any) {
@@ -795,14 +789,6 @@ export async function processSale(
     }
 
     const insertedPayments = [];
-    const pendingExternalCalls: Array<{
-      paymentId: string;
-      method: 'MPESA' | 'CARD';
-      amount: number;
-      mpesaMode?: MpesaMode;
-      mpesaPhone?: string;
-      accountReference?: string;
-    }> = [];
 
     const paybillAccountRef = `KLF${receiptNumber.replace(/[^A-Z0-9]/gi, '').slice(-8).toUpperCase()}`;
 
@@ -814,7 +800,7 @@ export async function processSale(
       const changeGiven =
         isCash && amountTendered !== null ? Number((amountTendered - leg.amount).toFixed(2)) : null;
 
-      const isPaybill = leg.method === 'MPESA' && (leg.mpesaMode === 'PAYBILL_MANUAL' || leg.mpesaMode === 'PAYBILL_STK');
+      const isPaybill = leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_MANUAL';
       const accountRef = isPaybill ? paybillAccountRef : null;
       const inHousePaidNow = isInHouse && leg.inHouseStatus === 'PAID';
       const inHouseStatusVal = isInHouse ? (inHousePaidNow ? 'PAID' : 'UNPAID') : null;
@@ -834,7 +820,7 @@ export async function processSale(
       const verificationStatus = isImmediate ? 'CONFIRMED' : 'NOT_CONFIRMED';
       const offlineMpesaDesc =
         input.createdOffline && leg.method === 'MPESA'
-          ? 'Recorded offline — awaiting online STK Push or verification'
+          ? 'Recorded offline — awaiting manual verification'
           : null;
       const paymentRes = await tx.query(
         `INSERT INTO payments (
@@ -887,23 +873,6 @@ export async function processSale(
             actor.id,
           ]
         );
-      }
-
-      if (leg.method === 'MPESA' && leg.mpesaMode === 'PAYBILL_STK' && leg.mpesaPhone && !input.createdOffline) {
-        pendingExternalCalls.push({
-          paymentId: insertedPay.id,
-          method: 'MPESA',
-          amount: leg.amount,
-          mpesaMode: 'PAYBILL_STK',
-          mpesaPhone: leg.mpesaPhone,
-          accountReference: accountRef || receiptNumber,
-        });
-      } else if (leg.method === 'CARD' && !input.createdOffline) {
-        pendingExternalCalls.push({
-          paymentId: insertedPay.id,
-          method: 'CARD',
-          amount: leg.amount,
-        });
       }
     }
 
@@ -978,86 +947,9 @@ export async function processSale(
       items: insertedItems,
       payments: insertedPayments,
       splitAllocations: insertedAllocations,
-      pendingExternalCalls,
       deduplicated: false,
     };
   });
 
-  // 5. Execute external Paystack / Daraja / Card network calls OUTSIDE database transaction
-  for (let i = 0; i < result.pendingExternalCalls.length; i++) {
-    const ext = result.pendingExternalCalls[i];
-    if (ext.method === 'MPESA' && ext.mpesaMode === 'PAYBILL_STK' && ext.mpesaPhone) {
-      try {
-        const usePaystack = isPaystackConfigured();
-        const stkRes = usePaystack
-          ? await initiatePaystackMpesaStkPush(
-              {
-                phoneNumber: ext.mpesaPhone,
-                amount: ext.amount,
-                reference: `${result.sale.receipt_number}-${ext.paymentId.slice(0, 8)}`,
-              },
-              darajaFetchFn
-            )
-          : isDarajaConfigured() || !usePaystack
-          ? await initiateDarajaStkPush(
-              {
-                phoneNumber: ext.mpesaPhone,
-                amount: ext.amount,
-                accountReference: ext.accountReference || result.sale.receipt_number,
-                transactionDesc: 'IceCreamKilifi',
-              },
-              darajaFetchFn
-            )
-          : { configured: false, status: 'PENDING' as const };
-
-        const nextStatus = stkRes.status === 'FAILED' ? 'FAILED' : 'PENDING';
-        const merchantRequestId = 'merchantRequestId' in stkRes ? stkRes.merchantRequestId ?? null : null;
-        const updatedPayRes = await db.query(
-          `UPDATE payments SET
-            status = $1,
-            checkout_request_id = $2,
-            merchant_request_id = $3,
-            transaction_reference = COALESCE($2, transaction_reference),
-            result_desc = $4,
-            provider_payload = $5::jsonb
-           WHERE id = $6 RETURNING *`,
-          [
-            nextStatus,
-            stkRes.checkoutRequestId ?? null,
-            merchantRequestId,
-            stkRes.error || stkRes.customerMessage || null,
-            JSON.stringify(stkRes),
-            ext.paymentId,
-          ]
-        );
-        const idx = result.payments.findIndex((p) => p.id === ext.paymentId);
-        if (idx >= 0 && updatedPayRes.rows[0]) {
-          result.payments[idx] = updatedPayRes.rows[0];
-        }
-      } catch (err: any) {
-        const updatedPayRes = await db.query(
-          `UPDATE payments SET status = 'FAILED', result_desc = $1 WHERE id = $2 RETURNING *`,
-          [err?.message || 'STK Push request failed', ext.paymentId]
-        );
-        const idx = result.payments.findIndex((p) => p.id === ext.paymentId);
-        if (idx >= 0 && updatedPayRes.rows[0]) {
-          result.payments[idx] = updatedPayRes.rows[0];
-        }
-      }
-    } else if (ext.method === 'CARD') {
-      const cardRes = await initiateCardPayment({
-        amount: ext.amount,
-        currency: 'KES',
-        reference: result.sale.receipt_number,
-        description: 'Ice Cream Shop Kilifi POS',
-      });
-      await db.query(
-        `UPDATE payments SET provider_payload = $1::jsonb WHERE id = $2`,
-        [JSON.stringify(cardRes), ext.paymentId]
-      );
-    }
-  }
-
-  const { pendingExternalCalls: _, ...publicResult } = result;
-  return publicResult;
+  return result;
 }

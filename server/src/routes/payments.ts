@@ -5,13 +5,7 @@ import { env } from '../config/env.js';
 import { DbExecutor, getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { deductRecipeIngredientsForSale } from '../services/inventoryService.js';
-import { isDarajaConfigured, initiateDarajaStkPush } from '../services/payments/daraja.js';
-import {
-  initiatePaystackMpesaStkPush,
-  isPaystackConfigured,
-  verifyPaystackSignature,
-  verifyPaystackTransaction,
-} from '../services/payments/paystack.js';
+import { verifyPaystackSignature } from '../services/payments/paystack.js';
 import { recordAudit } from '../utils/audit.js';
 import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
@@ -70,7 +64,8 @@ async function settleSaleIfFullyPaid(
     [saleId]
   );
   const paidSum = Number(paidRes.rows[0]?.paid_sum || 0);
-  if (paidSum >= Number(sale.total_amount)) {
+  const remainingDue = Number((Number(sale.total_amount) - paidSum).toFixed(4));
+  if (remainingDue <= 0.01) {
     await tx.query(`UPDATE sales SET status = 'COMPLETED' WHERE id = $1`, [saleId]);
     await deductRecipeIngredientsForSale(saleId, actorId, terminalId, tx);
     return true;
@@ -94,123 +89,15 @@ paymentsRouter.post('/webhooks/daraja', async (req, res, next) => {
 
     const checkoutId = String(callback.CheckoutRequestID);
     const resultCode = Number(callback.ResultCode);
-    const resultDesc = callback.ResultDesc ? String(callback.ResultDesc) : null;
 
-    await getDb().transaction(async (tx) => {
-      // Lock payment row first (consistent lock order: payments -> sales)
-      const paymentRes = await tx.query(
-        `SELECT id, sale_id, amount, status, mpesa_receipt_number
-         FROM payments
-         WHERE (checkout_request_id = $1 OR transaction_reference = $1) AND method = 'MPESA'
-         FOR UPDATE`,
-        [checkoutId]
-      );
-      const payment = paymentRes.rows[0];
-      if (!payment || payment.status === 'PAID') {
-        return; // Not found or already settled (idempotent)
-      }
-
-      if (resultCode === 0) {
-        const metaItems: Array<{ Name: string; Value?: unknown }> = callback.CallbackMetadata?.Item || [];
-        const receiptItem = metaItems.find((i) => i.Name === 'MpesaReceiptNumber');
-        const amountItem = metaItems.find((i) => i.Name === 'Amount');
-        const phoneItem = metaItems.find((i) => i.Name === 'PhoneNumber');
-
-        const mpesaReceipt = receiptItem?.Value ? String(receiptItem.Value) : null;
-        const callbackAmount = amountItem?.Value !== undefined ? Number(amountItem.Value) : null;
-        const payerPhone = phoneItem?.Value ? String(phoneItem.Value) : null;
-
-        if (!mpesaReceipt) {
-          await tx.query(
-            `UPDATE payments SET status = 'FAILED', result_code = $1, result_desc = $2, provider_payload = $3::jsonb WHERE id = $4`,
-            [resultCode, 'Missing MpesaReceiptNumber in callback', JSON.stringify(callback), payment.id]
-          );
-          return;
-        }
-
-        // Duplicate receipt protection
-        const dupRes = await tx.query(
-          'SELECT id FROM payments WHERE mpesa_receipt_number = $1 AND id != $2',
-          [mpesaReceipt, payment.id]
-        );
-        if (dupRes.rows[0]) {
-          return;
-        }
-
-        // Amount verification
-        if (callbackAmount !== null && Math.abs(callbackAmount - Number(payment.amount)) > 0.01) {
-          await tx.query(
-            `UPDATE payments SET status = 'FAILED', result_code = $1,
-             result_desc = $2, provider_payload = $3::jsonb WHERE id = $4`,
-            [
-              resultCode,
-              `Amount mismatch: expected ${payment.amount}, received ${callbackAmount}`,
-              JSON.stringify(callback),
-              payment.id,
-            ]
-          );
-          await recordAudit(
-            {
-              action: 'MPESA_AMOUNT_MISMATCH',
-              entityType: 'payment',
-              entityId: payment.id,
-              details: {
-                expected: Number(payment.amount),
-                received: callbackAmount,
-                mpesaReceipt,
-                checkoutId,
-              },
-            },
-            tx
-          );
-          return;
-        }
-
-        await tx.query(
-          `UPDATE payments SET
-            status = 'PAID',
-            verification_status = 'CONFIRMED',
-            mpesa_receipt_number = $1,
-            transaction_reference = $1,
-            payer_phone = COALESCE($2, payer_phone),
-            result_code = 0,
-            result_desc = $3,
-            provider_payload = $4::jsonb,
-            verified_at = NOW()
-           WHERE id = $5`,
-          [mpesaReceipt, payerPhone, resultDesc, JSON.stringify(callback), payment.id]
-        );
-        await settleSaleIfFullyPaid(payment.sale_id, null, null, tx);
-        await recordAudit(
-          {
-            action: 'MPESA_STK_PAID',
-            entityType: 'payment',
-            entityId: payment.id,
-            details: { mpesaReceipt, checkoutId, amount: Number(payment.amount) },
-          },
-          tx
-        );
-      } else {
-        const nextStatus =
-          resultCode === 1032 ? 'CANCELLED' : resultCode === 1037 ? 'TIMED_OUT' : 'FAILED';
-        await tx.query(
-          `UPDATE payments SET status = $1, result_code = $2, result_desc = $3, provider_payload = $4::jsonb
-           WHERE id = $5`,
-          [nextStatus, resultCode, resultDesc, JSON.stringify(callback), payment.id]
-        );
-        await recordAudit(
-          {
-            action: `MPESA_STK_${nextStatus}`,
-            entityType: 'payment',
-            entityId: payment.id,
-            details: { checkoutId, resultCode, resultDesc },
-          },
-          tx
-        );
-      }
+    // Manual-only M-Pesa policy: STK callbacks never settle or modify payments/sales
+    await recordAudit({
+      action: 'MPESA_STK_CALLBACK_IGNORED',
+      entityType: 'payment',
+      details: { checkoutId, resultCode, policy: 'MANUAL_ONLY' },
     });
 
-    res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+    res.json({ ResultCode: 0, ResultDesc: 'Ignored: manual-only M-Pesa policy active' });
   } catch (err) {
     next(err);
   }
@@ -283,91 +170,8 @@ paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
         return;
       }
 
-      let matchedCandidate: {
-        payment_id: string;
-        sale_id: string;
-        receipt_number: string;
-      } | null = null;
-
-      if (shortcodeMatches && billRef.length > 0) {
-        // Multi-factor matching:
-        // 1. Correct BusinessShortCode
-        // 2. Exact, non-empty BillRefNumber matching pending payment's account_reference
-        // 3. Exact payment amount
-        // 4. Optional payer phone consistency check (if both present, must not conflict; NEVER substitutes for BillRefNumber)
-        // 5. Exactly one eligible pending payment
-        const candidatesRes = await tx.query<{
-          payment_id: string;
-          sale_id: string;
-          receipt_number: string;
-          account_reference: string | null;
-          payer_phone: string | null;
-        }>(
-          `SELECT p.id AS payment_id, p.sale_id, s.receipt_number, p.account_reference, p.payer_phone
-           FROM payments p
-           JOIN sales s ON s.id = p.sale_id
-           WHERE p.method = 'MPESA'
-             AND p.status = 'PENDING'
-             AND (p.mpesa_mode = 'PAYBILL_MANUAL' OR p.mpesa_mode IS NULL)
-             AND p.amount = $1::numeric(10,2)
-             AND p.created_at >= NOW() - INTERVAL '2 hours'`,
-          [rawAmt]
-        );
-
-        const confidentMatches = candidatesRes.rows.filter((c) => {
-          if (!c.account_reference) return false;
-          if (c.account_reference.trim().toLowerCase() !== billRef.toLowerCase()) return false;
-          if (c.payer_phone && normalizedMsisdn && c.payer_phone !== normalizedMsisdn) return false;
-          return true;
-        });
-
-        if (confidentMatches.length === 1) {
-          matchedCandidate = confidentMatches[0];
-        }
-      }
-
-      if (matchedCandidate) {
-        // Lock payment row first (consistent lock order: payments -> sales)
-        const lockedPayRes = await tx.query<{ id: string; sale_id: string; status: string }>(
-          'SELECT id, sale_id, status FROM payments WHERE id = $1 FOR UPDATE',
-          [matchedCandidate.payment_id]
-        );
-        const lockedPay = lockedPayRes.rows[0];
-        if (lockedPay && lockedPay.status === 'PENDING') {
-          await tx.query(
-            `UPDATE payments SET
-              status = 'PAID',
-              verification_status = 'CONFIRMED',
-              mpesa_receipt_number = $1,
-              transaction_reference = $1,
-              payer_phone = COALESCE(payer_phone, $2),
-              result_code = 0,
-              result_desc = 'C2B Paybill Confirmed',
-              provider_payload = $3::jsonb,
-              verified_at = NOW()
-             WHERE id = $4`,
-            [transId, normalizedMsisdn ?? (rawMsisdn || null), JSON.stringify(body), lockedPay.id]
-          );
-          await settleSaleIfFullyPaid(lockedPay.sale_id, null, null, tx);
-          await recordAudit(
-            {
-              action: 'MPESA_C2B_MATCHED',
-              entityType: 'payment',
-              entityId: lockedPay.id,
-              details: {
-                transId,
-                transAmount,
-                receipt_number: matchedCandidate.receipt_number,
-                label: 'C2B Paybill Confirmed',
-              },
-            },
-            tx
-          );
-          return;
-        }
-      }
-
-      // Route mismatched/missing BusinessShortCode or ambiguous/unmatched C2B to unmatched queue
+      // Manual-only M-Pesa policy: C2B callbacks never auto-match or auto-settle payments/sales.
+      // Queue for explicit authorized human review and allocation.
       const mismatchNote = !shortcodeMatches
         ? `BusinessShortCode mismatch: expected "${expectedPaybill}", received "${incomingShortcode || 'missing'}"`
         : null;
@@ -396,7 +200,7 @@ paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
       if (unmRes.rows[0]) {
         await recordAudit(
           {
-            action: !shortcodeMatches ? 'MPESA_C2B_SHORTCODE_MISMATCH' : 'MPESA_C2B_UNMATCHED',
+            action: !shortcodeMatches ? 'MPESA_C2B_SHORTCODE_MISMATCH' : 'MPESA_C2B_QUEUED_UNMATCHED',
             entityType: 'unmatched_mpesa_payment',
             entityId: unmRes.rows[0].id,
             details: {
@@ -441,88 +245,14 @@ paymentsRouter.post('/webhooks/paystack', async (req, res, next) => {
       return;
     }
 
-    if (event === 'charge.success' || event === 'charge.failed') {
-      await getDb().transaction(async (tx) => {
-        const paymentRes = await tx.query(
-          `SELECT id, sale_id, amount, status
-           FROM payments
-           WHERE (checkout_request_id = $1 OR transaction_reference = $1) AND method = 'MPESA'
-           FOR UPDATE`,
-          [reference]
-        );
-        const payment = paymentRes.rows[0];
-        if (!payment || payment.status === 'PAID') {
-          return;
-        }
+    // Manual-only M-Pesa policy: Paystack webhooks never settle or modify payments/sales
+    await recordAudit({
+      action: 'PAYSTACK_CALLBACK_IGNORED',
+      entityType: 'payment',
+      details: { event, reference, policy: 'MANUAL_ONLY' },
+    });
 
-        if (event === 'charge.success' && data?.status === 'success') {
-          const currency = String(data.currency || '').toUpperCase();
-          const amountKes = Number(data.amount || 0) / 100;
-          if (currency !== 'KES' || Math.abs(amountKes - Number(payment.amount)) > 0.01) {
-            await tx.query(
-              `UPDATE payments SET status = 'FAILED', result_desc = $1, provider_payload = $2::jsonb WHERE id = $3`,
-              [
-                `Paystack amount/currency mismatch (${currency} ${amountKes} vs expected KES ${payment.amount})`,
-                JSON.stringify(req.body),
-                payment.id,
-              ]
-            );
-            return;
-          }
-
-          await tx.query(
-            `UPDATE payments SET
-              status = 'PAID',
-              verification_status = 'CONFIRMED',
-              mpesa_receipt_number = $1,
-              transaction_reference = $1,
-              payer_phone = COALESCE($2, payer_phone),
-              mpesa_trans_time = COALESCE($3::timestamptz, NOW()),
-              result_code = 0,
-              result_desc = $4,
-              verified_at = NOW(),
-              provider_payload = $5::jsonb
-             WHERE id = $6`,
-            [
-              reference,
-              data.customer?.phone ? String(data.customer.phone) : null,
-              data.paid_at || null,
-              data.gateway_response ? String(data.gateway_response) : 'Paystack M-Pesa payment confirmed',
-              JSON.stringify(req.body),
-              payment.id,
-            ]
-          );
-
-          const saleCompleted = await settleSaleIfFullyPaid(payment.sale_id, null, null, tx);
-
-          await recordAudit(
-            {
-              actorId: null,
-              action: 'MPESA_STK_CONFIRMED',
-              entityType: 'payment',
-              entityId: payment.id,
-              details: { provider: 'paystack', reference, amountKes, saleCompleted },
-            },
-            tx
-          );
-        } else {
-          await tx.query(
-            `UPDATE payments SET
-              status = 'FAILED',
-              result_desc = $1,
-              provider_payload = $2::jsonb
-             WHERE id = $3`,
-            [
-              String(data?.gateway_response || data?.message || 'Paystack M-Pesa payment failed'),
-              JSON.stringify(req.body),
-              payment.id,
-            ]
-          );
-        }
-      });
-    }
-
-    res.json({ received: true });
+    res.json({ received: true, ignored: true, reason: 'Manual-only M-Pesa policy active' });
   } catch (err) {
     next(err);
   }
@@ -534,12 +264,9 @@ paymentsRouter.use(requireAuth);
 paymentsRouter.get('/mpesa/config', (_req, res) => {
   res.json({
     paybillNumber: env.daraja.paybillNumber || null,
-    stkPushEnabled: isPaystackConfigured() || isDarajaConfigured(),
-    stkProvider: isPaystackConfigured()
-      ? 'paystack'
-      : isDarajaConfigured()
-      ? 'daraja'
-      : 'none',
+    stkPushEnabled: false,
+    stkProvider: 'none',
+    manualOnly: true,
     sendMoneyPhone: env.daraja.sendMoneyPhone || null,
     sendMoneyName: env.daraja.sendMoneyName || 'Ice Cream Shop Kilifi',
     env: env.daraja.env,
@@ -1186,260 +913,40 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
   }
 });
 
-// Verify a pending Paystack M-Pesa payment on demand (fallback if webhook is delayed)
+// Automated Paystack verification is disabled under the manual-only M-Pesa policy
 paymentsRouter.post('/:id/check-paystack', async (req, res, next) => {
   try {
     const paymentId = parseUuid(req.params.id);
-    if (!paymentId) {
-      res.status(400).json({ error: 'Invalid payment ID' });
-      return;
-    }
-    const payRes = await getDb().query(
-      `SELECT p.id, p.sale_id, p.amount, p.status, p.checkout_request_id, p.transaction_reference,
-              s.cashier_id, s.status AS sale_status
-       FROM payments p
-       JOIN sales s ON s.id = p.sale_id
-       WHERE p.id = $1`,
-      [paymentId]
-    );
-    const existing = payRes.rows[0];
-    if (!existing) {
-      res.status(404).json({ error: 'Payment not found' });
-      return;
-    }
-    if (req.user!.role === 'CASHIER' && existing.cashier_id !== req.user!.id) {
-      res.status(403).json({ error: 'Access denied' });
-      return;
-    }
-    if (!isPaystackConfigured()) {
-      res.status(400).json({ error: 'Paystack is not configured' });
-      return;
-    }
-    if (existing.status === 'REFUNDED' || existing.sale_status === 'REFUNDED') {
-      res.status(400).json({ error: 'Cannot check Paystack status for a refunded sale' });
-      return;
-    }
-    if (existing.status === 'PAID') {
-      res.json({ status: 'PAID', saleCompleted: true });
-      return;
-    }
-
-    const ref = existing.checkout_request_id || existing.transaction_reference;
-    if (!ref) {
-      res.status(400).json({ error: 'Payment has no Paystack reference' });
-      return;
-    }
-
-    const verification = await verifyPaystackTransaction(ref);
-    if (verification.status !== 'success') {
-      const checkedStatus = verification.status === 'failed' ? 'FAILED' : 'PENDING';
-      await recordAudit({
-        actorId: req.user!.id,
-        action: 'PAYSTACK_STATUS_CHECKED',
-        entityType: 'payment',
-        entityId: paymentId,
-        details: { outcome: checkedStatus, reference: ref },
-        terminalId: req.terminalId,
-      });
-      res.json({
-        status: checkedStatus,
-        gatewayResponse: verification.gatewayResponse || verification.status,
-      });
-      return;
-    }
-
-    if (
-      verification.currency.toUpperCase() !== 'KES' ||
-      Math.abs(verification.amountKes - Number(existing.amount)) > 0.01
-    ) {
-      await recordAudit({
-        actorId: req.user!.id,
-        action: 'PAYSTACK_STATUS_CHECKED',
-        entityType: 'payment',
-        entityId: paymentId,
-        details: { outcome: 'AMOUNT_CURRENCY_MISMATCH', reference: ref },
-        terminalId: req.terminalId,
-      });
-      res.status(400).json({ error: 'Paystack verified amount/currency mismatch' });
-      return;
-    }
-
-    const outcome = await getDb().transaction(async (tx) => {
-      const lockedRes = await tx.query('SELECT id, sale_id, status FROM payments WHERE id = $1 FOR UPDATE', [
-        paymentId,
-      ]);
-      const locked = lockedRes.rows[0];
-      if (!locked) return { status: 404, saleCompleted: false };
-      if (locked.status === 'PAID') return { status: 200, saleCompleted: true };
-
-      await tx.query(
-        `UPDATE payments SET
-          status = 'PAID',
-          verification_status = 'CONFIRMED',
-          mpesa_receipt_number = $1,
-          transaction_reference = $1,
-          result_code = 0,
-          result_desc = $2,
-          verified_by = $3,
-          verified_at = NOW(),
-          provider_payload = $4::jsonb
-         WHERE id = $5`,
-        [
-          verification.reference,
-          verification.gatewayResponse || 'Paystack M-Pesa verified',
-          req.user!.id,
-          JSON.stringify(verification.raw || {}),
-          paymentId,
-        ]
-      );
-
-      const saleCompleted = await settleSaleIfFullyPaid(
-        locked.sale_id,
-        req.user!.id,
-        req.terminalId ?? null,
-        tx
-      );
-      await recordAudit(
-        {
-          actorId: req.user!.id,
-          action: 'PAYSTACK_STATUS_CHECKED',
-          entityType: 'payment',
-          entityId: paymentId,
-          details: { outcome: 'PAID', reference: verification.reference, saleCompleted },
-          terminalId: req.terminalId,
-        },
-        tx
-      );
-      return { status: 200, saleCompleted };
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'AUTOMATED_PAYMENT_CHECK_REJECTED',
+      entityType: 'payment',
+      entityId: paymentId,
+      details: { endpoint: 'check-paystack', policy: 'MANUAL_ONLY' },
+      terminalId: req.terminalId,
     });
-
-    res.json({ status: 'PAID', saleCompleted: outcome.saleCompleted });
+    res.status(410).json({
+      error: 'Automated Paystack payment verification is disabled. Confirm M-Pesa payments manually.',
+    });
   } catch (err) {
     next(err);
   }
 });
 
-const initiateStkSchema = z.object({
-  mpesaPhone: z.string().trim().min(9).max(24),
-  confirmCustomerPresent: z.boolean().refine((v) => v === true, {
-    message: 'Fresh confirmation that the customer is present is required before sending STK Push',
-  }),
-  forceRetry: z.boolean().optional(),
-});
-
-// Initiate or retry STK Push on a pending M-Pesa payment portion (e.g. recorded offline or split bill)
+// Automated M-Pesa STK Push initiation/retry is disabled under the manual-only M-Pesa policy
 paymentsRouter.post('/:id/initiate-stk', async (req, res, next) => {
   try {
-    const parsed = initiateStkSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Valid M-Pesa phone and fresh confirmation required',
-      });
-      return;
-    }
-
     const paymentId = parseUuid(req.params.id);
-    if (!paymentId) {
-      res.status(400).json({ error: 'Invalid payment ID' });
-      return;
-    }
-    const normalizedPhone = normalizeKenyanPhone(parsed.data.mpesaPhone);
-
-    const prep = await getDb().transaction(async (tx) => {
-      const payRes = await tx.query(
-        `SELECT p.*, s.receipt_number, s.cashier_id, s.status AS sale_status
-         FROM payments p
-         JOIN sales s ON s.id = p.sale_id
-         WHERE p.id = $1 FOR UPDATE OF p`,
-        [paymentId]
-      );
-      const pay = payRes.rows[0];
-      if (!pay) return { status: 404, error: 'Payment not found' };
-      if (req.user!.role === 'CASHIER' && pay.cashier_id !== req.user!.id) {
-        return { status: 403, error: 'Access denied' };
-      }
-      if (!isPaystackConfigured() && !isDarajaConfigured()) {
-        return { status: 400, error: 'No online M-Pesa STK Push provider is configured on the server' };
-      }
-      if (pay.status === 'REFUNDED' || pay.sale_status === 'REFUNDED') {
-        return { status: 400, error: 'Cannot initiate STK Push on a refunded sale' };
-      }
-      if (pay.method !== 'MPESA') return { status: 400, error: 'Only M-Pesa payments support STK Push' };
-      if (pay.status === 'PAID' || pay.verification_status === 'CONFIRMED') {
-        return { status: 400, error: 'Payment is already confirmed as PAID' };
-      }
-      if (pay.checkout_request_id && pay.status === 'PENDING' && !parsed.data.forceRetry) {
-        return {
-          status: 409,
-          error: 'An STK Push request is already pending for this payment portion. Confirm retry to resend.',
-        };
-      }
-      return { status: 200, pay };
-    });
-
-    if (prep.status !== 200 || !prep.pay) {
-      res.status(prep.status).json({ error: prep.error });
-      return;
-    }
-
-    const pay = prep.pay;
-    const reference = `${pay.receipt_number}-${String(pay.id).slice(0, 8)}-${Date.now().toString(36).slice(-4)}`;
-    const stkRes = isPaystackConfigured()
-      ? await initiatePaystackMpesaStkPush({
-          phoneNumber: normalizedPhone,
-          amount: Number(pay.amount),
-          reference,
-        })
-      : await initiateDarajaStkPush({
-          phoneNumber: normalizedPhone,
-          amount: Number(pay.amount),
-          accountReference: pay.account_reference || pay.receipt_number,
-          transactionDesc: 'IceCreamKilifi',
-        });
-
-    const nextStatus = stkRes.status === 'FAILED' ? 'FAILED' : 'PENDING';
-    const merchantReqId = 'merchantRequestId' in stkRes ? stkRes.merchantRequestId ?? null : null;
-
-    const updated = await getDb().query(
-      `UPDATE payments SET
-        status = $1,
-        mpesa_mode = 'PAYBILL_STK',
-        payer_phone = $2,
-        checkout_request_id = COALESCE($3, checkout_request_id),
-        merchant_request_id = COALESCE($4, merchant_request_id),
-        transaction_reference = COALESCE($3, transaction_reference),
-        result_desc = $5,
-        provider_payload = $6::jsonb
-       WHERE id = $7
-       RETURNING *`,
-      [
-        nextStatus,
-        normalizedPhone,
-        stkRes.checkoutRequestId ?? null,
-        merchantReqId,
-        stkRes.error || stkRes.customerMessage || 'STK Push initiated',
-        JSON.stringify(stkRes),
-        paymentId,
-      ]
-    );
-
     await recordAudit({
       actorId: req.user!.id,
-      action: 'MPESA_STK_INITIATED',
+      action: 'AUTOMATED_PAYMENT_INITIATION_REJECTED',
       entityType: 'payment',
       entityId: paymentId,
-      details: {
-        provider: isPaystackConfigured() ? 'paystack' : 'daraja',
-        phone: normalizedPhone,
-        forceRetry: Boolean(parsed.data.forceRetry),
-        status: nextStatus,
-      },
+      details: { endpoint: 'initiate-stk', policy: 'MANUAL_ONLY' },
       terminalId: req.terminalId,
     });
-
-    res.json({
-      payment: { ...updated.rows[0], amount: Number(updated.rows[0].amount) },
-      stkResult: stkRes,
+    res.status(410).json({
+      error: 'M-Pesa STK Push is disabled. All M-Pesa payments must be confirmed manually.',
     });
   } catch (err) {
     next(err);

@@ -162,7 +162,7 @@ export function ShiftsPage() {
                 </div>
               </div>
               <div className="rounded-xl bg-kilifi-cream-warm p-3">
-                <div className="text-kilifi-chocolate-soft">M-Pesa / Card</div>
+                <div className="text-kilifi-chocolate-soft">M-Pesa / Other</div>
                 <div className="font-bold text-sm">
                   KSh {currentShift.other_payments_total.toLocaleString()}
                 </div>

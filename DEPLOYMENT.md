@@ -27,14 +27,16 @@ Create a managed PostgreSQL 15+ database and copy its `DATABASE_URL` connection 
 
 On startup, `server/dist/index.js` automatically runs SQL migrations (`001_initial_schema.sql`) and seeds the official Ice Cream Shop Kilifi menu idempotently.
 
-### 3. Configuring Live Payments (When Ready)
-Electronic payments remain `PENDING` until verified. To enable live Safaricom Daraja M-Pesa STK Push:
-- `DARAJA_ENV=production` (or `sandbox` for testing)
-- `DARAJA_CONSUMER_KEY=<key>`
-- `DARAJA_CONSUMER_SECRET=<secret>`
-- `DARAJA_SHORTCODE=<till-or-paybill>`
-- `DARAJA_PASSKEY=<passkey>`
-- `DARAJA_CALLBACK_URL=https://<your-temp-url>/api/payments/webhooks/daraja`
+### 3. Manual-Only M-Pesa Payment Policy
+The POS enforces a **manual-only M-Pesa policy**:
+- Supported payment methods: `CASH`, `PAYBILL_MANUAL` (Manual Paybill M-Pesa), `SEND_MONEY` (Manual Send Money), `IN_HOUSE` (`UNPAID`, `PARTIALLY_PAID`, `PAID`), and split payments.
+- Automated STK Push (`PAYBILL_STK`, Daraja STK Push, Paystack STK Push) and automated webhook settlement are disabled.
+- M-Pesa payments remain `PENDING` until an authorized Admin/Manager manually verifies the transaction reference in **Transactions** (or allocates a queued C2B confirmation from `unmatched_mpesa_payments`).
+- Optional display/C2B queue variables:
+  - `DARAJA_PAYBILL_NUMBER=<paybill-number>`
+  - `DARAJA_SEND_MONEY_PHONE=<send-money-phone>`
+  - `DARAJA_SEND_MONEY_NAME=<recipient-name>`
+  - `DARAJA_WEBHOOK_TOKEN=<secret-token-for-c2b-queue-endpoint>`
 
 ---
 

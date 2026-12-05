@@ -122,20 +122,26 @@ describe('Phase 2 Full-System Security & Reliability Hardening', () => {
     const saleId = saleRes.body.sale.id;
     const paymentId = saleRes.body.payments[0].id;
 
-    // Cashier 2 cannot initiate STK or check Paystack on Cashier 1's payment
-    const stkIdor = await request(app)
+    // Cashier 2 cannot verify Cashier 1's payment (403); STK & Paystack endpoints return 410 (disabled)
+    const verifyIdor = await request(app)
+      .post(`/api/payments/${paymentId}/verify`)
+      .set('Authorization', `Bearer ${cashier2Token}`)
+      .send({ transactionReference: 'IDORREF001', receivedAmount: 50 });
+    expect(verifyIdor.status).toBe(403);
+
+    const stkDisabled = await request(app)
       .post(`/api/payments/${paymentId}/initiate-stk`)
       .set('Authorization', `Bearer ${cashier2Token}`)
       .send({ mpesaPhone: '0712345678', confirmCustomerPresent: true });
-    expect(stkIdor.status).toBe(403);
+    expect(stkDisabled.status).toBe(410);
 
     const prevPaystack = process.env.PAYSTACK_SECRET_KEY;
     process.env.PAYSTACK_SECRET_KEY = 'sk_test_dummy_for_idor_check';
     try {
-      const paystackIdor = await request(app)
+      const paystackDisabled = await request(app)
         .post(`/api/payments/${paymentId}/check-paystack`)
         .set('Authorization', `Bearer ${cashier2Token}`);
-      expect(paystackIdor.status).toBe(403);
+      expect(paystackDisabled.status).toBe(410);
     } finally {
       if (prevPaystack === undefined) delete process.env.PAYSTACK_SECRET_KEY;
       else process.env.PAYSTACK_SECRET_KEY = prevPaystack;

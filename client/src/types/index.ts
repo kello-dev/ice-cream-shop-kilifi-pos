@@ -112,7 +112,7 @@ export interface PendingOfflinePaymentLeg {
   amountTendered?: number;
   transactionReference?: string;
   mpesaPhone?: string;
-  mpesaMode?: 'PAYBILL_STK' | 'PAYBILL_MANUAL' | 'SEND_MONEY';
+  mpesaMode?: 'PAYBILL_MANUAL' | 'SEND_MONEY';
   inHousePerson?: string;
   inHouseStatus?: 'PAID' | 'UNPAID';
   inHousePaidMethod?: 'CASH' | 'MPESA';
@@ -234,7 +234,7 @@ export interface ReceiptData {
   taxRate: number;
   taxAmount: number;
   totalAmount: number;
-  paymentMethod: 'CASH' | 'MPESA' | 'CARD' | 'IN_HOUSE' | string;
+  paymentMethod: 'CASH' | 'MPESA' | 'IN_HOUSE' | string;
   paymentStatus: 'PAID' | 'PENDING' | 'FAILED' | 'CANCELLED' | 'TIMED_OUT' | 'REFUNDED';
   inHousePerson?: string | null;
   payments?: Array<{

@@ -186,7 +186,7 @@ describe('Offline-First Sync, Split Bills, M-Pesa Offline Resume & Purchase Expo
             terminalId: 'OFFLINE-TERM-1',
             items: [{ productId: product.id, flavourId: flavour.id, quantity: 1 }],
             paymentMethod: 'MPESA',
-            mpesaMode: 'PAYBILL_STK',
+            mpesaMode: 'PAYBILL_MANUAL',
             mpesaPhone: '0712345678',
             soldAt: new Date().toISOString(),
           },
@@ -217,7 +217,7 @@ describe('Offline-First Sync, Split Bills, M-Pesa Offline Resume & Purchase Expo
             terminalId: 'OFFLINE-TERM-1',
             items: [{ productId: product.id, flavourId: flavour.id, quantity: 1 }],
             paymentMethod: 'MPESA',
-            mpesaMode: 'PAYBILL_STK',
+            mpesaMode: 'PAYBILL_MANUAL',
             mpesaPhone: '0712345678',
             soldAt: new Date().toISOString(),
           },
@@ -225,12 +225,12 @@ describe('Offline-First Sync, Split Bills, M-Pesa Offline Resume & Purchase Expo
       });
     expect(replay.body.results[0].status).toBe('DEDUPLICATED');
 
-    // Resuming STK Push without confirmCustomerPresent=true must fail
-    const noConfirm = await request(app)
+    // Automated STK Push endpoint is disabled (410) under manual-only M-Pesa policy
+    const stkDisabled = await request(app)
       .post(`/api/payments/${mpesaPay.id}/initiate-stk`)
       .set('Authorization', `Bearer ${cashierToken}`)
-      .send({ mpesaPhone: '0712345678', confirmCustomerPresent: false });
-    expect(noConfirm.status).toBe(400);
+      .send({ mpesaPhone: '0712345678', confirmCustomerPresent: true });
+    expect(stkDisabled.status).toBe(410);
 
     // Offline In-House sync
     const ihTxId = uuidv4();

@@ -78,8 +78,8 @@ export function SyncCentreModal({ onClose }: { onClose: () => void }) {
             stock purchases, daily expenditures (saved unapproved), cached reports, and Excel (.xlsx) exports.
           </div>
           <div>
-            <strong>Requires Internet:</strong> Sending live M-Pesa STK Push prompts, verifying M-Pesa callbacks,
-            Admin expenditure approvals, user/role/password changes, and payment credential updates.
+            <strong>Requires Internet:</strong> Syncing queued records, reviewing incoming M-Pesa C2B confirmations,
+            verifying M-Pesa receipts, Admin expenditure approvals, user/role/password changes, and payment settings updates.
           </div>
         </div>
 
