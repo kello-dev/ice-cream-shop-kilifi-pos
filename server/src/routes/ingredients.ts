@@ -363,7 +363,12 @@ ingredientsRouter.post('/:id/adjust', async (req, res, next) => {
 
 ingredientsRouter.get('/movements', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
-    const ingredientId = typeof req.query.ingredientId === 'string' ? req.query.ingredientId : null;
+    const rawIngredientId = typeof req.query.ingredientId === 'string' && req.query.ingredientId ? req.query.ingredientId : null;
+    const ingredientId = rawIngredientId ? parseUuid(rawIngredientId) : null;
+    if (rawIngredientId && !ingredientId) {
+      res.status(400).json({ error: 'Invalid ingredientId' });
+      return;
+    }
     const params: any[] = [];
     const where = ingredientId ? (params.push(ingredientId), 'WHERE m.ingredient_id = $1') : '';
     const result = await getDb().query(

@@ -110,32 +110,45 @@ shiftsRouter.post('/open', async (req, res, next) => {
       return;
     }
 
-    const existing = await getDb().query(
-      `SELECT id FROM shifts WHERE cashier_id = $1 AND status = 'OPEN'`,
-      [req.user!.id]
-    );
-    if (existing.rows[0]) {
-      res.status(409).json({ error: 'You already have an open shift' });
+    const outcome = await getDb().transaction(async (tx) => {
+      await tx.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [req.user!.id]);
+
+      const existing = await tx.query(
+        `SELECT id FROM shifts WHERE cashier_id = $1 AND status = 'OPEN'`,
+        [req.user!.id]
+      );
+      if (existing.rows[0]) {
+        return { status: 409 as const, error: 'You already have an open shift' };
+      }
+
+      const inserted = await tx.query(
+        `INSERT INTO shifts (cashier_id, terminal_id, status, opening_float)
+         VALUES ($1, $2, 'OPEN', $3) RETURNING *`,
+        [req.user!.id, parsed.data.terminalId, parsed.data.openingFloat]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_OPENED',
+          entityType: 'shift',
+          entityId: inserted.rows[0].id,
+          details: { opening_float: parsed.data.openingFloat },
+          terminalId: parsed.data.terminalId,
+        },
+        tx
+      );
+
+      return { status: 201 as const, shift: inserted.rows[0] };
+    });
+
+    if (outcome.status !== 201) {
+      res.status(outcome.status).json({ error: outcome.error });
       return;
     }
 
-    const inserted = await getDb().query(
-      `INSERT INTO shifts (cashier_id, terminal_id, status, opening_float)
-       VALUES ($1, $2, 'OPEN', $3) RETURNING *`,
-      [req.user!.id, parsed.data.terminalId, parsed.data.openingFloat]
-    );
-
-    await recordAudit({
-      actorId: req.user!.id,
-      action: 'SHIFT_OPENED',
-      entityType: 'shift',
-      entityId: inserted.rows[0].id,
-      details: { opening_float: parsed.data.openingFloat },
-      terminalId: parsed.data.terminalId,
-    });
-
     res.status(201).json({
-      shift: { ...inserted.rows[0], opening_float: Number(inserted.rows[0].opening_float) },
+      shift: { ...outcome.shift, opening_float: Number(outcome.shift.opening_float) },
     });
   } catch (err) {
     next(err);

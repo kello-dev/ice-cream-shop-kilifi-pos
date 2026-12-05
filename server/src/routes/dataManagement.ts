@@ -42,7 +42,7 @@ function getBackupDir(): string {
   return dir;
 }
 
-async function createVerifiedBackup(category: ClearCategory, actorId: string) {
+export async function createVerifiedBackup(category: ClearCategory, actorId: string) {
   const db = getDb();
   const [
     sales,
@@ -61,24 +61,27 @@ async function createVerifiedBackup(category: ClearCategory, actorId: string) {
     openOrders,
     productStockMovements,
     productsStock,
-  ] = await Promise.all([
-    db.query('SELECT * FROM sales'),
-    db.query('SELECT * FROM sale_items'),
-    db.query('SELECT * FROM payments'),
-    db.query('SELECT * FROM sale_split_allocations'),
-    db.query('SELECT * FROM unmatched_mpesa_payments'),
-    db.query('SELECT * FROM in_house_settlements'),
-    db.query('SELECT * FROM product_purchases'),
-    db.query('SELECT * FROM purchase_orders'),
-    db.query('SELECT * FROM purchase_order_items'),
-    db.query('SELECT * FROM goods_receipts'),
-    db.query('SELECT * FROM daily_expenditures'),
-    db.query('SELECT * FROM shifts'),
-    db.query('SELECT * FROM shift_cash_movements'),
-    db.query('SELECT * FROM open_orders'),
-    db.query('SELECT * FROM product_stock_movements'),
-    db.query('SELECT id, name, stock_units, purchase_unit, consumption_unit, scoops_per_packet FROM products'),
-  ]);
+  ] = await db.transaction(async (tx) => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    return Promise.all([
+      tx.query('SELECT * FROM sales'),
+      tx.query('SELECT * FROM sale_items'),
+      tx.query('SELECT * FROM payments'),
+      tx.query('SELECT * FROM sale_split_allocations'),
+      tx.query('SELECT * FROM unmatched_mpesa_payments'),
+      tx.query('SELECT * FROM in_house_settlements'),
+      tx.query('SELECT * FROM product_purchases'),
+      tx.query('SELECT * FROM purchase_orders'),
+      tx.query('SELECT * FROM purchase_order_items'),
+      tx.query('SELECT * FROM goods_receipts'),
+      tx.query('SELECT * FROM daily_expenditures'),
+      tx.query('SELECT * FROM shifts'),
+      tx.query('SELECT * FROM shift_cash_movements'),
+      tx.query('SELECT * FROM open_orders'),
+      tx.query('SELECT * FROM product_stock_movements'),
+      tx.query('SELECT id, name, stock_units, purchase_unit, consumption_unit, scoops_per_packet FROM products'),
+    ]);
+  });
 
   const payload = {
     version: 1,
@@ -471,18 +474,14 @@ dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, asy
     const raw = fs.readFileSync(filePath, 'utf8');
     const actualSha256 = crypto.createHash('sha256').update(raw).digest('hex');
     const shaSidecarPath = `${filePath}.sha256`;
-    if (fs.existsSync(shaSidecarPath)) {
-      const expectedFull = fs.readFileSync(shaSidecarPath, 'utf8').trim();
-      if (expectedFull !== actualSha256) {
-        res.status(400).json({ error: 'Backup integrity check failed (SHA-256 mismatch)' });
-        return;
-      }
-    } else {
-      const match = filename.match(/-([0-9a-f]{8})\.json$/i);
-      if (!match || match[1].toLowerCase() !== actualSha256.slice(0, 8)) {
-        res.status(400).json({ error: 'Backup integrity check failed (missing/invalid checksum)' });
-        return;
-      }
+    if (!fs.existsSync(shaSidecarPath)) {
+      res.status(400).json({ error: 'Backup integrity check failed (missing SHA-256 sidecar)' });
+      return;
+    }
+    const expectedFull = fs.readFileSync(shaSidecarPath, 'utf8').trim();
+    if (expectedFull !== actualSha256) {
+      res.status(400).json({ error: 'Backup integrity check failed (SHA-256 mismatch)' });
+      return;
     }
 
     const parsed = JSON.parse(raw);

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import { parseDateQueryParam } from '../utils/validation.js';
 
 export const expendituresRouter = Router();
 
@@ -26,8 +27,14 @@ expendituresRouter.get('/', async (req, res, next) => {
     const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
     const categoryParam = typeof req.query.category === 'string' ? req.query.category.trim() : '';
     const purchasedByParam = typeof req.query.purchasedBy === 'string' ? req.query.purchasedBy.trim() : '';
-    const fromParam = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const toParam = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const fromParam = fromCheck.value;
+    const toParam = toCheck.value;
 
     const conditions: string[] = [];
     const params: any[] = [];

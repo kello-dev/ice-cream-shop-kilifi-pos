@@ -13,8 +13,16 @@ import {
 import { hashPassword, verifyPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
 import { DISCOUNT_AUTH_TTL_SECONDS, signDiscountAuthToken } from '../utils/discountAuth.js';
+import { escapeHtml } from '../utils/validation.js';
 
 export const authRouter = Router();
+
+const authIpRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 30,
+  keyGenerator: (req) => `ip:${req.ip || req.socket.remoteAddress || 'unknown'}`,
+  message: 'Too many authentication attempts from this network. Please wait 15 minutes and try again.',
+});
 
 const authRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
@@ -34,7 +42,7 @@ const loginSchema = z.object({
   terminalName: z.string().trim().max(100).optional(),
 });
 
-authRouter.post('/login', authRateLimiter, async (req, res, next) => {
+authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, next) => {
   try {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -285,6 +293,13 @@ authRouter.post('/authorize-discount', requireAuth, authRateLimiter, async (req,
   }
 });
 
+const emailActionIpRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 15,
+  keyGenerator: (req) => `email-ip:${req.ip || req.socket.remoteAddress || 'unknown'}`,
+  message: 'Too many email verification or recovery requests from this network. Please wait 15 minutes and try again.',
+});
+
 const emailActionRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   maxAttempts: 5,
@@ -300,7 +315,7 @@ const tokenVerifySchema = z.object({
   token: z.string().trim().min(16).max(256),
 });
 
-authRouter.post('/verify-email', authRateLimiter, async (req, res, next) => {
+authRouter.post('/verify-email', authIpRateLimiter, async (req, res, next) => {
   try {
     const parsed = tokenVerifySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -435,7 +450,7 @@ authRouter.post('/register-email', requireAuth, requireRole('ADMIN'), emailActio
       to: normalizedEmail,
       subject: 'Verify your Owner Email - Ice Cream Shop Kilifi POS',
       text: `Hello ${req.user!.full_name},\n\nConfirm this email address for your Ice Cream Shop Kilifi POS Administrator account (valid for 24 hours):\n${verifyUrl}\n`,
-      html: `<p>Hello ${req.user!.full_name},</p><p>Confirm this email address for your Ice Cream Shop Kilifi POS Administrator account (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+      html: `<p>Hello ${escapeHtml(req.user!.full_name)},</p><p>Confirm this email address for your Ice Cream Shop Kilifi POS Administrator account (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
       meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
     });
 
@@ -450,7 +465,7 @@ authRouter.post('/register-email', requireAuth, requireRole('ADMIN'), emailActio
   }
 });
 
-authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res, next) => {
+authRouter.post('/resend-verification', emailActionIpRateLimiter, emailActionRateLimiter, async (req, res, next) => {
   try {
     const parsed = emailOnlySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -496,7 +511,7 @@ authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res,
         to: user.email,
         subject: 'Verify your Ice Cream Shop Kilifi POS email',
         text: `Hello ${user.full_name},\n\nVerify your POS account email (valid for 24 hours):\n${verifyUrl}\n`,
-        html: `<p>Hello ${user.full_name},</p><p>Verify your POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+        html: `<p>Hello ${escapeHtml(user.full_name)},</p><p>Verify your POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
         meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
       });
 
@@ -517,7 +532,7 @@ authRouter.post('/resend-verification', emailActionRateLimiter, async (req, res,
   }
 });
 
-authRouter.post('/forgot-password', emailActionRateLimiter, async (req, res, next) => {
+authRouter.post('/forgot-password', emailActionIpRateLimiter, emailActionRateLimiter, async (req, res, next) => {
   try {
     const parsed = emailOnlySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -563,7 +578,7 @@ authRouter.post('/forgot-password', emailActionRateLimiter, async (req, res, nex
         to: user.email,
         subject: 'Password Recovery - Ice Cream Shop Kilifi POS',
         text: `Hello ${user.full_name},\n\nReset your POS password using this link (valid for 30 minutes):\n${resetUrl}\n`,
-        html: `<p>Hello ${user.full_name},</p><p>Reset your POS password (valid for 30 minutes): <a href="${resetUrl}">Reset Password</a></p>`,
+        html: `<p>Hello ${escapeHtml(user.full_name)},</p><p>Reset your POS password (valid for 30 minutes): <a href="${resetUrl}">Reset Password</a></p>`,
         meta: { purpose: 'PASSWORD_RESET', rawToken },
       });
 
@@ -589,7 +604,7 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
-authRouter.post('/reset-password', authRateLimiter, async (req, res, next) => {
+authRouter.post('/reset-password', authIpRateLimiter, async (req, res, next) => {
   try {
     const parsed = resetPasswordSchema.safeParse(req.body);
     if (!parsed.success) {

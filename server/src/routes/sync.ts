@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
 import { AuthenticatedUser, requireAuth } from '../middleware/auth.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import { processSale, ServiceError } from '../services/salesService.js';
 import { recordAudit } from '../utils/audit.js';
 import { round4, round6 } from '../utils/units.js';
@@ -11,6 +12,13 @@ import { round4, round6 } from '../utils/units.js';
 export const syncRouter = Router();
 
 syncRouter.use(requireAuth);
+
+const syncRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxAttempts: 60,
+  keyGenerator: (req) => `sync:${req.user?.id || req.ip || 'unknown'}`,
+  message: 'Too many synchronization requests. Please wait a moment and try again.',
+});
 
 const syncItemSchema = z.object({
   productId: z.string().uuid(),
@@ -80,7 +88,7 @@ const batchSyncSchema = z.object({
   transactions: z.array(syncTxSchema).max(200),
 });
 
-syncRouter.post('/transactions', async (req, res, next) => {
+syncRouter.post('/transactions', syncRateLimiter, async (req, res, next) => {
   try {
     const parsed = batchSyncSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -210,7 +218,7 @@ const syncPurchaseSchema = z.object({
   notes: z.string().trim().max(400).optional(),
 });
 
-syncRouter.post('/purchases', async (req, res, next) => {
+syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
   try {
     const canManage =
       req.user!.role === 'ADMIN' ||
@@ -385,7 +393,7 @@ const syncExpenditureSchema = z.object({
   submittedAt: z.string().datetime().optional(),
 });
 
-syncRouter.post('/expenditures', async (req, res, next) => {
+syncRouter.post('/expenditures', syncRateLimiter, async (req, res, next) => {
   try {
     const parsed = z
       .object({ expenditures: z.array(syncExpenditureSchema).max(200) })

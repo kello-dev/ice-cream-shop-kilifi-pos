@@ -2,17 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import express from 'express';
 import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { env } from '../config/env.js';
+import { runMigrations } from '../db/migrate.js';
 import { PglitePoolAdapter } from '../db/pgliteAdapter.js';
-import { buildPgSslConfig, setDb } from '../db/pool.js';
+import { buildPgSslConfig, DbExecutor, DbPool, setDb } from '../db/pool.js';
 import { seedDatabase } from '../db/seed.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
+import { createVerifiedBackup } from '../routes/dataManagement.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
-import { escapeCsvCell } from '../utils/validation.js';
+import { escapeCsvCell, escapeHtml } from '../utils/validation.js';
 import {
   clearClientSessionStorage,
   readVerifiedCachedUser,
@@ -548,6 +552,223 @@ describe('AUD-008 to AUD-012 Hardening Regression Tests', () => {
       expect(err.message).toMatch(/Invalid PostgreSQL connection URL/);
       expect(err.message).not.toContain('secretpass');
       expect(err.message).not.toContain('secretuser');
+    }
+  });
+
+  it('HARD-SEC: enforces IP auth rate limits, email-change re-verification/revocation, shift open lock, strict backup sidecar, and 400 query validation', async () => {
+    // 1. Concurrent shift open race -> exactly one 201 and one 409
+    const shiftUserCreate = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        username: 'shift_race_cashier',
+        full_name: 'Shift Race Cashier',
+        password: 'Password123!',
+        role: 'CASHIER',
+      });
+    expect(shiftUserCreate.status).toBe(201);
+    const shiftCashierToken = (
+      await request(app)
+        .post('/api/auth/login')
+        .send({ username: 'shift_race_cashier', password: 'Password123!' })
+    ).body.token;
+
+    const [sh1, sh2] = await Promise.all([
+      request(app)
+        .post('/api/shifts/open')
+        .set('Authorization', `Bearer ${shiftCashierToken}`)
+        .send({ openingFloat: 1000, terminalId: 'T-SH1' }),
+      request(app)
+        .post('/api/shifts/open')
+        .set('Authorization', `Bearer ${shiftCashierToken}`)
+        .send({ openingFloat: 1000, terminalId: 'T-SH2' }),
+    ]);
+    expect([sh1.status, sh2.status].sort()).toEqual([201, 409]);
+
+    // 2. Admin changing a user's email resets email_verified and invalidates their existing JWT
+    const emailUserRes = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        username: 'email_reset_user',
+        full_name: 'Email Reset User',
+        password: 'Password123!',
+        role: 'CASHIER',
+      });
+    const emailUserId = emailUserRes.body.user.id;
+    await db.query('UPDATE users SET email_verified = TRUE, email_verified_at = NOW() WHERE id = $1', [emailUserId]);
+
+    const oldToken = (
+      await request(app)
+        .post('/api/auth/login')
+        .send({ username: 'email_reset_user', password: 'Password123!' })
+    ).body.token;
+
+    const patchRes = await request(app)
+      .patch(`/api/users/${emailUserId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ email: 'new-unverified@icecreamshopkilifi.co.ke' });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.user.email_verified).toBe(false);
+
+    const meAfter = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${oldToken}`);
+    expect(meAfter.status).toBe(401);
+
+    // 3. Invalid UUID / date query params return 400 (not 500)
+    expect(
+      (await request(app).get('/api/purchases/product-stock/export?supplierId=not-a-uuid').set('Authorization', `Bearer ${adminToken}`)).status
+    ).toBe(400);
+    expect(
+      (await request(app).get('/api/expenditures?from=bad-date').set('Authorization', `Bearer ${adminToken}`)).status
+    ).toBe(400);
+    expect(
+      (await request(app).get('/api/ingredients/movements?ingredientId=bad-uuid').set('Authorization', `Bearer ${adminToken}`)).status
+    ).toBe(400);
+
+    // 4. IP-only rate limiter blocks rotating-username bypass on /verify-email
+    let hit429 = false;
+    for (let i = 0; i < 32; i++) {
+      const r = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ username: `attacker_${i}`, token: 'short' });
+      if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    expect(hit429).toBe(true);
+  });
+
+  it('HARD-FIX-1: createVerifiedBackup uses REPEATABLE READ READ ONLY snapshot before SELECTs', async () => {
+    const queriesInTx: string[] = [];
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(async (fn) => {
+      return origTx(async (tx) => {
+        const wrappedTx: DbExecutor = {
+          query: async (text, params) => {
+            queriesInTx.push(text.trim());
+            return tx.query(text, params);
+          },
+          exec: tx.exec ? (sql) => tx.exec!(sql) : undefined,
+        };
+        return fn(wrappedTx);
+      });
+    });
+
+    try {
+      const backup = await createVerifiedBackup('ALL', 'test-admin');
+      expect(backup.filename).toMatch(/^backup-all-.*\.json$/);
+      expect(queriesInTx[0]).toBe('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      expect(queriesInTx.slice(1).some((q) => q.startsWith('SELECT '))).toBe(true);
+    } finally {
+      txSpy.mockRestore();
+    }
+  });
+
+  it('HARD-FIX-2: rate limiter never evicts an active blocked bucket under >maxBuckets distinct keys', async () => {
+    const testApp = express();
+    testApp.use(
+      createRateLimiter({
+        windowMs: 60_000,
+        maxAttempts: 2,
+        maxBuckets: 3,
+        keyGenerator: (req) => String(req.headers['x-test-key'] || 'default'),
+      })
+    );
+    testApp.get('/ping', (_req, res) => res.json({ ok: true }));
+
+    // Block 'attacker-ip' (2 allowed + 3rd blocked)
+    expect((await request(testApp).get('/ping').set('x-test-key', 'attacker-ip')).status).toBe(200);
+    expect((await request(testApp).get('/ping').set('x-test-key', 'attacker-ip')).status).toBe(200);
+    expect((await request(testApp).get('/ping').set('x-test-key', 'attacker-ip')).status).toBe(429);
+
+    // Flood with > maxBuckets distinct keys
+    for (let i = 0; i < 6; i++) {
+      await request(testApp).get('/ping').set('x-test-key', `noise-${i}`);
+    }
+
+    // Active blocked bucket must still be blocked
+    expect((await request(testApp).get('/ping').set('x-test-key', 'attacker-ip')).status).toBe(429);
+  });
+
+  it('HARD-FIX-3: runMigrations acquires transaction-scoped advisory lock on same session and rolls back on failure', async () => {
+    const txStatements: string[] = [];
+    let rolledBack = false;
+    const mockDb: DbPool = {
+      query: async () => {
+        throw new Error('Top-level pool.query must not be used for advisory lock');
+      },
+      exec: async () => {},
+      close: async () => {},
+      transaction: async (fn) => {
+        const tx: DbExecutor = {
+          query: async (sql) => {
+            txStatements.push(sql.trim());
+            if (sql.includes('SELECT filename FROM schema_migrations')) {
+              return { rows: [], rowCount: 0 };
+            }
+            return { rows: [], rowCount: 0 };
+          },
+          exec: async (sql) => {
+            txStatements.push(sql.slice(0, 40));
+            throw new Error('Simulated migration SQL failure');
+          },
+        };
+        try {
+          return await fn(tx);
+        } catch (err) {
+          rolledBack = true;
+          throw err;
+        }
+      },
+    };
+
+    await expect(runMigrations(mockDb)).rejects.toThrow('Simulated migration SQL failure');
+    expect(txStatements[0]).toContain('pg_advisory_xact_lock');
+    expect(rolledBack).toBe(true);
+  });
+
+  it('HARD-FIX-5: escapes malicious HTML in escapeHtml and transactional email HTML templates', async () => {
+    expect(escapeHtml('<script>alert("xss")</script> & \'test\'')).toBe(
+      '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &#39;test&#39;'
+    );
+
+    const origProvider = env.email.provider;
+    const origResendKey = env.email.resendApiKey;
+    const origFetch = globalThis.fetch;
+    let capturedHtml = '';
+
+    env.email.provider = 'resend';
+    env.email.resendApiKey = 're_test_mock_key';
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === 'https://api.resend.com/emails') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        capturedHtml = String(body.html || '');
+        return new Response(JSON.stringify({ id: 'email_mock_1' }), { status: 200 });
+      }
+      return origFetch(url, init);
+    }) as typeof fetch;
+
+    try {
+      const createRes = await request(app)
+        .post('/api/users')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          username: 'xss_email_user',
+          full_name: '<script>alert(1)</script>',
+          email: 'xss-email-test@icecreamshopkilifi.co.ke',
+          password: 'Password123!',
+          role: 'CASHIER',
+        });
+      expect(createRes.status).toBe(201);
+      expect(capturedHtml).not.toContain('<script>');
+      expect(capturedHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    } finally {
+      env.email.provider = origProvider;
+      env.email.resendApiKey = origResendKey;
+      globalThis.fetch = origFetch;
     }
   });
 });

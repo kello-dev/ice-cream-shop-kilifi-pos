@@ -5,6 +5,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordIngredientMovement } from '../services/inventoryService.js';
 import { round4, round6 } from '../utils/units.js';
 import { recordAudit } from '../utils/audit.js';
+import { parseDateQueryParam, parseUuid } from '../utils/validation.js';
 
 export const purchasesRouter = Router();
 
@@ -398,12 +399,26 @@ purchasesRouter.get('/product-stock', async (_req, res, next) => {
 // Full filtered export dataset + audit/edit history for genuine XLSX generation
 purchasesRouter.get('/product-stock/export', async (req, res, next) => {
   try {
-    const fromParam = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const toParam = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
-    const supplierId =
-      typeof req.query.supplierId === 'string' && req.query.supplierId ? req.query.supplierId : null;
-    const productId =
-      typeof req.query.productId === 'string' && req.query.productId ? req.query.productId : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    const fromParam = fromCheck.value;
+    const toParam = toCheck.value;
+    const rawSupplierId = typeof req.query.supplierId === 'string' && req.query.supplierId ? req.query.supplierId : null;
+    const supplierId = rawSupplierId ? parseUuid(rawSupplierId) : null;
+    if (rawSupplierId && !supplierId) {
+      res.status(400).json({ error: 'Invalid supplierId' });
+      return;
+    }
+    const rawProductId = typeof req.query.productId === 'string' && req.query.productId ? req.query.productId : null;
+    const productId = rawProductId ? parseUuid(rawProductId) : null;
+    if (rawProductId && !productId) {
+      res.status(400).json({ error: 'Invalid productId' });
+      return;
+    }
 
     const conditions: string[] = [`COALESCE(pp.status, 'ACTIVE') = 'ACTIVE'`];
     const params: any[] = [];

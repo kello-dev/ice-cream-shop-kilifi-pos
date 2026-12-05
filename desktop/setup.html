@@ -37,7 +37,13 @@
           err.style.display = 'block';
           return;
         }
-        await window.kilifiDesktop.saveServerUrl(val);
+        err.style.display = 'none';
+        try {
+          await window.kilifiDesktop.saveServerUrl(val);
+        } catch (e) {
+          err.textContent = (e && e.message) ? e.message : 'Unable to save server URL. Use https:// (or http://localhost).';
+          err.style.display = 'block';
+        }
       });
     })();
   </script>

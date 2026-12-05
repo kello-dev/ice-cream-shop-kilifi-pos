@@ -6,6 +6,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { generateSecureEmailToken, sendTransactionalEmail } from '../services/emailService.js';
 import { hashPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
+import { escapeHtml } from '../utils/validation.js';
 
 export const usersRouter = Router();
 
@@ -105,7 +106,7 @@ usersRouter.post('/', requireRole('ADMIN'), async (req, res, next) => {
         to: created.email,
         subject: 'Verify your Ice Cream Shop Kilifi POS email',
         text: `Hello ${created.full_name},\n\nVerify your POS account email by opening this link (valid for 24 hours):\n${verifyUrl}\n`,
-        html: `<p>Hello ${created.full_name},</p><p>Verify your Ice Cream Shop Kilifi POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
+        html: `<p>Hello ${escapeHtml(created.full_name)},</p><p>Verify your Ice Cream Shop Kilifi POS account email (valid for 24 hours): <a href="${verifyUrl}">Verify Email</a></p>`,
         meta: { purpose: 'EMAIL_VERIFICATION', rawToken },
       });
       verificationEmailSent = delivery.delivered;
@@ -213,8 +214,14 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         ? false
         : (data.can_manage_shifts ?? existing.can_manage_shifts);
 
+    const nextEmail = data.email === undefined ? existing.email : data.email || null;
+    const emailChanged = (nextEmail || null) !== (existing.email || null);
+    const nextEmailVerified = emailChanged ? false : Boolean(existing.email_verified);
+    const nextEmailVerifiedAt = emailChanged ? null : (existing.email_verified_at ?? null);
+
     const shouldBumpTokenVersion =
       passwordChanged ||
+      emailChanged ||
       nextRole !== existing.role ||
       Boolean(canAuthorizeDiscounts) !== Boolean(existing.can_authorize_discounts) ||
       nextIsActive !== Boolean(existing.is_active);
@@ -223,6 +230,8 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
       `UPDATE users SET
         full_name = $1,
         email = $2,
+        email_verified = $14,
+        email_verified_at = $15,
         password_hash = $3,
         token_version = CASE WHEN $13::boolean THEN COALESCE(token_version, 1) + 1 ELSE COALESCE(token_version, 1) END,
         role = $4,
@@ -240,7 +249,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
                  can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, updated_at`,
       [
         data.full_name ?? existing.full_name,
-        data.email === undefined ? existing.email : data.email || null,
+        nextEmail,
         nextPasswordHash,
         nextRole,
         data.is_active ?? existing.is_active,
@@ -252,6 +261,8 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         canManageShifts,
         targetId,
         shouldBumpTokenVersion,
+        nextEmailVerified,
+        nextEmailVerifiedAt,
       ]
     );
 
@@ -269,7 +280,7 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
         to: updatedRes.rows[0].email,
         subject: 'Password Changed - Ice Cream Shop Kilifi POS',
         text: `Hello ${updatedRes.rows[0].full_name},\n\nAn administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.\n`,
-        html: `<p>Hello ${updatedRes.rows[0].full_name},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
+        html: `<p>Hello ${escapeHtml(updatedRes.rows[0].full_name)},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
       }).catch(() => {});
     }
 
@@ -340,7 +351,7 @@ usersRouter.post('/:id/change-password', requireRole('ADMIN'), async (req, res, 
         to: target.email,
         subject: 'Password Changed - Ice Cream Shop Kilifi POS',
         text: `Hello ${target.full_name},\n\nAn administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.\n`,
-        html: `<p>Hello ${target.full_name},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
+        html: `<p>Hello ${escapeHtml(target.full_name)},</p><p>An administrator changed your Ice Cream Shop Kilifi POS password. Any active sessions have been signed out.</p>`,
       }).catch(() => ({ delivered: false }));
       notified = resEmail.delivered;
     }

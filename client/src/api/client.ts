@@ -9,6 +9,12 @@ export function getTerminalId(): string {
   return id;
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export function getAuthToken(): string | null {
   return localStorage.getItem('kilifi_auth_token');
 }
@@ -76,6 +82,9 @@ export async function apiRequest<T = any>(
     }
 
     if (res.status === 401) {
+      if (path !== '/auth/login' && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
       throw new ApiError(401, serverMessage || 'Your session has expired. Please sign in again.', serverCode);
     }
     if (res.status === 403) {

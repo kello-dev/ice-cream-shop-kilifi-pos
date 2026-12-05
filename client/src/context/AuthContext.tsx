@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { apiRequest, getAuthToken, getTerminalId, setAuthToken } from '../api/client';
+import { apiRequest, getAuthToken, getTerminalId, registerUnauthorizedHandler, setAuthToken } from '../api/client';
 import { clearNonEssentialSessionCaches } from '../db/indexedDb';
 import { User } from '../types';
 import {
@@ -86,6 +86,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
   });
+
+  useEffect(() => {
+    registerUnauthorizedHandler(() => {
+      setAuthToken(null);
+      clearClientSessionStorage();
+      setUser(null);
+      setOfflineExpiresAt(null);
+    });
+    return () => registerUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
     const token = getAuthToken();

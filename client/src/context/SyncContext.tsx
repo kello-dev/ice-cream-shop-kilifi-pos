@@ -1,5 +1,6 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest } from '../api/client';
+import { LAST_SYNC_OK_KEY } from '../utils/offlineAuth';
 import {
   addSyncLog,
   getPendingOfflineExpenditures,
@@ -76,10 +77,10 @@ const DEFAULT_SETTINGS: ShopSettings = {
 };
 
 const SyncContext = createContext<SyncContextValue | null>(null);
-const LAST_SYNC_OK_KEY = 'kilifi_last_sync_ok';
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
+  const syncInFlightRef = useRef(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [categories, setCategories] = useState<Category[]>([]);
   const [rawFlavours, setRawFlavours] = useState<Flavour[]>([]);
@@ -168,29 +169,30 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
   const syncNow = useCallback(
     async (forceAll = false) => {
-      if (!user || !navigator.onLine || syncing) return;
-      const [salesQueue, purchaseQueue, expQueue] = await Promise.all([
-        getPendingOfflineSales(),
-        getPendingOfflinePurchases(),
-        getPendingOfflineExpenditures(),
-      ]);
-
-      const now = Date.now();
-      const dueSales = forceAll
-        ? salesQueue
-        : salesQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
-      const duePurchases = forceAll
-        ? purchaseQueue
-        : purchaseQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
-      const dueExps = forceAll
-        ? expQueue
-        : expQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
-
-      if (dueSales.length === 0 && duePurchases.length === 0 && dueExps.length === 0) return;
-
-      setSyncing(true);
-      let anySuccess = false;
+      if (!user || !navigator.onLine || syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
       try {
+        const [salesQueue, purchaseQueue, expQueue] = await Promise.all([
+          getPendingOfflineSales(),
+          getPendingOfflinePurchases(),
+          getPendingOfflineExpenditures(),
+        ]);
+
+        const now = Date.now();
+        const dueSales = forceAll
+          ? salesQueue
+          : salesQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+        const duePurchases = forceAll
+          ? purchaseQueue
+          : purchaseQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+        const dueExps = forceAll
+          ? expQueue
+          : expQueue.filter((q) => !q.nextRetryAt || new Date(q.nextRetryAt).getTime() <= now);
+
+        if (dueSales.length === 0 && duePurchases.length === 0 && dueExps.length === 0) return;
+
+        setSyncing(true);
+        let anySuccess = false;
         // 1. Sync Sales (Cash, In-House, Offline Pending M-Pesa, Split Bills)
         if (dueSales.length > 0) {
           try {
@@ -373,10 +375,11 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         await refreshPending();
         await refreshCatalog();
       } finally {
+        syncInFlightRef.current = false;
         setSyncing(false);
       }
     },
-    [user, syncing, refreshPending, refreshCatalog]
+    [user, refreshPending, refreshCatalog]
   );
 
   const retryItem = useCallback(
@@ -461,7 +464,12 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
   const totalPendingCount = pendingSales.length + pendingPurchases.length + pendingExpenditures.length;
   const failedCount =
-    pendingSales.filter((s) => s.syncStatus === 'ERROR').length +
+    pendingSales.filter(
+      (s) =>
+        s.syncStatus === 'ERROR' ||
+        s.syncStatus === 'NEEDS_DISCOUNT_APPROVAL' ||
+        s.syncStatus === 'REAUTH_REQUIRED'
+    ).length +
     pendingPurchases.filter((p) => p.syncStatus === 'ERROR').length +
     pendingExpenditures.filter((e) => e.syncStatus === 'ERROR').length;
 
