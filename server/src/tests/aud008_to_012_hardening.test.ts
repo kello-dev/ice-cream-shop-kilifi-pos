@@ -454,11 +454,100 @@ describe('AUD-008 to AUD-012 Hardening Regression Tests', () => {
       })
     ).toThrow(/Invalid PostgreSQL CA certificate/);
 
-    // Local development -> undefined
+    // Local development -> undefined (both postgres:// and postgresql://)
     expect(
       buildPgSslConfig('postgres://postgres:postgres@localhost:5432/pos', {
         nodeEnv: 'development',
       })
     ).toBeUndefined();
+    expect(
+      buildPgSslConfig('postgresql://postgres:postgres@localhost:5432/pos', {
+        nodeEnv: 'development',
+      })
+    ).toBeUndefined();
+
+    // 1. Confirmed Render internal hostname with explicit opt-in -> TLS enabled with rejectUnauthorized: false
+    expect(
+      buildPgSslConfig('postgresql://user:pass@dpg-dc2840g8v5cc73brul20-a:5432/ice_cream_shop_kilifi', {
+        nodeEnv: 'production',
+        allowRenderInternalSelfSigned: 'true',
+      })
+    ).toEqual({ rejectUnauthorized: false });
+
+    // 2. Another syntactically valid dpg-...-a hostname with opt-in -> NO exception, strict rejectUnauthorized: true
+    expect(
+      buildPgSslConfig('postgresql://user:pass@dpg-otherinstance1234-a:5432/other_db', {
+        nodeEnv: 'production',
+        allowRenderInternalSelfSigned: 'true',
+      })
+    ).toEqual({ rejectUnauthorized: true });
+
+    // 3. Confirmed Render internal hostname without opt-in -> strict rejectUnauthorized: true preserved
+    expect(
+      buildPgSslConfig('postgres://user:pass@dpg-dc2840g8v5cc73brul20-a:5432/ice_cream_shop_kilifi', {
+        nodeEnv: 'production',
+      })
+    ).toEqual({ rejectUnauthorized: true });
+
+    // 4. External Render hostname even with opt-in -> strict rejectUnauthorized: true
+    expect(
+      buildPgSslConfig(
+        'postgres://user:pass@dpg-dc2840g8v5cc73brul20-a.frankfurt-postgres.render.com:5432/ice_cream_shop_kilifi',
+        {
+          nodeEnv: 'production',
+          allowRenderInternalSelfSigned: 'true',
+        }
+      )
+    ).toEqual({ rejectUnauthorized: true });
+
+    // 5. Other public PostgreSQL hostname even with opt-in -> strict rejectUnauthorized: true
+    expect(
+      buildPgSslConfig('postgres://user:pass@ep-cool-db.eu-central-1.aws.neon.tech:5432/pos', {
+        nodeEnv: 'production',
+        allowRenderInternalSelfSigned: 'true',
+      })
+    ).toEqual({ rejectUnauthorized: true });
+
+    // 6. Internal hostname with PG_SSL_CA and opt-in -> supplied CA used with rejectUnauthorized: true
+    expect(
+      buildPgSslConfig('postgres://user:pass@dpg-dc2840g8v5cc73brul20-a:5432/ice_cream_shop_kilifi', {
+        nodeEnv: 'production',
+        pgSslCa: validCa,
+        allowRenderInternalSelfSigned: 'true',
+      })
+    ).toEqual({ rejectUnauthorized: true, ca: validCa });
+
+    // 7. sslmode=disable rejected even on confirmed internal Render hostname with opt-in
+    expect(() =>
+      buildPgSslConfig(
+        'postgres://user:pass@dpg-dc2840g8v5cc73brul20-a:5432/ice_cream_shop_kilifi?sslmode=disable',
+        {
+          nodeEnv: 'production',
+          allowRenderInternalSelfSigned: 'true',
+        }
+      )
+    ).toThrow(/Insecure PostgreSQL TLS/);
+
+    // 8. Invalid or malformed database URL rejected safely without leaking credentials
+    expect(() =>
+      buildPgSslConfig('not-a-valid-postgres-url', {
+        nodeEnv: 'production',
+        allowRenderInternalSelfSigned: 'true',
+      })
+    ).toThrow(/Invalid PostgreSQL connection URL/);
+
+    // 9. Unsupported URL protocol rejected safely without leaking credentials
+    const badProtoUrl = 'http://secretuser:secretpass@dpg-dc2840g8v5cc73brul20-a:5432/db';
+    try {
+      buildPgSslConfig(badProtoUrl, {
+        nodeEnv: 'production',
+        allowRenderInternalSelfSigned: 'true',
+      });
+      expect.unreachable('Expected unsupported protocol to throw');
+    } catch (err: any) {
+      expect(err.message).toMatch(/Invalid PostgreSQL connection URL/);
+      expect(err.message).not.toContain('secretpass');
+      expect(err.message).not.toContain('secretuser');
+    }
   });
 });

@@ -21,16 +21,31 @@ export interface PgSslConfigOptions {
   nodeEnv?: string;
   pgSslCa?: string;
   pgSslRejectUnauthorized?: string;
+  allowRenderInternalSelfSigned?: string;
 }
 
-function isLocalDatabaseUrl(connectionString: string): boolean {
+const RENDER_INTERNAL_POSTGRES_HOST = 'dpg-dc2840g8v5cc73brul20-a';
+
+function parseDatabaseUrl(connectionString: string): URL {
+  let parsed: URL;
   try {
-    const parsed = new URL(connectionString);
-    const host = parsed.hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    parsed = new URL(connectionString);
   } catch {
-    return false;
+    throw new Error('Invalid PostgreSQL connection URL.');
   }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error('Invalid PostgreSQL connection URL.');
+  }
+  return parsed;
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+export function isRenderInternalPostgresHost(hostname: string): boolean {
+  return hostname.toLowerCase() === RENDER_INTERNAL_POSTGRES_HOST;
 }
 
 export function buildPgSslConfig(
@@ -40,7 +55,11 @@ export function buildPgSslConfig(
   const nodeEnv = options.nodeEnv ?? env.nodeEnv;
   const rawCa = options.pgSslCa ?? process.env.PG_SSL_CA;
   const rawReject = options.pgSslRejectUnauthorized ?? process.env.PG_SSL_REJECT_UNAUTHORIZED;
-  const isLocal = isLocalDatabaseUrl(connectionString);
+  const rawAllowRenderInternal =
+    options.allowRenderInternalSelfSigned ?? process.env.PG_SSL_ALLOW_RENDER_INTERNAL_SELF_SIGNED;
+
+  const parsedUrl = parseDatabaseUrl(connectionString);
+  const isLocal = isLocalHostname(parsedUrl.hostname);
 
   if (nodeEnv !== 'production') {
     if (rawCa && rawCa.trim()) {
@@ -64,16 +83,9 @@ export function buildPgSslConfig(
     );
   }
 
-  try {
-    const parsed = new URL(connectionString);
-    const sslMode = parsed.searchParams.get('sslmode')?.toLowerCase();
-    if (sslMode === 'disable') {
-      throw new Error('Insecure PostgreSQL TLS configuration: sslmode=disable is not permitted in production.');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('Insecure PostgreSQL TLS')) {
-      throw err;
-    }
+  const sslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase();
+  if (sslMode === 'disable') {
+    throw new Error('Insecure PostgreSQL TLS configuration: sslmode=disable is not permitted in production.');
   }
 
   if (rawCa !== undefined) {
@@ -86,6 +98,10 @@ export function buildPgSslConfig(
       throw new Error('Invalid PostgreSQL CA certificate configuration.');
     }
     return { rejectUnauthorized: true, ca: normalizedCa };
+  }
+
+  if (rawAllowRenderInternal === 'true' && isRenderInternalPostgresHost(parsedUrl.hostname)) {
+    return { rejectUnauthorized: false };
   }
 
   return { rejectUnauthorized: true };
