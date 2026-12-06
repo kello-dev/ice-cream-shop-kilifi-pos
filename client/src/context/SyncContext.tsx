@@ -57,6 +57,7 @@ export interface HybridStatusInfo {
   hasLocalUsers: boolean;
   appVersion: string;
   dbEngine: string;
+  windowsInstallerUrl?: string | null;
 }
 
 interface SyncContextValue {

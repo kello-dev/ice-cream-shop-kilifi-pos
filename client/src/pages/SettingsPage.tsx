@@ -86,6 +86,7 @@ export function SettingsPage() {
     pendingExpenditures,
     totalPendingCount,
     lastSuccessfulSyncAt,
+    hybridStatus,
   } = useSync();
   const [shopName, setShopName] = useState(settings.shop_info.name);
   const [tagline, setTagline] = useState(settings.shop_info.tagline);
@@ -118,7 +119,8 @@ export function SettingsPage() {
   const [pwaInstalledMsg, setPwaInstalledMsg] = useState('');
 
   const windowsInstaller = resolveWindowsInstallerState(
-    import.meta.env.VITE_WINDOWS_INSTALLER_URL as string | undefined
+    (import.meta.env.VITE_WINDOWS_INSTALLER_URL as string | undefined) ||
+      hybridStatus?.windowsInstallerUrl
   );
 
   const loadDataSummary = async () => {

@@ -57,6 +57,7 @@ hybridRouter.get('/status', async (_req, res, next) => {
       hasLocalUsers: (userCount.rows[0]?.count ?? 0) > 0,
       appVersion: process.env.APP_VERSION?.trim() || env.appVersion,
       dbEngine: process.env.USE_EMBEDDED_PG === 'true' ? 'pglite' : 'postgres',
+      windowsInstallerUrl: process.env.VITE_WINDOWS_INSTALLER_URL?.trim() || null,
     });
   } catch (err) {
     next(err);

@@ -5,6 +5,8 @@ WORKDIR /app
 COPY client/package*.json ./client/
 RUN cd client && npm ci
 COPY client ./client
+ARG VITE_WINDOWS_INSTALLER_URL
+ENV VITE_WINDOWS_INSTALLER_URL=$VITE_WINDOWS_INSTALLER_URL
 RUN cd client && npm run build
 
 # Build server

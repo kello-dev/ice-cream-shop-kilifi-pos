@@ -2,7 +2,7 @@ export const WINDOWS_APP_VERSION = '1.0.0';
 export const WINDOWS_SUPPORTED_PLATFORM = 'Windows 10/11, 64-bit';
 export const WINDOWS_INSTALLER_FILENAME = 'Ice Cream Shop Kilifi POS Setup.exe';
 export const WINDOWS_INSTALLER_SHA256 =
-  'a2e99eb0b85f4aa60ece8130dbe32c2b69b161b34ce8582d8c013da1bf1930cc';
+  '3229b3a989167a53f34eca56fcce0aade6a2d5e53937bbf068cd1ef0dedf2f10';
 
 export interface WindowsInstallerState {
   available: boolean;
