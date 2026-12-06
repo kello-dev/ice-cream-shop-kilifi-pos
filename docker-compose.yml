@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: kilifi_pos
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: change-me-postgres-password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     ports:
       - '5432:5432'
     volumes:
@@ -21,11 +21,11 @@ services:
     environment:
       PORT: 4000
       NODE_ENV: production
-      DATABASE_URL: postgresql://postgres:change-me-postgres-password@postgres:5432/kilifi_pos
-      JWT_SECRET: replace-with-64-char-random-secret
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/kilifi_pos
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       CORS_ORIGIN: '*'
       SEED_ADMIN_USERNAME: admin
-      SEED_ADMIN_PASSWORD: KilifiAdmin@2026!
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?Set SEED_ADMIN_PASSWORD}
       SEED_ADMIN_NAME: Kilifi Administrator
 
 volumes:
