@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Ice Cream Shop Kilifi POS – Starting</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #FFFDF7; color: #3B2314; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #fff; border: 1px solid #F0E6D6; border-radius: 20px; padding: 32px; max-width: 440px; width: 90%; box-shadow: 0 12px 30px rgba(59,35,20,0.08); text-align: center; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #6E4F3A; line-height: 1.5; margin: 0 0 18px; }
+    .spinner { width: 34px; height: 34px; border: 3px solid #F7D4E1; border-top-color: #D81B60; border-radius: 50%; margin: 0 auto 16px; animation: spin 0.9s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .err { display: none; background: #FEF2F2; border: 1px solid #FECACA; color: #991B1B; border-radius: 12px; padding: 12px; font-size: 12px; margin-bottom: 16px; text-align: left; }
+    button { display: none; width: 100%; padding: 10px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; border: 1px solid #D81B60; background: #D81B60; color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="spinner" id="spinner"></div>
+    <h1 id="title">Starting Ice Cream Shop Kilifi POS</h1>
+    <p id="status">Initialising local database and hybrid sync engine...</p>
+    <div class="err" id="errBox"></div>
+    <button id="retryBtn">Retry Local Engine Startup</button>
+  </div>
+  <script>
+    const errBox = document.getElementById('errBox');
+    const retryBtn = document.getElementById('retryBtn');
+    const spinner = document.getElementById('spinner');
+    const title = document.getElementById('title');
+    const status = document.getElementById('status');
+
+    if (window.kilifiDesktop && typeof window.kilifiDesktop.onStartupError === 'function') {
+      window.kilifiDesktop.onStartupError((msg) => {
+        spinner.style.display = 'none';
+        title.textContent = 'Startup Needs Attention';
+        status.textContent = 'The local POS engine could not start cleanly.';
+        errBox.textContent = msg || 'Unknown startup error';
+        errBox.style.display = 'block';
+        retryBtn.style.display = 'block';
+      });
+    }
+
+    retryBtn.addEventListener('click', () => {
+      errBox.style.display = 'none';
+      retryBtn.style.display = 'none';
+      spinner.style.display = 'block';
+      title.textContent = 'Retrying Local Engine';
+      status.textContent = 'Starting local database and hybrid sync engine...';
+      if (window.kilifiDesktop && typeof window.kilifiDesktop.retryStartup === 'function') {
+        window.kilifiDesktop.retryStartup();
+      }
+    });
+  </script>
+</body>
+</html>

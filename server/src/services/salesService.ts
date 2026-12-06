@@ -73,6 +73,7 @@ export interface CreateSaleInput {
   inHouseStatus?: 'PAID' | 'UNPAID';
   inHousePaidMethod?: 'CASH' | 'MPESA';
   createdOffline?: boolean;
+  deviceId?: string | null;
   soldAt?: string;
 }
 
@@ -508,6 +509,15 @@ export async function processSale(
       stockBalanceAfter: number;
     }> = [];
 
+    const isHybridLocal = process.env.HYBRID_LOCAL_MODE === 'true';
+    const pendingDiscrepancies: Array<{
+      productId: string;
+      flavourId: string | null;
+      expectedAvailable: number;
+      soldQuantity: number;
+      shortageAmount: number;
+    }> = [];
+
     const orderedItems = [...input.items].sort((a, b) => a.productId.localeCompare(b.productId));
 
     for (const item of orderedItems) {
@@ -542,7 +552,7 @@ export async function processSale(
       if (!input.createdOffline && !prod.is_active) {
         throw new ServiceError(400, `${prod.name} is archived and cannot be sold`);
       }
-      if (!input.createdOffline && prod.stock_units < item.quantity) {
+      if (!input.createdOffline && !isHybridLocal && prod.stock_units < item.quantity) {
         throw new ServiceError(
           400,
           prod.stock_units <= 0
@@ -602,11 +612,27 @@ export async function processSale(
       const lineTotal = Number((unitPrice * item.quantity).toFixed(2));
       subtotal += lineTotal;
 
-      if (prod.stock_units < item.quantity && input.createdOffline) {
+      if (Number(prod.stock_units) < item.quantity && (input.createdOffline || isHybridLocal)) {
         syncNotes.push(`Low/negative stock reconciliation on ${prod.name}`);
+        if (input.createdOffline && !isHybridLocal) {
+          const expectedAvailable = Number(prod.stock_units);
+          const shortageAmount = Number(
+            (item.quantity - Math.max(0, expectedAvailable)).toFixed(4)
+          );
+          pendingDiscrepancies.push({
+            productId: prod.id,
+            flavourId,
+            expectedAvailable,
+            soldQuantity: item.quantity,
+            shortageAmount,
+          });
+        }
       }
+      const updProdSql = isHybridLocal
+        ? 'UPDATE products SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2 RETURNING stock_units'
+        : 'UPDATE products SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2 RETURNING stock_units';
       const updProdRes = await tx.query<{ stock_units: number }>(
-        'UPDATE products SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2 RETURNING stock_units',
+        updProdSql,
         [item.quantity, prod.id]
       );
       const nextStockUnits = Number(updProdRes.rows[0]?.stock_units ?? 0);
@@ -628,10 +654,10 @@ export async function processSale(
         stockBalanceAfter: nextStockUnits,
       });
       if (flavourId) {
-        await tx.query(
-          'UPDATE flavours SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2',
-          [item.quantity, flavourId]
-        );
+        const updFlavSql = isHybridLocal
+          ? 'UPDATE flavours SET stock_units = stock_units - $1, updated_at = NOW() WHERE id = $2'
+          : 'UPDATE flavours SET stock_units = GREATEST(stock_units - $1, 0), updated_at = NOW() WHERE id = $2';
+        await tx.query(updFlavSql, [item.quantity, flavourId]);
       }
     }
 
@@ -921,6 +947,49 @@ export async function processSale(
           updated_at = NOW()
          WHERE id = $2`,
         [sale.id, input.openOrderId]
+      );
+    }
+
+    for (const disc of pendingDiscrepancies) {
+      await tx.query(
+        `INSERT INTO stock_discrepancies (
+          sale_id, client_tx_id, product_id, flavour_id, device_id, terminal_id,
+          expected_available, sold_quantity, shortage_amount, status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'OPEN')`,
+        [
+          sale.id,
+          clientTxId,
+          disc.productId,
+          disc.flavourId,
+          input.deviceId ?? null,
+          input.terminalId,
+          disc.expectedAvailable,
+          disc.soldQuantity,
+          disc.shortageAmount,
+        ]
+      );
+    }
+
+    if (isHybridLocal && !input.createdOffline) {
+      const outboxPayload = {
+        clientTxId,
+        receiptNumber,
+        terminalId: input.terminalId,
+        items: input.items,
+        discountAmount,
+        discountReason: input.discountReason ?? undefined,
+        discountAuthorizedBy: input.discountAuthorizedBy ?? null,
+        discountAuthToken: input.discountAuthToken ?? undefined,
+        cashierId: actor.id,
+        payments: paymentLegs,
+        splitAllocations: input.splitAllocations ?? undefined,
+        soldAt: sale.sold_at || new Date().toISOString(),
+      };
+      await tx.query(
+        `INSERT INTO sync_outbox (entity_type, client_tx_id, payload_json, payload_hash, status)
+         VALUES ('SALE', $1, $2::jsonb, $3, 'PENDING')
+         ON CONFLICT (client_tx_id) DO NOTHING`,
+        [clientTxId, JSON.stringify(outboxPayload), payloadHash]
       );
     }
 

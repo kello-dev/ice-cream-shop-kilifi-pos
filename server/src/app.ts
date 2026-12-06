@@ -20,6 +20,7 @@ import { shiftsRouter } from './routes/shifts.js';
 import { ordersRouter } from './routes/orders.js';
 import { expendituresRouter } from './routes/expenditures.js';
 import { dataManagementRouter } from './routes/dataManagement.js';
+import { hybridRouter } from './routes/hybrid.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,21 +28,27 @@ export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
 
+  const isHybridLocal = process.env.HYBRID_LOCAL_MODE === 'true' || env.hybridLocalMode;
+
   app.use(
     helmet({
       contentSecurityPolicy: {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: ["'self'"],
-          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          styleSrc: isHybridLocal
+            ? ["'self'", "'unsafe-inline'"]
+            : ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: isHybridLocal ? ["'self'", 'data:'] : ["'self'", 'https://fonts.gstatic.com', 'data:'],
           imgSrc: ["'self'", 'data:', 'blob:'],
-          connectSrc: [
-            "'self'",
-            'https://api.paystack.co',
-            'https://sandbox.safaricom.co.ke',
-            'https://api.safaricom.co.ke',
-          ],
+          connectSrc: isHybridLocal
+            ? ["'self'"]
+            : [
+                "'self'",
+                'https://api.paystack.co',
+                'https://sandbox.safaricom.co.ke',
+                'https://api.safaricom.co.ke',
+              ],
           objectSrc: ["'none'"],
           frameAncestors: ["'none'"],
         },
@@ -90,9 +97,14 @@ export function createApp() {
   app.use('/api/orders', ordersRouter);
   app.use('/api/expenditures', expendituresRouter);
   app.use('/api/data-management', dataManagementRouter);
+  app.use('/api/hybrid', hybridRouter);
 
-  // Serve built frontend in single-container production if available
-  const clientDist = path.resolve(__dirname, '../../client/dist');
+  // Serve built frontend in single-container or desktop production if available
+  const customClientDist = process.env.CLIENT_DIST_DIR?.trim() || env.clientDistDir;
+  const clientDist =
+    customClientDist && fs.existsSync(customClientDist)
+      ? customClientDist
+      : path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {
     app.use(
       express.static(clientDist, {

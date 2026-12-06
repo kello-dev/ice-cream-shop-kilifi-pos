@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import { HybridSettingsPanel } from '../components/HybridSettingsPanel';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { getSyncLogs } from '../db/indexedDb';
@@ -18,6 +19,7 @@ import {
   resolveSyncLogStatusMessage,
   type SyncLogEntry,
 } from '../utils/syncLogStatus';
+import { resolveWindowsInstallerState } from '../utils/windowsInstaller';
 
 type ClearCategory =
   | 'SALES'
@@ -115,7 +117,9 @@ export function SettingsPage() {
   const [installPromptEvent, setInstallPromptEvent] = useState<any>(null);
   const [pwaInstalledMsg, setPwaInstalledMsg] = useState('');
 
-  const windowsInstallerUrl = (import.meta.env.VITE_WINDOWS_INSTALLER_URL as string | undefined)?.trim() || '';
+  const windowsInstaller = resolveWindowsInstallerState(
+    import.meta.env.VITE_WINDOWS_INSTALLER_URL as string | undefined
+  );
 
   const loadDataSummary = async () => {
     if (user?.role !== 'ADMIN') return;
@@ -518,40 +522,58 @@ export function SettingsPage() {
                   <div>
                     <h3 className="font-bold text-sm text-kilifi-chocolate">Windows PC Application</h3>
                     <p className="text-[11px] text-kilifi-chocolate-soft">
-                      Platform: Windows (64-bit Desktop) &bull; Version 1.0.0
+                      Supported platform: {windowsInstaller.platform} &bull; Version {windowsInstaller.version}
                     </p>
                   </div>
                 </div>
               </div>
               <p className="text-xs text-kilifi-chocolate-soft">
-                Full Electron desktop terminal (<code className="text-[11px]">Ice Cream Shop Kilifi POS Setup 1.0.0.exe</code>). Supports offline sales and automatically synchronises pending transactions when internet connectivity returns.
+                Hybrid Windows desktop terminal with a persistent local POS database for uninterrupted offline operation and automatic central-server synchronisation when connected.
               </p>
+              <div className="text-[11px] text-kilifi-chocolate-soft font-mono break-all bg-white/70 rounded-lg px-2.5 py-1.5 border border-kilifi-cream-border">
+                SHA-256: {windowsInstaller.sha256}
+              </div>
               <div className="rounded-xl bg-white border border-kilifi-cream-border p-3 text-xs text-kilifi-chocolate space-y-1">
-                <div className="font-semibold">Installation Guide:</div>
+                <div className="font-semibold">Installation Instructions:</div>
                 <ol className="list-decimal pl-4 space-y-0.5 text-kilifi-chocolate-soft">
-                  <li>Download and run the Windows NSIS installer (<code>Setup 1.0.0.exe</code>).</li>
-                  <li>Follow the setup wizard to create a Desktop &amp; Start Menu shortcut.</li>
-                  <li>Launch the app and connect to the live POS URL on first run.</li>
+                  <li>Click <strong>Download Windows Installer</strong>.</li>
+                  <li>Run the downloaded installer.</li>
+                  <li>Follow the Windows setup wizard.</li>
+                  <li>Launch the installed POS.</li>
+                  <li>Complete the first-run device enrollment and central-server connection process.</li>
+                  <li>Confirm that the local POS database and sync engine initialise successfully.</li>
                 </ol>
               </div>
             </div>
 
-            {windowsInstallerUrl ? (
-              <a
-                href={windowsInstallerUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-kilifi-pink px-4 py-2.5 text-xs font-bold text-white hover:bg-kilifi-pink-dark transition"
-              >
-                <Download className="h-4 w-4" />
-                Download Windows Application (v1.0.0)
-              </a>
-            ) : (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                <strong>Installer Not Yet Published:</strong> Built locally at{' '}
-                <code>desktop/dist/Ice Cream Shop Kilifi POS Setup 1.0.0.exe</code>. Publish via GitHub Releases and set <code>VITE_WINDOWS_INSTALLER_URL</code> to enable direct download.
-              </div>
-            )}
+            <div className="space-y-2">
+              {windowsInstaller.available && windowsInstaller.url ? (
+                <a
+                  href={windowsInstaller.url}
+                  download="Ice Cream Shop Kilifi POS Setup.exe"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-kilifi-pink px-4 py-2.5 text-xs font-bold text-white hover:bg-kilifi-pink-dark transition"
+                >
+                  <Download className="h-4 w-4" />
+                  Download Windows Installer
+                </a>
+              ) : (
+                <>
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Windows installer temporarily unavailable
+                  </div>
+                  <button
+                    type="button"
+                    disabled
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-kilifi-pink/40 px-4 py-2.5 text-xs font-bold text-white cursor-not-allowed"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download Windows Installer
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
           {/* Android Mobile Application (PWA) Card */}
@@ -603,6 +625,8 @@ export function SettingsPage() {
           </div>
         </div>
       </div>
+
+      <HybridSettingsPanel />
 
       {user?.role === 'ADMIN' && (
         <div className="rounded-2xl border border-red-200 bg-white p-6 shadow-sm space-y-4 lg:col-span-2">

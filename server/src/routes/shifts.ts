@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { DbExecutor, getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import crypto from 'node:crypto';
 
 export const shiftsRouter = Router();
 
@@ -139,6 +141,19 @@ shiftsRouter.post('/open', async (req, res, next) => {
         tx
       );
 
+      if (isHybridLocalEnabled()) {
+        const clientEventId = inserted.rows[0].id;
+        await enqueueSyncOutbox(tx, 'SHIFT', clientEventId, {
+          clientEventId,
+          action: 'OPEN',
+          shiftId: inserted.rows[0].id,
+          cashierId: req.user!.id,
+          terminalId: parsed.data.terminalId,
+          openingFloat: parsed.data.openingFloat,
+          openedAt: inserted.rows[0].opened_at || new Date().toISOString(),
+        });
+      }
+
       return { status: 201 as const, shift: inserted.rows[0] };
     });
 
@@ -212,6 +227,21 @@ shiftsRouter.post('/:id/cash-movement', async (req, res, next) => {
         },
         tx
       );
+
+      if (isHybridLocalEnabled()) {
+        const clientEventId = movement.id;
+        await enqueueSyncOutbox(tx, 'SHIFT', clientEventId, {
+          clientEventId,
+          action: 'CASH_MOVEMENT',
+          shiftId,
+          movementId: movement.id,
+          type: parsed.data.type,
+          amount: parsed.data.amount,
+          reason: parsed.data.reason,
+          actorId: req.user!.id,
+          createdAt: movement.created_at || new Date().toISOString(),
+        });
+      }
 
       return { status: 201 as const, movement };
     });
@@ -298,6 +328,18 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
         },
         tx
       );
+
+      if (isHybridLocalEnabled()) {
+        const clientEventId = crypto.randomUUID();
+        await enqueueSyncOutbox(tx, 'SHIFT', clientEventId, {
+          clientEventId,
+          action: 'CLOSE',
+          shiftId,
+          actualClosingCash: parsed.data.actualClosingCash,
+          closingNotes: parsed.data.closingNotes ?? undefined,
+          closedAt: updated.rows[0].closed_at || new Date().toISOString(),
+        });
+      }
 
       return { status: 200 as const, totals, updated: updated.rows[0] };
     });

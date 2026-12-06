@@ -24,7 +24,7 @@ import { getTerminalId } from '../api/client';
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, authMode, logout } = useAuth();
-  const { isOnline, syncState, totalPendingCount, failedCount, syncing, lastSuccessfulSyncAt } =
+  const { isOnline, syncState, totalPendingCount, failedCount, lastSuccessfulSyncAt, hybridStatus } =
     useSync();
   const [showSyncCentre, setShowSyncCentre] = useState(false);
   const navigate = useNavigate();
@@ -153,8 +153,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <div className="hidden md:flex flex-col items-end text-xs leading-tight">
               <span className="font-semibold text-kilifi-chocolate">{user?.full_name}</span>
               <span className="text-[11px] text-kilifi-chocolate-soft">
-                {user?.role} • {getTerminalId()}
-                {authMode === 'OFFLINE_CACHED' ? ' • Cached Auth' : ''}
+                {user?.role} • {hybridStatus?.terminalCode || getTerminalId()}
+                {hybridStatus?.hybridMode ? (hybridStatus.enrolled ? ' • Hybrid Desktop' : ' • Unenrolled') : ''}
+                {authMode === 'OFFLINE_CACHED' ? ' • Offline Auth' : ''}
               </span>
             </div>
 

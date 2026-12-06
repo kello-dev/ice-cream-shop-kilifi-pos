@@ -102,6 +102,21 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
       return;
     }
 
+    if (process.env.HYBRID_LOCAL_MODE === 'true' || env.hybridLocalMode) {
+      const enrollRes = await getDb().query<{ expires_at: string; revoked_at: string | null }>(
+        `SELECT expires_at, revoked_at FROM device_offline_enrollments
+         WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+        [user.id]
+      );
+      const enrollment = enrollRes.rows[0];
+      if (!enrollment || enrollment.revoked_at || new Date(enrollment.expires_at).getTime() <= Date.now()) {
+        res.status(401).json({
+          error: 'Offline enrollment missing, expired, or revoked. Please connect to the central server.',
+        });
+        return;
+      }
+    }
+
     if (terminalId) {
       await getDb().query(
         `INSERT INTO terminals (terminal_code, name, last_seen_at)

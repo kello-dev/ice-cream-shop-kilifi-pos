@@ -163,14 +163,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       previousUserId = null;
     }
 
-    const res = await apiRequest<{ token: string; user: User }>('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        username,
-        password,
-        terminalId: getTerminalId(),
-      }),
-    });
+    let res: { token: string; user: User; offlineAuth?: boolean };
+    try {
+      res = await apiRequest<{ token: string; user: User }>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          username,
+          password,
+          terminalId: getTerminalId(),
+        }),
+      });
+    } catch (primaryErr) {
+      // In Hybrid Desktop mode, fall back to device-bound offline login if primary login fails
+      try {
+        const status = await apiRequest<{ hybridMode: boolean; enrolled: boolean }>('/hybrid/status');
+        if (!status.hybridMode || !status.enrolled) {
+          throw primaryErr;
+        }
+        res = await apiRequest<{ token: string; user: User; offlineAuth?: boolean }>('/hybrid/offline-login', {
+          method: 'POST',
+          body: JSON.stringify({ username, password }),
+        });
+      } catch {
+        throw primaryErr;
+      }
+    }
 
     if (previousUserId && previousUserId !== res.user.id) {
       // Clear previous cashier's cart and cached UI state on user switch while preserving pending offline queue
@@ -185,7 +202,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       JSON.stringify({ cachedAt: new Date().toISOString(), offlineExpiresAt: expIso })
     );
     setUser(res.user);
-    setAuthMode('ONLINE');
+    setAuthMode(res.offlineAuth ? 'OFFLINE_CACHED' : 'ONLINE');
     setOfflineExpiresAt(expIso);
     return res.user;
   };

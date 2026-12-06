@@ -16,6 +16,8 @@ export function SyncCentreModal({ onClose }: { onClose: () => void }) {
     totalPendingCount,
     failedCount,
     lastSuccessfulSyncAt,
+    hybridStatus,
+    triggerHybridSync,
     syncNow,
     retryItem,
     discardFailedItem,
@@ -83,11 +85,46 @@ export function SyncCentreModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
+        {hybridStatus?.hybridMode && (
+          <div className="rounded-2xl border border-sky-200 bg-sky-50/60 p-3 text-xs text-kilifi-chocolate space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-sky-900">
+                Hybrid Desktop Node {hybridStatus.deviceName ? `(${hybridStatus.deviceName})` : ''}
+              </span>
+              <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold border border-sky-200">
+                {hybridStatus.revoked
+                  ? 'REVOKED'
+                  : hybridStatus.enrolled
+                  ? 'ENROLLED'
+                  : 'NOT ENROLLED'}
+              </span>
+            </div>
+            <div>
+              Terminal: <strong>{hybridStatus.terminalCode || 'N/A'}</strong> • Engine:{' '}
+              <strong>{hybridStatus.dbEngine}</strong> • Outbox Pending:{' '}
+              <strong>{hybridStatus.outbox?.pending ?? 0}</strong> • Conflicts:{' '}
+              <strong>{hybridStatus.outbox?.conflict ?? 0}</strong>
+            </div>
+            {hybridStatus.lastError && (
+              <div className="text-red-700 font-medium">Last Sync Error: {hybridStatus.lastError}</div>
+            )}
+          </div>
+        )}
+
         <div className="flex items-center justify-between">
           <h4 className="font-bold text-sm text-kilifi-chocolate">Queued Records ({totalPendingCount})</h4>
           <button
-            onClick={() => syncNow(true)}
-            disabled={!isOnline || syncing || totalPendingCount === 0}
+            onClick={() => {
+              syncNow(true);
+              if (hybridStatus?.hybridMode && hybridStatus.enrolled && !hybridStatus.revoked) {
+                triggerHybridSync().catch(() => {});
+              }
+            }}
+            disabled={
+              !isOnline ||
+              syncing ||
+              (totalPendingCount === 0 && !(hybridStatus?.hybridMode && hybridStatus.enrolled))
+            }
             className="inline-flex items-center gap-1.5 rounded-xl bg-kilifi-pink px-3 py-1.5 text-xs font-semibold text-white hover:bg-kilifi-pink-dark disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />

@@ -38,17 +38,22 @@ const SPECIAL_DESSERTS = [
 export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
   await runMigrations(db);
 
+  const isHybridLocal = process.env.HYBRID_LOCAL_MODE === 'true' || env.hybridLocalMode;
+
   await db.transaction(async (tx) => {
-    // 1. Seed initial Admin user if not present
-    const adminHash = await hashPassword(env.seedAdminPassword);
-    await tx.query(
-      `INSERT INTO users (
-        username, full_name, email, email_verified, email_verified_at, password_hash, role, is_active,
-        can_manage_products, can_manage_inventory, can_authorize_discounts
-      ) VALUES ($1, $2, $3, TRUE, NOW(), $4, 'ADMIN', TRUE, TRUE, TRUE, TRUE)
-      ON CONFLICT (username) DO NOTHING`,
-      [env.seedAdminUsername, env.seedAdminName, 'admin@icecreamshopkilifi.co.ke', adminHash]
-    );
+    // 1. Seed initial Admin user in central server mode only.
+    // Hybrid local desktop nodes obtain authorized accounts via central device enrollment & sync.
+    if (!isHybridLocal) {
+      const adminHash = await hashPassword(env.seedAdminPassword);
+      await tx.query(
+        `INSERT INTO users (
+          username, full_name, email, email_verified, email_verified_at, password_hash, role, is_active,
+          can_manage_products, can_manage_inventory, can_authorize_discounts
+        ) VALUES ($1, $2, $3, TRUE, NOW(), $4, 'ADMIN', TRUE, TRUE, TRUE, TRUE)
+        ON CONFLICT (username) DO NOTHING`,
+        [env.seedAdminUsername, env.seedAdminName, 'admin@icecreamshopkilifi.co.ke', adminHash]
+      );
+    }
 
     // 2. Seed default shop settings
     await tx.query(
@@ -71,6 +76,10 @@ export async function seedDatabase(db: DbPool = getDb()): Promise<void> {
         }),
       ]
     );
+
+    if (isHybridLocal) {
+      return;
+    }
 
     // 3. Seed Categories
     const categoriesData = [

@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import crypto from 'node:crypto';
 import { parseDateQueryParam } from '../utils/validation.js';
 
 export const expendituresRouter = Router();
@@ -149,6 +151,22 @@ expendituresRouter.post('/', async (req, res, next) => {
         },
         tx
       );
+
+      if (isHybridLocalEnabled()) {
+        const clientExpenseId = d.clientExpenseId || crypto.randomUUID();
+        await enqueueSyncOutbox(tx, 'EXPENDITURE', clientExpenseId, {
+          clientExpenseId,
+          purchasedByName: d.purchasedByName,
+          description: d.description,
+          category: d.category,
+          quantity: d.quantity,
+          unitOfMeasure: d.unitOfMeasure,
+          unitCost: d.unitCost,
+          receiptReference: d.receiptReference ?? undefined,
+          notes: d.notes ?? undefined,
+          expenseDate: new Date().toISOString(),
+        });
+      }
 
       return { status: 201, expenditure: row };
     });

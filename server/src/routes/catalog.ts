@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { getDb } from '../db/pool.js';
 import { requireAuth, requirePermission, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import crypto from 'node:crypto';
 import { validateImageUrlValue } from '../utils/imageValidation.js';
 
 export const catalogRouter = Router();
@@ -247,6 +249,16 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
              WHERE id = $2`,
             [delta, row.flavour_id]
           );
+        }
+        if (isHybridLocalEnabled()) {
+          const clientAdjustmentId = crypto.randomUUID();
+          await enqueueSyncOutbox(tx, 'STOCK_ADJUSTMENT', clientAdjustmentId, {
+            clientAdjustmentId,
+            productId: row.id,
+            stockUnitsDelta: delta,
+            reason: 'Manual stock adjustment via Catalog',
+            adjustedAt: new Date().toISOString(),
+          });
         }
       }
       await recordAudit(

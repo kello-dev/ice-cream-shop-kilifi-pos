@@ -5,6 +5,7 @@ dotenv.config();
 export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
   const nodeEnv = source.NODE_ENV || 'development';
   const isProd = nodeEnv === 'production';
+  const hybridLocalMode = source.HYBRID_LOCAL_MODE === 'true';
 
   const rawJwtSecret = source.JWT_SECRET?.trim() || '';
   const rawAdminPassword = source.SEED_ADMIN_PASSWORD?.trim() || '';
@@ -15,7 +16,7 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
         'Production configuration error: JWT_SECRET must be set and at least 64 characters long.'
       );
     }
-    if (!rawAdminPassword || rawAdminPassword.length < 16) {
+    if (!hybridLocalMode && (!rawAdminPassword || rawAdminPassword.length < 16)) {
       throw new Error(
         'Production configuration error: SEED_ADMIN_PASSWORD must be set and at least 16 characters long.'
       );
@@ -23,8 +24,16 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
   }
 
   return {
-    port: Number(source.PORT || 4000),
+    port: Number(source.PORT ?? 4000),
+    host: source.HOST?.trim() || (hybridLocalMode ? '127.0.0.1' : '0.0.0.0'),
     nodeEnv,
+    hybridLocalMode,
+    deviceId: source.DEVICE_ID?.trim() || '',
+    remoteServerUrl: source.REMOTE_SERVER_URL?.trim() || '',
+    appVersion: source.APP_VERSION?.trim() || '1.0.0',
+    pgliteDataDir: source.PGLITE_DATA_DIR?.trim() || './.pglite-data',
+    backupDir: source.BACKUP_DIR?.trim() || '',
+    clientDistDir: source.CLIENT_DIST_DIR?.trim() || '',
     databaseUrl: source.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/kilifi_pos',
     jwtSecret: rawJwtSecret || 'kilifi-dev-secret-change-in-production-2026',
     jwtExpiresIn: source.JWT_EXPIRES_IN || '12h',

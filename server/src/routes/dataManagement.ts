@@ -350,6 +350,22 @@ dataManagementRouter.post('/backup', dataMgmtRateLimiter, async (req, res, next)
   }
 });
 
+dataManagementRouter.post('/backups/create', dataMgmtRateLimiter, async (req, res, next) => {
+  try {
+    const backup = await createVerifiedBackup('ALL', req.user!.id);
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'BACKUP_CREATED',
+      entityType: 'system',
+      details: { backupFile: backup.filename, backupSha256: backup.sha256 },
+      terminalId: req.terminalId,
+    });
+    res.json({ success: true, backupFile: backup.filename, backupSha256: backup.sha256 });
+  } catch (err) {
+    next(err);
+  }
+});
+
 dataManagementRouter.get('/backups', dataMgmtRateLimiter, (_req, res) => {
   const dir = getBackupDir();
   const files = fs
@@ -358,7 +374,58 @@ dataManagementRouter.get('/backups', dataMgmtRateLimiter, (_req, res) => {
     .sort()
     .reverse()
     .slice(0, 20);
-  res.json({ backups: files });
+  const backupDetails = files.map((filename) => {
+    const filePath = path.join(dir, filename);
+    const stat = fs.statSync(filePath);
+    const shaSidecarPath = `${filePath}.sha256`;
+    const hasSha256 = fs.existsSync(shaSidecarPath);
+    const sha256Prefix = hasSha256 ? fs.readFileSync(shaSidecarPath, 'utf8').trim().slice(0, 12) : null;
+    return {
+      filename,
+      sizeBytes: stat.size,
+      createdAt: stat.mtime.toISOString(),
+      hasSha256,
+      sha256Prefix,
+    };
+  });
+  res.json({ backups: files, backupDetails });
+});
+
+dataManagementRouter.post('/backups/:filename/verify', dataMgmtRateLimiter, (req, res, next) => {
+  try {
+    const filename = path.basename(String(req.params.filename));
+    const filePath = path.join(getBackupDir(), filename);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Backup file not found' });
+      return;
+    }
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const actualSha256 = crypto.createHash('sha256').update(raw).digest('hex');
+    const shaSidecarPath = `${filePath}.sha256`;
+    if (!fs.existsSync(shaSidecarPath)) {
+      res.status(400).json({ valid: false, error: 'Missing SHA-256 sidecar file' });
+      return;
+    }
+    const expectedSha256 = fs.readFileSync(shaSidecarPath, 'utf8').trim();
+    if (expectedSha256 !== actualSha256) {
+      res.status(400).json({ valid: false, error: 'SHA-256 checksum mismatch' });
+      return;
+    }
+    const parsed = JSON.parse(raw);
+    const tableCounts: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed?.tables || {})) {
+      tableCounts[k] = Array.isArray(v) ? v.length : 0;
+    }
+    res.json({
+      valid: true,
+      filename,
+      sha256: actualSha256,
+      createdAt: parsed.createdAt || null,
+      tableCounts,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 const RESTORE_ALLOWED_TABLES = [
@@ -487,6 +554,22 @@ dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, asy
     const parsed = JSON.parse(raw);
     const t = parsed.tables || {};
 
+    if (process.env.HYBRID_LOCAL_MODE === 'true') {
+      const pendingOutbox = await db.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM sync_outbox WHERE status IN ('PENDING', 'SYNCING', 'FAILED')`
+      );
+      if ((pendingOutbox.rows[0]?.count ?? 0) > 0) {
+        res.status(409).json({
+          error:
+            'Cannot restore backup while unsynchronised offline transactions are still in the local outbox. Please sync first.',
+        });
+        return;
+      }
+    }
+
+    // Create a pre-restore safety snapshot before modifying database state
+    const preRestoreBackup = await createVerifiedBackup('ALL', req.user!.id);
+
     await db.transaction(async (tx) => {
       const allowlist = await loadSchemaColumnAllowlist(tx);
       await restoreTableRows(tx, allowlist, 'shifts', t.shifts || []);
@@ -516,7 +599,12 @@ dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, asy
       );
     });
 
-    res.json({ success: true, restoredFrom: filename, sha256: actualSha256 });
+    res.json({
+      success: true,
+      restoredFrom: filename,
+      sha256: actualSha256,
+      preRestoreBackup: preRestoreBackup.filename,
+    });
   } catch (err: any) {
     if (err?.statusCode === 400) {
       res.status(400).json({ error: err.message });

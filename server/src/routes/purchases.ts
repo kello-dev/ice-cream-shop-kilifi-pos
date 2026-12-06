@@ -5,6 +5,8 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordIngredientMovement } from '../services/inventoryService.js';
 import { round4, round6 } from '../utils/units.js';
 import { recordAudit } from '../utils/audit.js';
+import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import crypto from 'node:crypto';
 import { parseDateQueryParam, parseUuid } from '../utils/validation.js';
 
 export const purchasesRouter = Router();
@@ -676,6 +678,23 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
         },
         tx
       );
+
+      if (isHybridLocalEnabled()) {
+        const clientPurchaseId = d.clientPurchaseId || crypto.randomUUID();
+        await enqueueSyncOutbox(tx, 'PURCHASE', clientPurchaseId, {
+          clientPurchaseId,
+          productId: prod.id,
+          supplierId: d.supplierId ?? null,
+          packetsPurchased: d.packetsPurchased,
+          scoopsPerPacket: conversionRate,
+          purchaseUnit,
+          subtotal: vatCalc.subtotal,
+          vatRate: vatCalc.vatRate,
+          vatTreatment: d.vatTreatment,
+          purchaseDate: (d.purchaseDate ? new Date(d.purchaseDate) : new Date()).toISOString(),
+          notes: d.notes ?? undefined,
+        });
+      }
 
       return { status: 201, purchase: insRes.rows[0] };
     });

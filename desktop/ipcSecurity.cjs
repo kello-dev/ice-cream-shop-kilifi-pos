@@ -2,7 +2,7 @@ const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 
 const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const TRUSTED_LOCAL_FILES = new Set(['setup.html', 'offline.html']);
+const TRUSTED_LOCAL_FILES = new Set(['setup.html', 'offline.html', 'loading.html']);
 
 /**
  * Validates and normalizes a POS server URL.

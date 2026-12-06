@@ -7,6 +7,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { deductRecipeIngredientsForSale } from '../services/inventoryService.js';
 import { verifyPaystackSignature } from '../services/payments/paystack.js';
 import { recordAudit } from '../utils/audit.js';
+import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
 import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
 import { normalizeKenyanPhone } from '../utils/phone.js';
 import { parseDateQueryParam, parseUuid } from '../utils/validation.js';
@@ -876,6 +877,26 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
         },
         tx
       );
+
+      if (isHybridLocalEnabled()) {
+        const saleMeta = await tx.query<{ client_tx_id: string | null; receipt_number: string }>(
+          'SELECT client_tx_id, receipt_number FROM sales WHERE id = $1',
+          [pay.sale_id]
+        );
+        const clientSettlementId = parsed.data.clientSettlementId || settlementIns.rows[0].id || crypto.randomUUID();
+        await enqueueSyncOutbox(tx, 'IN_HOUSE_SETTLEMENT', clientSettlementId, {
+          clientSettlementId,
+          paymentId,
+          saleId: pay.sale_id,
+          saleClientTxId: saleMeta.rows[0]?.client_tx_id ?? null,
+          receiptNumber: saleMeta.rows[0]?.receipt_number ?? null,
+          amount: settleAmount,
+          settledMethod: parsed.data.settledMethod,
+          transactionReference: normalizedSettlementRef ?? undefined,
+          notes: parsed.data.notes ?? undefined,
+          settledAt: new Date().toISOString(),
+        });
+      }
 
       return {
         status: 200,

@@ -38,6 +38,27 @@ export type GlobalSyncStatus =
   | 'SYNC_FAILED'
   | 'PENDING_RECORDS';
 
+export interface HybridStatusInfo {
+  hybridMode: boolean;
+  enrolled: boolean;
+  revoked: boolean;
+  deviceId: string | null;
+  deviceName: string | null;
+  terminalCode: string | null;
+  remoteServerUrl: string | null;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  outbox: {
+    pending: number;
+    failed: number;
+    syncing: number;
+    conflict: number;
+  };
+  hasLocalUsers: boolean;
+  appVersion: string;
+  dbEngine: string;
+}
+
 interface SyncContextValue {
   isOnline: boolean;
   categories: Category[];
@@ -54,6 +75,9 @@ interface SyncContextValue {
   syncing: boolean;
   lastSyncedAt: string | null;
   lastSuccessfulSyncAt: string | null;
+  hybridStatus: HybridStatusInfo | null;
+  refreshHybridStatus: () => Promise<void>;
+  triggerHybridSync: () => Promise<void>;
   refreshCatalog: () => Promise<void>;
   refreshPending: () => Promise<void>;
   syncNow: (forceAll?: boolean) => Promise<void>;
@@ -95,6 +119,20 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [lastSuccessfulSyncAt, setLastSuccessfulSyncAt] = useState<string | null>(() =>
     localStorage.getItem(LAST_SYNC_OK_KEY)
   );
+  const [hybridStatus, setHybridStatus] = useState<HybridStatusInfo | null>(null);
+
+  const refreshHybridStatus = useCallback(async () => {
+    try {
+      const status = await apiRequest<HybridStatusInfo>('/hybrid/status');
+      setHybridStatus(status);
+      if (status.lastSyncedAt) {
+        setLastSuccessfulSyncAt(status.lastSyncedAt);
+        localStorage.setItem(LAST_SYNC_OK_KEY, status.lastSyncedAt);
+      }
+    } catch {
+      // Ignore if unreachable
+    }
+  }, []);
 
   const refreshPending = useCallback(async () => {
     const [sales, purchases, expenditures] = await Promise.all([
@@ -430,10 +468,34 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     [refreshPending, syncNow]
   );
 
+  const triggerHybridSync = useCallback(async () => {
+    if (!user) return;
+    setSyncing(true);
+    try {
+      await apiRequest('/hybrid/sync', { method: 'POST' });
+      await refreshHybridStatus();
+      await refreshCatalog();
+    } finally {
+      setSyncing(false);
+    }
+  }, [user, refreshHybridStatus, refreshCatalog]);
+
+  useEffect(() => {
+    refreshHybridStatus();
+    if (!user) return;
+    const hybridTimer = window.setInterval(() => {
+      refreshHybridStatus();
+    }, 20000);
+    return () => window.clearInterval(hybridTimer);
+  }, [user, refreshHybridStatus]);
+
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
       syncNow(true);
+      if (hybridStatus?.hybridMode && hybridStatus.enrolled && !hybridStatus.revoked) {
+        triggerHybridSync().catch(() => {});
+      }
     };
     const handleOffline = () => setIsOnline(false);
 
@@ -443,7 +505,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [syncNow]);
+  }, [syncNow, hybridStatus, triggerHybridSync]);
 
   useEffect(() => {
     if (!user) return;
@@ -459,10 +521,17 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     if (user) {
       refreshCatalog();
       refreshPending();
+      refreshHybridStatus();
     }
-  }, [user, refreshCatalog, refreshPending]);
+  }, [user, refreshCatalog, refreshPending, refreshHybridStatus]);
 
-  const totalPendingCount = pendingSales.length + pendingPurchases.length + pendingExpenditures.length;
+  const hybridPending = hybridStatus?.hybridMode
+    ? (hybridStatus.outbox?.pending ?? 0) + (hybridStatus.outbox?.syncing ?? 0)
+    : 0;
+  const hybridFailed = hybridStatus?.hybridMode ? hybridStatus.outbox?.failed ?? 0 : 0;
+
+  const totalPendingCount =
+    pendingSales.length + pendingPurchases.length + pendingExpenditures.length + hybridPending;
   const failedCount =
     pendingSales.filter(
       (s) =>
@@ -471,13 +540,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         s.syncStatus === 'REAUTH_REQUIRED'
     ).length +
     pendingPurchases.filter((p) => p.syncStatus === 'ERROR').length +
-    pendingExpenditures.filter((e) => e.syncStatus === 'ERROR').length;
+    pendingExpenditures.filter((e) => e.syncStatus === 'ERROR').length +
+    hybridFailed;
 
   const syncState: GlobalSyncStatus = syncing
     ? 'SYNCHRONISING'
     : !isOnline
     ? 'OFFLINE'
-    : failedCount > 0
+    : failedCount > 0 || Boolean(hybridStatus?.hybridMode && hybridStatus.lastError)
     ? 'SYNC_FAILED'
     : totalPendingCount > 0
     ? 'PENDING_RECORDS'
@@ -501,6 +571,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         syncing,
         lastSyncedAt,
         lastSuccessfulSyncAt,
+        hybridStatus,
+        refreshHybridStatus,
+        triggerHybridSync,
         refreshCatalog,
         refreshPending,
         syncNow,
