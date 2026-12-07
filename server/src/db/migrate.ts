@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DbPool, getDb } from './pool.js';
+import { DbPool, getDb, isSqliteDb } from './pool.js';
+import { runSqliteMigrations } from './sqliteSchema.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
@@ -9,6 +10,11 @@ const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
 const MIGRATION_ADVISORY_LOCK_ID = 84729103;
 
 export async function runMigrations(db: DbPool = getDb()): Promise<string[]> {
+  if (isSqliteDb(db)) {
+    await runSqliteMigrations(db);
+    return [];
+  }
+
   const files = (await fs.readdir(MIGRATIONS_DIR))
     .filter((f) => f.endsWith('.sql'))
     .sort();

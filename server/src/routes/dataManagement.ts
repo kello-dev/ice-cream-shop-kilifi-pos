@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/pool.js';
+import { DbExecutor, DbPool, getDb, isSqliteDb } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { recordAudit } from '../utils/audit.js';
@@ -45,66 +45,134 @@ function getBackupDir(): string {
 export async function createVerifiedBackup(category: ClearCategory, actorId: string) {
   const db = getDb();
   const [
+    users,
+    terminals,
+    categories,
+    flavours,
+    products,
+    suppliers,
+    ingredients,
+    recipes,
+    recipeVersions,
+    recipeVersionIngredients,
+    shifts,
+    shiftCashMovements,
     sales,
     saleItems,
     payments,
     splitAllocations,
     unmatchedMpesa,
     inHouseSettlements,
+    openOrders,
+    discountAuthorizations,
     productPurchases,
     purchaseOrders,
     purchaseOrderItems,
     goodsReceipts,
-    dailyExpenditures,
-    shifts,
-    shiftCashMovements,
-    openOrders,
     productStockMovements,
-    productsStock,
+    ingredientStockMovements,
+    dailyExpenditures,
+    openingStockSnapshots,
+    settings,
+    posDevices,
+    deviceOfflineEnrollments,
+    stockDiscrepancies,
+    syncOutbox,
+    syncState,
+    auditLogs,
   ] = await db.transaction(async (tx) => {
-    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    if (!isSqliteDb(db)) {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    }
     return Promise.all([
+      tx.query('SELECT * FROM users'),
+      tx.query('SELECT * FROM terminals'),
+      tx.query('SELECT * FROM categories'),
+      tx.query('SELECT * FROM flavours'),
+      tx.query('SELECT * FROM products'),
+      tx.query('SELECT * FROM suppliers'),
+      tx.query('SELECT * FROM ingredients'),
+      tx.query('SELECT * FROM recipes'),
+      tx.query('SELECT * FROM recipe_versions'),
+      tx.query('SELECT * FROM recipe_version_ingredients'),
+      tx.query('SELECT * FROM shifts'),
+      tx.query('SELECT * FROM shift_cash_movements'),
       tx.query('SELECT * FROM sales'),
       tx.query('SELECT * FROM sale_items'),
       tx.query('SELECT * FROM payments'),
       tx.query('SELECT * FROM sale_split_allocations'),
       tx.query('SELECT * FROM unmatched_mpesa_payments'),
       tx.query('SELECT * FROM in_house_settlements'),
+      tx.query('SELECT * FROM open_orders'),
+      tx.query('SELECT * FROM discount_authorizations'),
       tx.query('SELECT * FROM product_purchases'),
       tx.query('SELECT * FROM purchase_orders'),
       tx.query('SELECT * FROM purchase_order_items'),
       tx.query('SELECT * FROM goods_receipts'),
-      tx.query('SELECT * FROM daily_expenditures'),
-      tx.query('SELECT * FROM shifts'),
-      tx.query('SELECT * FROM shift_cash_movements'),
-      tx.query('SELECT * FROM open_orders'),
       tx.query('SELECT * FROM product_stock_movements'),
-      tx.query('SELECT id, name, stock_units, purchase_unit, consumption_unit, scoops_per_packet FROM products'),
+      tx.query('SELECT * FROM ingredient_stock_movements'),
+      tx.query('SELECT * FROM daily_expenditures'),
+      tx.query('SELECT * FROM opening_stock_snapshots'),
+      tx.query('SELECT * FROM settings'),
+      tx.query('SELECT * FROM pos_devices'),
+      tx.query('SELECT * FROM device_offline_enrollments'),
+      tx.query('SELECT * FROM stock_discrepancies'),
+      tx.query('SELECT * FROM sync_outbox'),
+      tx.query('SELECT * FROM sync_state'),
+      tx.query('SELECT * FROM audit_logs'),
     ]);
   });
 
   const payload = {
-    version: 1,
+    version: 2,
+    format: 'kilifi-pos-self-contained-backup-v2',
     createdAt: new Date().toISOString(),
     createdBy: actorId,
     category,
     tables: {
+      users: users.rows,
+      terminals: terminals.rows,
+      categories: categories.rows,
+      flavours: flavours.rows,
+      products: products.rows,
+      suppliers: suppliers.rows,
+      ingredients: ingredients.rows,
+      recipes: recipes.rows,
+      recipe_versions: recipeVersions.rows,
+      recipe_version_ingredients: recipeVersionIngredients.rows,
+      shifts: shifts.rows,
+      shift_cash_movements: shiftCashMovements.rows,
       sales: sales.rows,
       sale_items: saleItems.rows,
       payments: payments.rows,
       sale_split_allocations: splitAllocations.rows,
       unmatched_mpesa_payments: unmatchedMpesa.rows,
       in_house_settlements: inHouseSettlements.rows,
+      open_orders: openOrders.rows,
+      discount_authorizations: discountAuthorizations.rows,
       product_purchases: productPurchases.rows,
-      purchase_orders: purchaseOrderItems.rows.length || purchaseOrders.rows.length ? purchaseOrders.rows : [],
+      purchase_orders: purchaseOrders.rows,
       purchase_order_items: purchaseOrderItems.rows,
       goods_receipts: goodsReceipts.rows,
-      daily_expenditures: dailyExpenditures.rows,
-      shifts: shifts.rows,
-      shift_cash_movements: shiftCashMovements.rows,
-      open_orders: openOrders.rows,
       product_stock_movements: productStockMovements.rows,
-      products_stock_snapshot: productsStock.rows,
+      ingredient_stock_movements: ingredientStockMovements.rows,
+      daily_expenditures: dailyExpenditures.rows,
+      opening_stock_snapshots: openingStockSnapshots.rows,
+      settings: settings.rows,
+      pos_devices: posDevices.rows,
+      device_offline_enrollments: deviceOfflineEnrollments.rows,
+      stock_discrepancies: stockDiscrepancies.rows,
+      sync_outbox: syncOutbox.rows,
+      sync_state: syncState.rows,
+      audit_logs: auditLogs.rows,
+      products_stock_snapshot: products.rows.map((p: any) => ({
+        id: p.id,
+        name: p.name,
+        stock_units: p.stock_units,
+        purchase_unit: p.purchase_unit,
+        consumption_unit: p.consumption_unit,
+        scoops_per_packet: p.scoops_per_packet,
+      })),
     },
   };
 
@@ -428,32 +496,72 @@ dataManagementRouter.post('/backups/:filename/verify', dataMgmtRateLimiter, (req
   }
 });
 
-const RESTORE_ALLOWED_TABLES = [
-  'shifts',
-  'shift_cash_movements',
-  'sales',
-  'sale_items',
-  'payments',
-  'sale_split_allocations',
-  'in_house_settlements',
-  'unmatched_mpesa_payments',
-  'open_orders',
-  'purchase_orders',
-  'purchase_order_items',
-  'goods_receipts',
-  'product_purchases',
-  'daily_expenditures',
-  'product_stock_movements',
-] as const;
+interface RestoreTableSpec {
+  table: string;
+  conflictKey: 'id' | 'key' | 'jti';
+  jsonColumns?: string[];
+}
+
+const RESTORE_TABLE_SPECS: readonly RestoreTableSpec[] = [
+  { table: 'users', conflictKey: 'id' },
+  { table: 'terminals', conflictKey: 'id' },
+  { table: 'categories', conflictKey: 'id' },
+  { table: 'flavours', conflictKey: 'id' },
+  { table: 'products', conflictKey: 'id' },
+  { table: 'suppliers', conflictKey: 'id' },
+  { table: 'ingredients', conflictKey: 'id' },
+  { table: 'recipes', conflictKey: 'id' },
+  { table: 'recipe_versions', conflictKey: 'id' },
+  { table: 'recipe_version_ingredients', conflictKey: 'id' },
+  { table: 'shifts', conflictKey: 'id' },
+  { table: 'shift_cash_movements', conflictKey: 'id' },
+  { table: 'sales', conflictKey: 'id' },
+  { table: 'sale_items', conflictKey: 'id' },
+  { table: 'payments', conflictKey: 'id', jsonColumns: ['raw_callback', 'provider_payload'] },
+  { table: 'sale_split_allocations', conflictKey: 'id', jsonColumns: ['assigned_items'] },
+  { table: 'unmatched_mpesa_payments', conflictKey: 'id', jsonColumns: ['raw_callback', 'raw_payload'] },
+  { table: 'in_house_settlements', conflictKey: 'id' },
+  { table: 'open_orders', conflictKey: 'id', jsonColumns: ['items'] },
+  { table: 'discount_authorizations', conflictKey: 'jti' },
+  { table: 'product_purchases', conflictKey: 'id' },
+  { table: 'purchase_orders', conflictKey: 'id' },
+  { table: 'purchase_order_items', conflictKey: 'id' },
+  { table: 'goods_receipts', conflictKey: 'id' },
+  { table: 'product_stock_movements', conflictKey: 'id' },
+  { table: 'ingredient_stock_movements', conflictKey: 'id' },
+  { table: 'daily_expenditures', conflictKey: 'id' },
+  { table: 'opening_stock_snapshots', conflictKey: 'id' },
+  { table: 'settings', conflictKey: 'key', jsonColumns: ['value'] },
+  { table: 'pos_devices', conflictKey: 'id' },
+  { table: 'device_offline_enrollments', conflictKey: 'id' },
+  { table: 'stock_discrepancies', conflictKey: 'id' },
+  { table: 'sync_outbox', conflictKey: 'id', jsonColumns: ['payload_json'] },
+  { table: 'sync_state', conflictKey: 'key', jsonColumns: ['value'] },
+  { table: 'audit_logs', conflictKey: 'id', jsonColumns: ['details'] },
+];
+
+const RESTORE_ALLOWED_TABLES = RESTORE_TABLE_SPECS.map((s) => s.table);
 
 const restoreSchema = z.object({
   password: z.string().min(1, 'Administrator password is required'),
   confirmed: z.literal(true),
 });
 
-async function loadSchemaColumnAllowlist(tx: {
-  query: (sql: string, params?: any[]) => Promise<any>;
-}): Promise<Record<string, Set<string>>> {
+async function loadSchemaColumnAllowlist(
+  tx: {
+    query: (sql: string, params?: any[]) => Promise<any>;
+  },
+  db: DbPool = getDb()
+): Promise<Record<string, Set<string>>> {
+  if (isSqliteDb(db)) {
+    const map: Record<string, Set<string>> = {};
+    for (const tableName of RESTORE_ALLOWED_TABLES) {
+      const res = await tx.query(`PRAGMA table_info(${tableName})`);
+      map[tableName] = new Set((res.rows as Array<{ name: string }>).map((r) => r.name));
+    }
+    return map;
+  }
+
   const res = await tx.query(
     `SELECT table_name, column_name
      FROM information_schema.columns
@@ -469,17 +577,20 @@ async function loadSchemaColumnAllowlist(tx: {
 }
 
 async function restoreTableRows(
-  tx: { query: (sql: string, params?: any[]) => Promise<any> },
+  tx: DbExecutor,
   allowlist: Record<string, Set<string>>,
-  tableName: string,
-  rows: Record<string, any>[],
-  jsonColumns: string[] = []
+  spec: RestoreTableSpec,
+  rows: Record<string, any>[]
 ) {
+  const { table: tableName, conflictKey, jsonColumns = [] } = spec;
   const allowedCols = allowlist[tableName];
   if (!allowedCols) {
     throw Object.assign(new Error(`Invalid restore table: ${tableName}`), { statusCode: 400 });
   }
   for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw Object.assign(new Error(`Invalid row structure in backup table ${tableName}`), { statusCode: 400 });
+    }
     const cols = Object.keys(row);
     if (cols.length === 0) continue;
     for (const col of cols) {
@@ -490,16 +601,151 @@ async function restoreTableRows(
       }
     }
     const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(',');
-    const values = cols.map((col) =>
-      jsonColumns.includes(col) && row[col] !== null && typeof row[col] === 'object'
+    const values = cols.map((col) => {
+      if (tableName === 'open_orders' && col === 'discount_authorization_jti') {
+        return null;
+      }
+      return jsonColumns.includes(col) && row[col] !== null && typeof row[col] === 'object'
         ? JSON.stringify(row[col])
-        : row[col]
-    );
+        : row[col];
+    });
     await tx.query(
-      `INSERT INTO ${tableName} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT (id) DO NOTHING`,
+      `INSERT INTO ${tableName} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT (${conflictKey}) DO NOTHING`,
       values
     );
   }
+}
+
+export async function restoreVerifiedBackupFromFile(
+  db: DbPool,
+  filePath: string
+): Promise<{
+  sha256: string;
+  version: number;
+  restoredCounts: Record<string, number>;
+}> {
+  if (!fs.existsSync(filePath)) {
+    throw Object.assign(new Error('Backup file not found'), { statusCode: 404 });
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const actualSha256 = crypto.createHash('sha256').update(raw).digest('hex');
+  const shaSidecarPath = `${filePath}.sha256`;
+  if (!fs.existsSync(shaSidecarPath)) {
+    throw Object.assign(new Error('Backup integrity check failed (missing SHA-256 sidecar)'), {
+      statusCode: 400,
+    });
+  }
+  const expectedFull = fs.readFileSync(shaSidecarPath, 'utf8').trim();
+  if (expectedFull !== actualSha256) {
+    throw Object.assign(new Error('Backup integrity check failed (SHA-256 mismatch)'), {
+      statusCode: 400,
+    });
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Backup file is corrupted (invalid JSON)'), { statusCode: 400 });
+  }
+
+  const version = Number(parsed?.version ?? 1);
+  if (!parsed || typeof parsed !== 'object' || !parsed.tables || typeof parsed.tables !== 'object') {
+    throw Object.assign(new Error('Backup integrity check failed (missing tables payload)'), {
+      statusCode: 400,
+    });
+  }
+  if (![1, 2].includes(version)) {
+    throw Object.assign(new Error(`Unsupported backup format version: ${parsed?.version}`), {
+      statusCode: 400,
+    });
+  }
+
+  const tables = parsed.tables as Record<string, unknown>;
+  const getRows = (name: string): Record<string, any>[] => {
+    const val = tables[name];
+    if (val === undefined || val === null) return [];
+    if (!Array.isArray(val)) {
+      throw Object.assign(new Error(`Backup table "${name}" is malformed (expected array)`), {
+        statusCode: 400,
+      });
+    }
+    return val as Record<string, any>[];
+  };
+
+  const restoredCounts: Record<string, number> = {};
+
+  await db.transaction(async (tx) => {
+    const hasChildOps =
+      getRows('sales').length > 0 ||
+      getRows('shifts').length > 0 ||
+      getRows('sale_items').length > 0 ||
+      getRows('product_purchases').length > 0 ||
+      getRows('daily_expenditures').length > 0;
+
+    if (hasChildOps) {
+      const existingUsers = await tx.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM users');
+      const existingProducts = await tx.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM products');
+      const hasUsers = getRows('users').length > 0 || Number(existingUsers.rows[0]?.count ?? 0) > 0;
+      const hasProducts =
+        getRows('products').length > 0 || Number(existingProducts.rows[0]?.count ?? 0) > 0;
+
+      if (!hasUsers || (getRows('sale_items').length + getRows('product_purchases').length > 0 && !hasProducts)) {
+        throw Object.assign(
+          new Error(
+            'Backup is incomplete for restoration into an empty database: missing required parent records (users/categories/products).'
+          ),
+          { statusCode: 400 }
+        );
+      }
+    }
+
+    const allowlist = await loadSchemaColumnAllowlist(tx, db);
+    for (const spec of RESTORE_TABLE_SPECS) {
+      const rows = getRows(spec.table);
+      restoredCounts[spec.table] = rows.length;
+      if (rows.length > 0) {
+        await restoreTableRows(tx, allowlist, spec, rows);
+      }
+    }
+
+    for (const order of getRows('open_orders')) {
+      if (order?.id && order?.discount_authorization_jti) {
+        await tx.query(
+          'UPDATE open_orders SET discount_authorization_jti = $2 WHERE id = $1',
+          [order.id, order.discount_authorization_jti]
+        );
+      }
+    }
+
+    for (const spec of RESTORE_TABLE_SPECS) {
+      const expected = restoredCounts[spec.table] ?? 0;
+      if (expected === 0) continue;
+      const countRes = await tx.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM ${spec.table}`
+      );
+      const actual = Number(countRes.rows[0]?.count ?? 0);
+      if (actual < expected) {
+        throw new Error(
+          `Backup restoration verification failed for ${spec.table}: expected >= ${expected}, got ${actual}`
+        );
+      }
+    }
+
+    if (isSqliteDb(db)) {
+      const fkCheck = await tx.query('PRAGMA foreign_key_check');
+      if (fkCheck.rows.length > 0) {
+        throw Object.assign(
+          new Error(
+            `Backup restoration failed referential integrity check (${fkCheck.rows.length} foreign key violation(s)).`
+          ),
+          { statusCode: 400 }
+        );
+      }
+    }
+  });
+
+  return { sha256: actualSha256, version, restoredCounts };
 }
 
 dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, async (req, res, next) => {
@@ -570,44 +816,25 @@ dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, asy
     // Create a pre-restore safety snapshot before modifying database state
     const preRestoreBackup = await createVerifiedBackup('ALL', req.user!.id);
 
-    await db.transaction(async (tx) => {
-      const allowlist = await loadSchemaColumnAllowlist(tx);
-      await restoreTableRows(tx, allowlist, 'shifts', t.shifts || []);
-      await restoreTableRows(tx, allowlist, 'shift_cash_movements', t.shift_cash_movements || []);
-      await restoreTableRows(tx, allowlist, 'sales', t.sales || []);
-      await restoreTableRows(tx, allowlist, 'sale_items', t.sale_items || []);
-      await restoreTableRows(tx, allowlist, 'payments', t.payments || [], ['raw_callback', 'provider_payload']);
-      await restoreTableRows(tx, allowlist, 'sale_split_allocations', t.sale_split_allocations || [], ['assigned_items']);
-      await restoreTableRows(tx, allowlist, 'in_house_settlements', t.in_house_settlements || []);
-      await restoreTableRows(tx, allowlist, 'unmatched_mpesa_payments', t.unmatched_mpesa_payments || [], ['raw_callback']);
-      await restoreTableRows(tx, allowlist, 'open_orders', t.open_orders || [], ['items']);
-      await restoreTableRows(tx, allowlist, 'purchase_orders', t.purchase_orders || []);
-      await restoreTableRows(tx, allowlist, 'purchase_order_items', t.purchase_order_items || []);
-      await restoreTableRows(tx, allowlist, 'goods_receipts', t.goods_receipts || []);
-      await restoreTableRows(tx, allowlist, 'product_purchases', t.product_purchases || []);
-      await restoreTableRows(tx, allowlist, 'daily_expenditures', t.daily_expenditures || []);
-      await restoreTableRows(tx, allowlist, 'product_stock_movements', t.product_stock_movements || []);
+    const restoreResult = await restoreVerifiedBackupFromFile(db, filePath);
 
-      await recordAudit(
-        {
-          actorId: req.user!.id,
-          action: 'DATA_MANAGEMENT_RESTORE',
-          entityType: 'operational_data',
-          details: { backupFile: filename, sha256: actualSha256 },
-        },
-        tx
-      );
+    await recordAudit({
+      actorId: req.user!.id,
+      action: 'DATA_MANAGEMENT_RESTORE',
+      entityType: 'operational_data',
+      details: { backupFile: filename, sha256: restoreResult.sha256, version: restoreResult.version },
     });
 
     res.json({
       success: true,
       restoredFrom: filename,
-      sha256: actualSha256,
+      sha256: restoreResult.sha256,
+      version: restoreResult.version,
       preRestoreBackup: preRestoreBackup.filename,
     });
   } catch (err: any) {
-    if (err?.statusCode === 400) {
-      res.status(400).json({ error: err.message });
+    if (err?.statusCode === 400 || err?.statusCode === 404) {
+      res.status(err.statusCode).json({ error: err.message });
       return;
     }
     next(err);

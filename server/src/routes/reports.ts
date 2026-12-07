@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { getDb } from '../db/pool.js';
+import { getDb, isSqliteDb } from '../db/pool.js';
+import { periodExpr } from '../db/sqlDialect.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { escapeCsvCell, parseDateQueryParam } from '../utils/validation.js';
 
@@ -131,7 +132,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
           params
         ),
     db.query(
-      `SELECT TO_CHAR(DATE_TRUNC('day', s.sold_at), 'YYYY-MM-DD') AS period,
+      `SELECT ${periodExpr('s.sold_at', 'day', isSqliteDb(db))} AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s
@@ -140,7 +141,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       cashierParams
     ),
     db.query(
-      `SELECT TO_CHAR(DATE_TRUNC('week', s.sold_at), 'IYYY-"W"IW') AS period,
+      `SELECT ${periodExpr('s.sold_at', 'week', isSqliteDb(db))} AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s
@@ -149,7 +150,7 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       cashierParams
     ),
     db.query(
-      `SELECT TO_CHAR(DATE_TRUNC('month', s.sold_at), 'YYYY-MM') AS period,
+      `SELECT ${periodExpr('s.sold_at', 'month', isSqliteDb(db))} AS period,
               COUNT(*)::int AS orders,
               COALESCE(SUM(s.total_amount), 0)::float AS revenue
        FROM sales s

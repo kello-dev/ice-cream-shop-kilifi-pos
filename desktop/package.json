@@ -21,6 +21,7 @@
     "files": [
       "main.cjs",
       "ipcSecurity.cjs",
+      "networkPolicy.cjs",
       "preload.cjs",
       "setup.html",
       "offline.html",

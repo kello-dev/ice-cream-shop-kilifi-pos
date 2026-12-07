@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb } from '../db/pool.js';
+import { getDb, isSqliteDb } from '../db/pool.js';
+import { periodExpr } from '../db/sqlDialect.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
 import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
@@ -343,7 +344,7 @@ expendituresRouter.get('/reports', requireRole('ADMIN', 'MANAGER'), async (req, 
         params
       ),
       db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('day', submitted_at), 'YYYY-MM-DD') AS period,
+        `SELECT ${periodExpr('submitted_at', 'day', isSqliteDb(db))} AS period,
                 COUNT(*)::int AS count,
                 COALESCE(SUM(total_cost), 0)::float AS total
          FROM daily_expenditures
@@ -352,7 +353,7 @@ expendituresRouter.get('/reports', requireRole('ADMIN', 'MANAGER'), async (req, 
         params
       ),
       db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('week', submitted_at), 'IYYY-"W"IW') AS period,
+        `SELECT ${periodExpr('submitted_at', 'week', isSqliteDb(db))} AS period,
                 COUNT(*)::int AS count,
                 COALESCE(SUM(total_cost), 0)::float AS total
          FROM daily_expenditures
@@ -361,7 +362,7 @@ expendituresRouter.get('/reports', requireRole('ADMIN', 'MANAGER'), async (req, 
         params
       ),
       db.query(
-        `SELECT TO_CHAR(DATE_TRUNC('month', submitted_at), 'YYYY-MM') AS period,
+        `SELECT ${periodExpr('submitted_at', 'month', isSqliteDb(db))} AS period,
                 COUNT(*)::int AS count,
                 COALESCE(SUM(total_cost), 0)::float AS total
          FROM daily_expenditures

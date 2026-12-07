@@ -15,6 +15,8 @@ export interface StartServerOptions {
   host?: string;
   useEmbeddedPg?: boolean;
   pgliteDataDir?: string;
+  useEmbeddedSqlite?: boolean;
+  sqliteDbPath?: string;
 }
 
 export interface RunningServer {
@@ -26,11 +28,31 @@ export interface RunningServer {
 
 export async function startServer(options: StartServerOptions = {}): Promise<RunningServer> {
   const useEmbeddedPg = options.useEmbeddedPg ?? process.env.USE_EMBEDDED_PG === 'true';
-  const pgliteDataDir = options.pgliteDataDir || env.pgliteDataDir;
+  const useEmbeddedSqlite =
+    options.useEmbeddedSqlite ??
+    (!useEmbeddedPg &&
+      (process.env.USE_EMBEDDED_SQLITE === 'true' ||
+        (process.env.HYBRID_LOCAL_MODE === 'true' && process.env.USE_EMBEDDED_SQLITE !== 'false')));
+  const pgliteDataDir = options.pgliteDataDir || process.env.PGLITE_DATA_DIR?.trim() || env.pgliteDataDir;
+  const sqliteDbPath = options.sqliteDbPath || process.env.SQLITE_DB_PATH?.trim() || env.sqliteDbPath;
   const host = options.host || env.host;
   const requestedPort = options.port ?? env.port;
 
-  if (useEmbeddedPg) {
+  if (useEmbeddedSqlite) {
+    const { createEmbeddedSqlitePool } = await import('./db/sqliteAdapter.js');
+    const { migratePgliteToSqliteIfNeeded } = await import('./db/pgliteToSqliteMigrator.js');
+    const localDb = await createEmbeddedSqlitePool(sqliteDbPath);
+    const migrationRes = await migratePgliteToSqliteIfNeeded({
+      sqliteDb: localDb,
+      pgliteDataDir,
+      backupDir: process.env.BACKUP_DIR?.trim() || env.backupDir || undefined,
+    });
+    if (migrationRes.status === 'migrated_from_pglite' || migrationRes.status === 'migrated_from_backup') {
+      console.log(`Migrated legacy data to SQLite (${migrationRes.status}) from ${migrationRes.sourcePath}`);
+    }
+    setDb(localDb);
+    console.log(`Using embedded local SQLite database at ${sqliteDbPath}`);
+  } else if (useEmbeddedPg) {
     const { createEmbeddedPglitePool } = await import('./db/pgliteAdapter.js');
     const localDb = await createEmbeddedPglitePool(pgliteDataDir);
     setDb(localDb);

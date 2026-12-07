@@ -1,11 +1,36 @@
-const { app, BrowserWindow, Menu, ipcMain, shell, utilityProcess } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, shell, utilityProcess, session } = require('electron');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
+const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
+
+let acceptanceProfile = null;
+try {
+  const acceptanceProfilePath = path.join(__dirname, 'acceptance-profile.json');
+  if (fs.existsSync(acceptanceProfilePath)) {
+    acceptanceProfile = JSON.parse(fs.readFileSync(acceptanceProfilePath, 'utf8'));
+  }
+} catch {
+  acceptanceProfile = null;
+}
 
 if (process.env.KILIFI_USER_DATA_DIR && process.env.KILIFI_USER_DATA_DIR.trim()) {
   app.setPath('userData', path.resolve(process.env.KILIFI_USER_DATA_DIR.trim()));
+} else if (acceptanceProfile && acceptanceProfile.userDataDirName) {
+  const localAppData = process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local');
+  const isolatedUserData = path.join(localAppData, acceptanceProfile.userDataDirName);
+  fs.mkdirSync(isolatedUserData, { recursive: true });
+  app.setPath('userData', isolatedUserData);
+  const isolatedTemp = path.join(isolatedUserData, acceptanceProfile.tempDirName || 'tmp');
+  fs.mkdirSync(isolatedTemp, { recursive: true });
+  app.setPath('temp', isolatedTemp);
+}
+
+try {
+  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
+} catch {
+  // ignore if unsupported
 }
 
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
@@ -16,30 +41,53 @@ if (!gotSingleInstanceLock) {
   app.quit();
 }
 
+function isProductionRemoteBlocked() {
+  return Boolean(acceptanceProfile && acceptanceProfile.blockProductionRemote === true);
+}
+
+function validatePolicyServerUrl(raw) {
+  const baseValidated = validateServerUrl(raw);
+  if (isProductionRemoteBlocked()) {
+    return validateLoopbackOnlyUrl(baseValidated);
+  }
+  return baseValidated;
+}
+
 function loadConfig() {
+  const blocked = isProductionRemoteBlocked();
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
       if (parsed && typeof parsed.serverUrl === 'string' && parsed.serverUrl.trim()) {
-        return { serverUrl: validateServerUrl(parsed.serverUrl) };
+        return { serverUrl: validatePolicyServerUrl(parsed.serverUrl) };
       }
     }
   } catch {
-    // ignore corrupt/insecure config and fall back to default
+    // ignore corrupt/insecure/blocked config and fall back to safe default
   }
   const envUrl = process.env.KILIFI_POS_URL ? process.env.KILIFI_POS_URL.trim() : '';
   if (envUrl) {
     try {
-      return { serverUrl: validateServerUrl(envUrl) };
+      return { serverUrl: validatePolicyServerUrl(envUrl) };
     } catch {
-      return { serverUrl: '' };
+      return {
+        serverUrl: blocked ? validateLoopbackOnlyUrl(acceptanceProfile.defaultRemoteServerUrl || 'http://127.0.0.1:4099') : '',
+      };
     }
+  }
+  if (blocked) {
+    return {
+      serverUrl: validateLoopbackOnlyUrl(acceptanceProfile.defaultRemoteServerUrl || 'http://127.0.0.1:4099'),
+    };
   }
   return { serverUrl: 'https://ice-cream-shop-kilifi-pos.onrender.com' };
 }
 
-function saveConfig(serverUrl) {
-  const normalized = validateServerUrl(serverUrl);
+async function saveConfig(serverUrl) {
+  const normalized = validatePolicyServerUrl(serverUrl);
+  if (isProductionRemoteBlocked()) {
+    await verifyLoopbackDestination(normalized);
+  }
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify({ serverUrl: normalized }, null, 2));
   return normalized;
@@ -152,9 +200,13 @@ async function startLocalBackend() {
   }
 
   const userDataDir = app.getPath('userData');
-  const pgliteDataDir = path.join(userDataDir, 'pgdata');
+  const pgliteDataDir =
+    acceptanceProfile && acceptanceProfile.disableLegacyPgliteLookup
+      ? path.join(userDataDir, 'pgdata-isolated')
+      : path.join(userDataDir, 'pgdata');
+  const sqliteDbPath = path.join(userDataDir, 'kilifi-pos.sqlite');
   const backupDir = path.join(userDataDir, 'backups');
-  fs.mkdirSync(pgliteDataDir, { recursive: true });
+  const tempDir = app.getPath('temp');
   fs.mkdirSync(backupDir, { recursive: true });
 
   const identity = ensureHybridIdentity();
@@ -164,16 +216,21 @@ async function startLocalBackend() {
     ...process.env,
     NODE_ENV: 'production',
     HYBRID_LOCAL_MODE: 'true',
-    USE_EMBEDDED_PG: 'true',
+    USE_EMBEDDED_SQLITE: 'true',
+    USE_EMBEDDED_PG: 'false',
     HOST: '127.0.0.1',
     PORT: '0',
     DEVICE_ID: identity.deviceId,
     JWT_SECRET: identity.jwtSecret,
+    SQLITE_DB_PATH: sqliteDbPath,
     PGLITE_DATA_DIR: pgliteDataDir,
     BACKUP_DIR: backupDir,
+    TMP: tempDir,
+    TEMP: tempDir,
     CLIENT_DIST_DIR: resolveClientDistDir(),
     APP_VERSION: app.getVersion(),
     REMOTE_SERVER_URL: serverUrl || '',
+    ACCEPTANCE_BLOCK_PRODUCTION_REMOTE: isProductionRemoteBlocked() ? 'true' : 'false',
   };
 
   return new Promise((resolve, reject) => {
@@ -207,12 +264,30 @@ async function startLocalBackend() {
       }
     });
 
+    let stdoutBuf = '';
     if (child.stdout) {
       child.stdout.on('data', (chunk) => {
-        const text = String(chunk);
-        const match = text.match(/KILIFI_POS_READY:([^\s:]+):(\d+)/);
-        if (match) {
-          handleReady(match[1], Number(match[2]));
+        stdoutBuf += String(chunk);
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() || '';
+        for (const line of lines) {
+          const jsonMatch = line.match(/KILIFI_POS_READY:(\{[^\r\n]+\})/);
+          if (jsonMatch) {
+            try {
+              const parsed = JSON.parse(jsonMatch[1]);
+              if (parsed && parsed.port) {
+                handleReady(parsed.host || '127.0.0.1', Number(parsed.port));
+                return;
+              }
+            } catch {
+              // fall through to colon format
+            }
+          }
+          const colonMatch = line.match(/KILIFI_POS_READY:([^\s:]+):(\d+)/);
+          if (colonMatch) {
+            handleReady(colonMatch[1], Number(colonMatch[2]));
+            return;
+          }
         }
       });
     }
@@ -364,7 +439,7 @@ ipcMain.handle('save-server-url', async (event, url) => {
     allowConfiguredOrigin: false,
     mainWebContents: mainWindow?.webContents ?? null,
   });
-  const saved = saveConfig(url);
+  const saved = await saveConfig(url);
   await stopLocalBackend();
   await loadConfiguredApp();
   return saved;
@@ -404,6 +479,8 @@ ipcMain.handle('get-hybrid-info', (event) => {
     localOrigin,
     userDataDir: app.getPath('userData'),
     appVersion: app.getVersion(),
+    blockProductionRemote: isProductionRemoteBlocked(),
+    acceptanceProfile: Boolean(acceptanceProfile && acceptanceProfile.acceptanceProfile),
   };
 });
 
@@ -427,6 +504,20 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  if (isProductionRemoteBlocked()) {
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+      const url = String(details.url || '');
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        try {
+          validateLoopbackOnlyUrl(url);
+        } catch {
+          callback({ cancel: true });
+          return;
+        }
+      }
+      callback({ cancel: false });
+    });
+  }
   createMenu();
   createWindow();
   app.on('activate', () => {

@@ -14,6 +14,8 @@ import { hashPassword, verifyPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
 import { DISCOUNT_AUTH_TTL_SECONDS, signDiscountAuthToken } from '../utils/discountAuth.js';
 import { escapeHtml } from '../utils/validation.js';
+import { getHybridDeviceConfig, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import { assertAcceptanceNetworkAllowed, createAcceptanceGuardedFetch } from '../security/acceptanceNetworkPolicy.js';
 
 export const authRouter = Router();
 
@@ -51,6 +53,186 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
     }
 
     const { username, password, terminalId, terminalName } = parsed.data;
+
+    if (isHybridLocalEnabled()) {
+      const cfg = await getHybridDeviceConfig();
+      if (cfg?.revoked) {
+        res.status(401).json({
+          error: 'Offline enrollment missing, expired, or revoked. Please connect to the central server.',
+          code: 'DEVICE_REVOKED',
+        });
+        return;
+      }
+
+      if (cfg && cfg.remoteServerUrl) {
+        let baseUrl: string;
+        try {
+          baseUrl = await assertAcceptanceNetworkAllowed(cfg.remoteServerUrl);
+        } catch (policyErr: any) {
+          res.status(403).json({
+            error: policyErr?.message || 'Blocked by acceptance network policy.',
+            code: 'ACCEPTANCE_NETWORK_BLOCKED',
+          });
+          return;
+        }
+
+        const guardedFetch = createAcceptanceGuardedFetch(fetch);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        let centralRes: Response | null = null;
+        try {
+          centralRes = await guardedFetch(`${baseUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password, terminalId, terminalName }),
+            signal: controller.signal,
+          });
+        } catch {
+          centralRes = null;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        if (!centralRes) {
+          res.status(503).json({
+            error: 'Central server is unreachable.',
+            code: 'CENTRAL_UNREACHABLE',
+          });
+          return;
+        }
+
+        const centralBody = (await centralRes.json().catch(() => ({}))) as any;
+
+        if (centralRes.status === 401 || centralRes.status === 403) {
+          await recordAudit({
+            actorId: null,
+            action: 'USER_LOGIN_FAILED',
+            entityType: 'user',
+            entityId: null,
+            details: { username, reason: 'central_rejected', status: centralRes.status },
+            terminalId: terminalId ?? null,
+          }).catch(() => {});
+          res.status(centralRes.status).json({
+            error: centralBody?.error || 'Invalid username or password',
+            code: centralBody?.code || 'CENTRAL_AUTH_REJECTED',
+            centralRejected: true,
+          });
+          return;
+        }
+
+        if (centralRes.status >= 500) {
+          await recordAudit({
+            actorId: null,
+            action: 'USER_LOGIN_FAILED',
+            entityType: 'user',
+            entityId: null,
+            details: { username, reason: 'central_5xx', status: centralRes.status },
+            terminalId: terminalId ?? null,
+          }).catch(() => {});
+          res.status(503).json({
+            error: 'Central authentication server returned a server error. Please retry.',
+            code: 'CENTRAL_SERVER_ERROR',
+          });
+          return;
+        }
+
+        if (!centralRes.ok) {
+          await recordAudit({
+            actorId: null,
+            action: 'USER_LOGIN_FAILED',
+            entityType: 'user',
+            entityId: null,
+            details: { username, reason: 'central_rejected', status: centralRes.status },
+            terminalId: terminalId ?? null,
+          }).catch(() => {});
+          res.status(centralRes.status).json({
+            error: centralBody?.error || 'Authentication rejected by central server.',
+            code: centralBody?.code || 'CENTRAL_AUTH_REJECTED',
+            centralRejected: true,
+          });
+          return;
+        }
+
+        if (!centralBody?.user?.id) {
+          res.status(502).json({
+            error: 'Invalid response from central authentication server.',
+            code: 'CENTRAL_INVALID_RESPONSE',
+          });
+          return;
+        }
+
+        {
+          const cu = centralBody.user;
+          const db = getDb();
+          const localHash = await hashPassword(password);
+          await db.query(
+            `INSERT INTO users (
+              id, username, full_name, email, email_verified, password_hash, role, is_active,
+              can_manage_products, can_manage_inventory, can_authorize_discounts,
+              can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts, token_version
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 1)
+            ON CONFLICT (id) DO UPDATE SET
+              username = EXCLUDED.username,
+              full_name = EXCLUDED.full_name,
+              email = EXCLUDED.email,
+              email_verified = EXCLUDED.email_verified,
+              password_hash = EXCLUDED.password_hash,
+              role = EXCLUDED.role,
+              is_active = EXCLUDED.is_active,
+              can_manage_products = EXCLUDED.can_manage_products,
+              can_manage_inventory = EXCLUDED.can_manage_inventory,
+              can_authorize_discounts = EXCLUDED.can_authorize_discounts,
+              can_manage_recipes = EXCLUDED.can_manage_recipes,
+              can_manage_suppliers_purchases = EXCLUDED.can_manage_suppliers_purchases,
+              can_manage_shifts = EXCLUDED.can_manage_shifts`,
+            [
+              cu.id,
+              cu.username,
+              cu.full_name,
+              cu.email ?? null,
+              Boolean(cu.email_verified),
+              localHash,
+              cu.role,
+              Boolean(cu.is_active ?? true),
+              Boolean(cu.can_manage_products),
+              Boolean(cu.can_manage_inventory),
+              Boolean(cu.can_authorize_discounts),
+              Boolean(cu.can_manage_recipes),
+              Boolean(cu.can_manage_suppliers_purchases),
+              Boolean(cu.can_manage_shifts),
+            ]
+          );
+
+          const localTvRes = await db.query<{ token_version: number }>(
+            'SELECT COALESCE(token_version, 1) AS token_version FROM users WHERE id = $1',
+            [cu.id]
+          );
+          const localTv = Number(localTvRes.rows[0]?.token_version ?? 1);
+
+          if (terminalId) {
+            await db.query(
+              `INSERT INTO terminals (terminal_code, name, last_seen_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (terminal_code) DO UPDATE SET last_seen_at = NOW()`,
+              [terminalId, terminalName || `Terminal ${terminalId}`]
+            );
+          }
+
+          const token = signAuthToken({ id: cu.id, role: cu.role, token_version: localTv });
+          await recordAudit({
+            actorId: cu.id,
+            action: 'USER_LOGIN',
+            entityType: 'user',
+            entityId: cu.id,
+            details: { authMode: 'ONLINE' },
+            terminalId: terminalId ?? null,
+          });
+          res.json({ token, user: cu, offlineAuth: false, authMode: 'ONLINE' });
+          return;
+        }
+      }
+    }
+
     const result = await getDb().query<{
       id: string;
       username: string;

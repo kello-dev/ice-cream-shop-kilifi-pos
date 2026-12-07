@@ -12,9 +12,14 @@ export interface DbExecutor {
 }
 
 export interface DbPool extends DbExecutor {
+  dialect?: 'postgres' | 'sqlite';
   transaction<T>(fn: (client: DbExecutor) => Promise<T>): Promise<T>;
   close(): Promise<void>;
   exec(sql: string): Promise<void>;
+}
+
+export function isSqliteDb(db: DbPool = getDb()): boolean {
+  return db.dialect === 'sqlite';
 }
 
 export interface PgSslConfigOptions {

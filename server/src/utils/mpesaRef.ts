@@ -1,4 +1,4 @@
-import { DbExecutor } from '../db/pool.js';
+import { DbExecutor, isSqliteDb } from '../db/pool.js';
 
 export const MPESA_REF_REGEX = /^[A-Z0-9][A-Z0-9_-]{4,63}$/;
 
@@ -11,6 +11,7 @@ export function normalizeAndValidateMpesaRef(raw: string): string | null {
 }
 
 export async function lockMpesaRef(tx: DbExecutor, normalizedRef: string): Promise<void> {
+  if (isSqliteDb()) return;
   await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [normalizedRef]);
 }
 

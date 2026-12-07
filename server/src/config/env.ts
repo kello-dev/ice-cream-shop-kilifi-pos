@@ -32,6 +32,10 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
     remoteServerUrl: source.REMOTE_SERVER_URL?.trim() || '',
     appVersion: source.APP_VERSION?.trim() || '1.0.0',
     pgliteDataDir: source.PGLITE_DATA_DIR?.trim() || './.pglite-data',
+    sqliteDbPath: source.SQLITE_DB_PATH?.trim() || './.sqlite-data/kilifi-pos.sqlite',
+    useEmbeddedSqlite:
+      source.USE_EMBEDDED_SQLITE === 'true' ||
+      (hybridLocalMode && source.USE_EMBEDDED_PG !== 'true' && source.USE_EMBEDDED_SQLITE !== 'false'),
     backupDir: source.BACKUP_DIR?.trim() || '',
     clientDistDir: source.CLIENT_DIST_DIR?.trim() || '',
     databaseUrl: source.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/kilifi_pos',

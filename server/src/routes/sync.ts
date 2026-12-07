@@ -3,7 +3,7 @@ import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/pool.js';
+import { getDb, isSqliteDb } from '../db/pool.js';
 import { AuthenticatedUser, requireAuth, requireRole } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { processSale, ServiceError } from '../services/salesService.js';
@@ -12,7 +12,105 @@ import { round4, round6 } from '../utils/units.js';
 
 export const syncRouter = Router();
 
-syncRouter.use(requireAuth);
+const UUID_FORMAT_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const DEVICE_SYNC_PATHS = new Set([
+  '/snapshot',
+  '/identities/sync',
+  '/transactions',
+  '/purchases',
+  '/expenditures',
+  '/shifts',
+  '/in-house-settlements',
+  '/stock-adjustments',
+]);
+
+syncRouter.use(async (req, res, next) => {
+  try {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const hasDeviceIdHeader = Object.prototype.hasOwnProperty.call(req.headers, 'x-device-id');
+    const deviceIdHeader = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
+    const hasDeviceTokenHeader = Object.prototype.hasOwnProperty.call(req.headers, 'x-device-token');
+    const deviceTokenHeader =
+      typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
+
+    if (authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7);
+      try {
+        const payload = jwt.verify(token, env.jwtSecret) as { sub: string; role: string; token_version?: number };
+        const userRes = await getDb().query<AuthenticatedUser & { is_active: boolean; token_version: number }>(
+          `SELECT id, username, full_name, role, is_active, COALESCE(token_version, 1) AS token_version,
+                  can_manage_products, can_manage_inventory, can_authorize_discounts,
+                  can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+           FROM users WHERE id = $1`,
+          [payload.sub]
+        );
+        const user = userRes.rows[0];
+        if (user && user.is_active && Number(user.token_version ?? 1) === Number(payload.token_version ?? 1)) {
+          req.user = user;
+          next();
+          return;
+        }
+      } catch {
+        // Token may be signed by a remote desktop device's own local jwtSecret; fall through to device auth if applicable.
+      }
+    }
+
+    if (DEVICE_SYNC_PATHS.has(req.path) && (hasDeviceIdHeader || hasDeviceTokenHeader)) {
+      if (!deviceIdHeader || !UUID_FORMAT_REGEX.test(deviceIdHeader)) {
+        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+        return;
+      }
+
+      const devRes = await getDb().query<{
+        id: string;
+        device_token_hash: string;
+        is_active: boolean;
+        revoked_at: string | null;
+        enrolled_by: string | null;
+      }>('SELECT id, device_token_hash, is_active, revoked_at, enrolled_by FROM pos_devices WHERE id = $1', [
+        deviceIdHeader,
+      ]);
+      const dev = devRes.rows[0];
+      if (!dev || !dev.is_active || dev.revoked_at) {
+        res.status(403).json({
+          error: 'This POS device has been revoked or is not enrolled.',
+          code: 'DEVICE_REVOKED',
+        });
+        return;
+      }
+      const tokenHash = crypto.createHash('sha256').update(deviceTokenHeader).digest('hex');
+      if (!deviceTokenHeader || tokenHash !== dev.device_token_hash) {
+        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+        return;
+      }
+      if (!dev.enrolled_by) {
+        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+        return;
+      }
+      const enrUserRes = await getDb().query<AuthenticatedUser & { is_active: boolean }>(
+        `SELECT id, username, full_name, role, is_active,
+                can_manage_products, can_manage_inventory, can_authorize_discounts,
+                can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+         FROM users WHERE id = $1`,
+        [dev.enrolled_by]
+      );
+      const enrUser = enrUserRes.rows[0];
+      if (!enrUser || !enrUser.is_active) {
+        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+        return;
+      }
+      req.user = enrUser;
+      next();
+      return;
+    }
+
+    requireAuth(req, res, next);
+  } catch (err) {
+    console.error('Sync authentication middleware error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({ error: 'Authentication service temporarily unavailable.' });
+  }
+});
 
 const syncRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
@@ -686,18 +784,111 @@ syncRouter.post('/devices/:id/revoke', requireRole('ADMIN'), async (req, res, ne
   }
 });
 
+syncRouter.post('/identities/sync', syncRateLimiter, async (req, res, next) => {
+  try {
+    const devCheck = await verifyOptionalSyncDevice(req, res);
+    if (!devCheck.ok) return;
+    if (!devCheck.deviceId) {
+      res.status(403).json({ error: 'Device credentials are required.', code: 'DEVICE_UNAUTHORIZED' });
+      return;
+    }
+
+    const db = getDb();
+    const devRes = await db.query<{
+      id: string;
+      device_token_hash: string;
+      is_active: boolean;
+      revoked_at: string | null;
+    }>('SELECT id, device_token_hash, is_active, revoked_at FROM pos_devices WHERE id = $1', [devCheck.deviceId]);
+    const dev = devRes.rows[0];
+    if (!dev || !dev.is_active || dev.revoked_at) {
+      res.status(403).json({
+        error: 'This POS device has been revoked or is not enrolled.',
+        code: 'DEVICE_REVOKED',
+      });
+      return;
+    }
+
+    const ttlDays = Math.min(90, Math.max(1, Number(process.env.HYBRID_OFFLINE_TTL_DAYS || 30)));
+    const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
+
+    const summary = await db.transaction(async (tx) => {
+      const usersRes = await tx.query<{ id: string; password_hash: string; is_active: boolean }>(
+        'SELECT id, password_hash, is_active FROM users'
+      );
+
+      let activeCount = 0;
+      const deactivatedIds: string[] = [];
+
+      for (const u of usersRes.rows) {
+        if (!u.is_active) {
+          deactivatedIds.push(u.id);
+          continue;
+        }
+        activeCount += 1;
+        const deviceBoundVerifier = crypto
+          .createHmac('sha256', dev.device_token_hash)
+          .update(`${dev.id}:${u.id}:${u.password_hash}`)
+          .digest('hex');
+        const packedVerifier = JSON.stringify({
+          alg: 'pghash+hmac-v1',
+          hash: u.password_hash,
+          binding: deviceBoundVerifier,
+        });
+
+        await tx.query(
+          `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
+           VALUES ($1, $2, $3, $4, NULL)
+           ON CONFLICT (device_id, user_id) DO UPDATE SET
+             offline_verifier_hash = EXCLUDED.offline_verifier_hash,
+             expires_at = EXCLUDED.expires_at,
+             revoked_at = NULL,
+             updated_at = NOW()`,
+          [dev.id, u.id, packedVerifier, expiresAt]
+        );
+      }
+
+      if (deactivatedIds.length > 0) {
+        await tx.query(
+          `UPDATE device_offline_enrollments
+           SET revoked_at = NOW(), updated_at = NOW()
+           WHERE device_id = $1 AND user_id = ANY($2::uuid[]) AND revoked_at IS NULL`,
+          [dev.id, deactivatedIds]
+        );
+      }
+
+      return { activeCount, deactivatedCount: deactivatedIds.length };
+    });
+
+    res.json({
+      success: true,
+      deviceId: dev.id,
+      activeUsersCount: summary.activeCount,
+      deactivatedUsersCount: summary.deactivatedCount,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
   try {
     const deviceId = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
     const deviceToken = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
 
     if (deviceId) {
-      const devRes = await getDb().query<{ id: string; device_token_hash: string; is_active: boolean }>(
-        'SELECT id, device_token_hash, is_active FROM pos_devices WHERE id = $1',
-        [deviceId]
-      );
+      if (!UUID_FORMAT_REGEX.test(deviceId)) {
+        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+        return;
+      }
+      const devRes = await getDb().query<{
+        id: string;
+        device_token_hash: string;
+        is_active: boolean;
+        revoked_at: string | null;
+      }>('SELECT id, device_token_hash, is_active, revoked_at FROM pos_devices WHERE id = $1', [deviceId]);
       const dev = devRes.rows[0];
-      if (!dev || !dev.is_active) {
+      if (!dev || !dev.is_active || dev.revoked_at) {
         res.status(403).json({
           error: 'This POS device has been revoked by an administrator.',
           code: 'DEVICE_REVOKED',
@@ -713,27 +904,36 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
     }
 
     const db = getDb();
-    const [categories, flavours, products, suppliers, ingredients, settings, enrollments] = await Promise.all([
-      db.query('SELECT * FROM categories ORDER BY sort_order, name'),
-      db.query('SELECT * FROM flavours ORDER BY name'),
-      db.query('SELECT * FROM products ORDER BY name'),
-      db.query('SELECT * FROM suppliers ORDER BY name'),
-      db.query('SELECT * FROM ingredients ORDER BY name'),
-      db.query('SELECT key, value FROM settings'),
-      deviceId
-        ? db.query(
-            `SELECT u.id, u.username, u.full_name, u.email, u.email_verified, u.role, u.is_active,
-                    u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
-                    u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts,
-                    COALESCE(u.token_version, 1) AS token_version,
-                    doe.offline_verifier_hash, doe.expires_at, doe.revoked_at
-             FROM device_offline_enrollments doe
-             JOIN users u ON u.id = doe.user_id
-             WHERE doe.device_id = $1 AND doe.revoked_at IS NULL AND doe.expires_at > NOW() AND u.is_active = TRUE`,
-            [deviceId]
-          )
-        : Promise.resolve({ rows: [] }),
-    ]);
+    const [categories, flavours, products, suppliers, ingredients, settings, enrollments, deactivatedUsers] =
+      await db.transaction(async (tx) => {
+        if (!isSqliteDb(db)) {
+          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        }
+        return Promise.all([
+          tx.query('SELECT * FROM categories ORDER BY sort_order, name'),
+          tx.query('SELECT * FROM flavours ORDER BY name'),
+          tx.query('SELECT * FROM products ORDER BY name'),
+          tx.query('SELECT * FROM suppliers ORDER BY name'),
+          tx.query('SELECT * FROM ingredients ORDER BY name'),
+          tx.query('SELECT key, value FROM settings'),
+          deviceId
+            ? tx.query(
+                `SELECT u.id, u.username, u.full_name, u.email, u.email_verified, u.role, u.is_active,
+                        u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
+                        u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts,
+                        COALESCE(u.token_version, 1) AS token_version,
+                        doe.offline_verifier_hash, doe.expires_at, doe.revoked_at
+                 FROM device_offline_enrollments doe
+                 JOIN users u ON u.id = doe.user_id
+                 WHERE doe.device_id = $1 AND doe.revoked_at IS NULL AND doe.expires_at > NOW() AND u.is_active = TRUE`,
+                [deviceId]
+              )
+            : Promise.resolve({ rows: [] }),
+          deviceId
+            ? tx.query<{ id: string }>('SELECT id FROM users WHERE is_active = FALSE')
+            : Promise.resolve({ rows: [] }),
+        ]);
+      });
 
     res.json({
       snapshotAt: new Date().toISOString(),
@@ -744,6 +944,7 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
       ingredients: ingredients.rows,
       settings: settings.rows,
       enrolledUsers: enrollments.rows,
+      deactivatedUserIds: deactivatedUsers.rows.map((r: { id: string }) => r.id),
     });
   } catch (err) {
     next(err);
@@ -823,8 +1024,8 @@ syncRouter.post('/discrepancies/:id/resolve', requireRole('ADMIN', 'MANAGER'), a
         const mov = await tx.query<{ id: string }>(
           `INSERT INTO product_stock_movements (
             product_id, flavour_id, movement_type, quantity_delta, balance_after,
-            reference_id, notes, actor_id
-          ) VALUES ($1, $2, 'DISCREPANCY_ADJUSTMENT', $3, $4, $5, $6, $7)
+            reference_type, reference_id, reason, actor_id
+          ) VALUES ($1, $2, 'MANUAL_ADJUSTMENT', $3, $4, 'STOCK_DISCREPANCY', $5, $6, $7)
           RETURNING id`,
           [cur.product_id, cur.flavour_id, adjustmentDelta, balAfter, discrepancyId, resolutionNotes, req.user!.id]
         );
@@ -875,6 +1076,10 @@ async function verifyOptionalSyncDevice(
   const deviceTokenHeader =
     typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
   if (!deviceIdHeader) return { ok: true, deviceId: null };
+  if (!UUID_FORMAT_REGEX.test(deviceIdHeader)) {
+    res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
+    return { ok: false, deviceId: null };
+  }
 
   const devRes = await getDb().query<{ id: string; device_token_hash: string; is_active: boolean }>(
     'SELECT id, device_token_hash, is_active FROM pos_devices WHERE id = $1',

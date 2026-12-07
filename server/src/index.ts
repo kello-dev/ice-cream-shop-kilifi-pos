@@ -10,6 +10,12 @@ async function bootstrap() {
   try {
     running = await startServer();
     if (process.env.HYBRID_LOCAL_MODE === 'true') {
+      const readyPayload = { type: 'ready', port: running.port, host: running.host };
+      try {
+        (process as unknown as { parentPort?: ParentPortLike }).parentPort?.postMessage(readyPayload);
+      } catch {
+        // ignore
+      }
       console.log(`KILIFI_POS_READY:${JSON.stringify({ port: running.port, host: running.host })}`);
     }
   } catch (err) {

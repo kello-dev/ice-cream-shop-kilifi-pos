@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { apiRequest, getAuthToken, getTerminalId, registerUnauthorizedHandler, setAuthToken } from '../api/client';
+import { ApiError, apiRequest, getAuthToken, getTerminalId, registerUnauthorizedHandler, setAuthToken } from '../api/client';
 import { clearNonEssentialSessionCaches } from '../db/indexedDb';
 import { User } from '../types';
 import {
@@ -163,7 +163,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       previousUserId = null;
     }
 
-    let res: { token: string; user: User; offlineAuth?: boolean };
+    let res: { token: string; user: User; offlineAuth?: boolean; offlineMode?: boolean };
     try {
       res = await apiRequest<{ token: string; user: User }>('/auth/login', {
         method: 'POST',
@@ -174,18 +174,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }),
       });
     } catch (primaryErr) {
-      // In Hybrid Desktop mode, fall back to device-bound offline login if primary login fails
+      const isCentralUnreachable =
+        primaryErr instanceof ApiError && primaryErr.code === 'CENTRAL_UNREACHABLE';
+      if (!isCentralUnreachable) {
+        if (getAuthToken() && !isOfflineSessionValid().valid) {
+          setAuthToken(null);
+          clearClientSessionStorage();
+          setUser(null);
+          setOfflineExpiresAt(null);
+        }
+        throw primaryErr;
+      }
+
+      // Only when Central is genuinely unreachable, fall back to device-bound offline login
       try {
         const status = await apiRequest<{ hybridMode: boolean; enrolled: boolean }>('/hybrid/status');
         if (!status.hybridMode || !status.enrolled) {
           throw primaryErr;
         }
-        res = await apiRequest<{ token: string; user: User; offlineAuth?: boolean }>('/hybrid/offline-login', {
+        res = await apiRequest<{ token: string; user: User; offlineAuth?: boolean; offlineMode?: boolean }>('/hybrid/offline-login', {
           method: 'POST',
           body: JSON.stringify({ username, password }),
         });
-      } catch {
-        throw primaryErr;
+      } catch (offlineErr) {
+        if (getAuthToken() && !isOfflineSessionValid().valid) {
+          setAuthToken(null);
+          clearClientSessionStorage();
+          setUser(null);
+          setOfflineExpiresAt(null);
+        }
+        throw offlineErr instanceof ApiError ? offlineErr : primaryErr;
       }
     }
 
@@ -202,7 +220,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       JSON.stringify({ cachedAt: new Date().toISOString(), offlineExpiresAt: expIso })
     );
     setUser(res.user);
-    setAuthMode(res.offlineAuth ? 'OFFLINE_CACHED' : 'ONLINE');
+    setAuthMode(res.offlineAuth || res.offlineMode ? 'OFFLINE_CACHED' : 'ONLINE');
     setOfflineExpiresAt(expIso);
     return res.user;
   };

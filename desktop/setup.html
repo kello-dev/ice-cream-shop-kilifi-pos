@@ -18,7 +18,7 @@
 <body>
   <div class="card">
     <h1>Ice Cream Shop Kilifi POS</h1>
-    <p>Enter your shop's POS server URL (for example, your Render URL <code>https://your-pos.onrender.com</code> or local <code>http://127.0.0.1:4000</code>). No passwords or database credentials are stored here.</p>
+    <p id="desc">Enter your shop's POS server URL (for example, your Render URL <code>https://your-pos.onrender.com</code> or local <code>http://127.0.0.1:4000</code>). No passwords or database credentials are stored here.</p>
     <div id="err" class="err"></div>
     <label for="url">POS Server URL</label>
     <input id="url" type="url" placeholder="https://kilifi-pos.onrender.com" />
@@ -28,6 +28,18 @@
     (async () => {
       const input = document.getElementById('url');
       const err = document.getElementById('err');
+      const desc = document.getElementById('desc');
+      let blockProductionRemote = false;
+      try {
+        const info = await window.kilifiDesktop.getHybridInfo();
+        blockProductionRemote = Boolean(info && info.blockProductionRemote);
+      } catch {
+        // ignore
+      }
+      if (blockProductionRemote) {
+        desc.innerHTML = '<strong>Acceptance Test Mode:</strong> Production Render connections are disabled. Only an isolated local test backend (<code>http://127.0.0.1:...</code> or <code>http://localhost:...</code>) is permitted.';
+        input.placeholder = 'http://127.0.0.1:4099';
+      }
       const current = await window.kilifiDesktop.getServerUrl();
       if (current) input.value = current;
       document.getElementById('save').addEventListener('click', async () => {
@@ -36,6 +48,21 @@
           err.textContent = 'Please enter a valid http:// or https:// URL.';
           err.style.display = 'block';
           return;
+        }
+        if (blockProductionRemote) {
+          try {
+            const parsed = new URL(val);
+            const h = parsed.hostname.toLowerCase();
+            if (h !== '127.0.0.1' && h !== 'localhost') {
+              err.textContent = 'Acceptance mode: Only 127.0.0.1 or localhost is permitted. Production/external URLs are blocked.';
+              err.style.display = 'block';
+              return;
+            }
+          } catch {
+            err.textContent = 'Invalid server URL.';
+            err.style.display = 'block';
+            return;
+          }
         }
         err.style.display = 'none';
         try {

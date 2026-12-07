@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb } from '../db/pool.js';
+import { getDb, isSqliteDb } from '../db/pool.js';
 import { requireAuth, requireRole, signAuthToken, UserRole } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
@@ -14,6 +14,12 @@ import {
 } from '../services/hybridSyncService.js';
 import { recordAudit } from '../utils/audit.js';
 import { verifyPassword } from '../utils/password.js';
+import {
+  assertAcceptanceNetworkAllowed,
+  createAcceptanceGuardedFetch,
+  isAcceptanceNetworkRestricted,
+  validateLoopbackOnlyUrl,
+} from '../security/acceptanceNetworkPolicy.js';
 
 export const hybridRouter = Router();
 
@@ -43,6 +49,16 @@ hybridRouter.get('/status', async (_req, res, next) => {
       db.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM users').catch(() => ({ rows: [{ count: 0 }] })),
     ]);
 
+    let effectiveRemoteUrl: string | null =
+      cfg?.remoteServerUrl || process.env.REMOTE_SERVER_URL?.trim() || env.remoteServerUrl || null;
+    if (isAcceptanceNetworkRestricted() && effectiveRemoteUrl) {
+      try {
+        effectiveRemoteUrl = validateLoopbackOnlyUrl(effectiveRemoteUrl);
+      } catch {
+        effectiveRemoteUrl = null;
+      }
+    }
+
     res.json({
       hybridMode,
       enrolled: Boolean(cfg && cfg.deviceId && cfg.deviceToken && !cfg.revoked),
@@ -50,13 +66,13 @@ hybridRouter.get('/status', async (_req, res, next) => {
       deviceId: cfg?.deviceId || process.env.DEVICE_ID?.trim() || env.deviceId || null,
       deviceName: cfg?.deviceName || null,
       terminalCode: cfg?.terminalCode || null,
-      remoteServerUrl: cfg?.remoteServerUrl || process.env.REMOTE_SERVER_URL?.trim() || env.remoteServerUrl || null,
+      remoteServerUrl: effectiveRemoteUrl,
       lastSyncedAt: cfg?.lastSyncedAt || null,
       lastError: cfg?.lastError || null,
       outbox: outboxStats.rows[0],
       hasLocalUsers: (userCount.rows[0]?.count ?? 0) > 0,
       appVersion: process.env.APP_VERSION?.trim() || env.appVersion,
-      dbEngine: process.env.USE_EMBEDDED_PG === 'true' ? 'pglite' : 'postgres',
+      dbEngine: isSqliteDb(db) ? 'sqlite' : process.env.USE_EMBEDDED_PG === 'true' ? 'pglite' : 'postgres',
       windowsInstallerUrl: process.env.VITE_WINDOWS_INSTALLER_URL?.trim() || null,
     });
   } catch (err) {
@@ -86,10 +102,18 @@ hybridRouter.post('/enroll', async (req, res, next) => {
     }
 
     const { remoteServerUrl, deviceName, terminalCode, username, password } = parsed.data;
-    const baseUrl = remoteServerUrl.replace(/\/+$/, '');
+    let baseUrl: string;
+    try {
+      baseUrl = await assertAcceptanceNetworkAllowed(remoteServerUrl);
+    } catch (policyErr: any) {
+      res.status(403).json({ error: policyErr?.message || 'Blocked by acceptance network policy.' });
+      return;
+    }
+
+    const guardedFetch = createAcceptanceGuardedFetch(fetch);
 
     // 1. Authenticate Admin against central server
-    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    const loginRes = await guardedFetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password, terminalId: terminalCode, terminalName: deviceName }),
@@ -103,7 +127,7 @@ hybridRouter.post('/enroll', async (req, res, next) => {
     // 2. Enroll this device on central server
     const existingCfg = await getHybridDeviceConfig();
     const deviceId = existingCfg?.deviceId || process.env.DEVICE_ID?.trim() || crypto.randomUUID();
-    const enrollRes = await fetch(`${baseUrl}/api/sync/devices/enroll`, {
+    const enrollRes = await guardedFetch(`${baseUrl}/api/sync/devices/enroll`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -117,7 +141,7 @@ hybridRouter.post('/enroll', async (req, res, next) => {
       return;
     }
 
-    // 3. Persist device credentials locally in PGlite sync_state
+    // 3. Persist device credentials locally in sync_state
     const newCfg = {
       deviceId: enrollData.deviceId,
       deviceName,
@@ -132,7 +156,7 @@ hybridRouter.post('/enroll', async (req, res, next) => {
     await saveHybridDeviceConfig(newCfg);
 
     // 4. Pull initial snapshot (catalog, settings, enrolled users)
-    const snapRes = await fetch(`${baseUrl}/api/sync/snapshot`, {
+    const snapRes = await guardedFetch(`${baseUrl}/api/sync/snapshot`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${loginData.token}`,
@@ -224,23 +248,53 @@ hybridRouter.post('/offline-login', hybridAuthLimiter, async (req, res, next) =>
       return;
     }
 
-    const parsedVerifier = JSON.parse(user.offline_verifier_hash) as {
-      alg: string;
-      hash: string;
-      binding: string;
-    };
+    let parsedVerifier: { alg?: unknown; hash?: unknown; binding?: unknown } | null = null;
+    try {
+      parsedVerifier = JSON.parse(user.offline_verifier_hash) as {
+        alg?: unknown;
+        hash?: unknown;
+        binding?: unknown;
+      };
+    } catch {
+      parsedVerifier = null;
+    }
+
+    const validVerifierShape =
+      parsedVerifier &&
+      typeof parsedVerifier === 'object' &&
+      parsedVerifier.alg === 'pghash+hmac-v1' &&
+      typeof parsedVerifier.hash === 'string' &&
+      /^[0-9a-f]{32}:[0-9a-f]{128}$/i.test(parsedVerifier.hash) &&
+      typeof parsedVerifier.binding === 'string' &&
+      /^[0-9a-f]{64}$/i.test(parsedVerifier.binding);
+
+    if (!validVerifierShape) {
+      await recordAudit({
+        actorId: user.id,
+        action: 'HYBRID_OFFLINE_LOGIN_FAILED',
+        entityType: 'user',
+        entityId: user.id,
+        details: { username: user.username, reason: 'invalid_verifier_format' },
+      }).catch(() => {});
+      res.status(401).json({ error: 'Invalid credentials or offline access revoked.' });
+      return;
+    }
+
+    const verifierHash = parsedVerifier!.hash as string;
+    const verifierBinding = parsedVerifier!.binding as string;
+
     const tokenHash = crypto.createHash('sha256').update(cfg.deviceToken).digest('hex');
     const expectedBinding = crypto
       .createHmac('sha256', tokenHash)
-      .update(`${cfg.deviceId}:${user.id}:${parsedVerifier.hash}`)
+      .update(`${cfg.deviceId}:${user.id}:${verifierHash}`)
       .digest('hex');
 
-    if (expectedBinding !== parsedVerifier.binding) {
+    if (expectedBinding !== verifierBinding) {
       res.status(401).json({ error: 'Device-bound credential verification failed.' });
       return;
     }
 
-    const passwordValid = await verifyPassword(parsed.data.password, parsedVerifier.hash);
+    const passwordValid = await verifyPassword(parsed.data.password, verifierHash);
     if (!passwordValid) {
       await recordAudit({
         actorId: user.id,

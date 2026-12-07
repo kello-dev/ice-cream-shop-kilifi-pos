@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
+import { isAcceptanceNetworkRestricted } from '../security/acceptanceNetworkPolicy.js';
 
 export interface OutboundEmail {
   to: string;
@@ -39,6 +40,10 @@ export async function sendTransactionalEmail(mail: OutboundEmail): Promise<{ del
   if (testEmailHook) {
     await testEmailHook(mail);
     return { delivered: true };
+  }
+
+  if (isAcceptanceNetworkRestricted()) {
+    return { delivered: false };
   }
 
   if (env.email.resendApiKey) {

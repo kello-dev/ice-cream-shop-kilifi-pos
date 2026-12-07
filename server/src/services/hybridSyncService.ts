@@ -3,6 +3,10 @@ import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
 import { signAuthToken } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
+import {
+  assertAcceptanceNetworkAllowed,
+  createAcceptanceGuardedFetch,
+} from '../security/acceptanceNetworkPolicy.js';
 
 export interface HybridDeviceConfig {
   deviceId: string;
@@ -244,6 +248,17 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
         );
       }
     }
+
+    if (Array.isArray(snapshot.deactivatedUserIds) && snapshot.deactivatedUserIds.length > 0) {
+      for (const deactivatedId of snapshot.deactivatedUserIds) {
+        if (typeof deactivatedId !== 'string' || !deactivatedId.trim()) continue;
+        await tx.query('UPDATE users SET is_active = FALSE, updated_at = NOW() WHERE id = $1', [deactivatedId]);
+        await tx.query(
+          'UPDATE device_offline_enrollments SET revoked_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+          [deactivatedId]
+        );
+      }
+    }
   });
 }
 
@@ -264,6 +279,20 @@ export async function runHybridSync(
   if (cfg.revoked) {
     return { status: 'REVOKED', pushedCount: 0, conflictCount: 0, pulled: false, error: 'Device is revoked' };
   }
+
+  let baseUrl: string;
+  try {
+    baseUrl = await assertAcceptanceNetworkAllowed(cfg.remoteServerUrl);
+  } catch (policyErr: any) {
+    return {
+      status: 'ERROR',
+      pushedCount: 0,
+      conflictCount: 0,
+      pulled: false,
+      error: policyErr?.message || 'Blocked by acceptance network policy',
+    };
+  }
+  const safeFetch = createAcceptanceGuardedFetch(fetchFn);
 
   await recoverInterruptedOutbox();
   const db = getDb();
@@ -323,7 +352,6 @@ export async function runHybridSync(
   let pushedCount = 0;
   let conflictCount = 0;
 
-  const baseUrl = cfg.remoteServerUrl.replace(/\/+$/, '');
   const batchConfigs: Array<{
     entityType: OutboxEntityType;
     endpoint: string;
@@ -362,7 +390,7 @@ export async function runHybridSync(
       );
 
       try {
-        const syncRes = await fetchFn(`${baseUrl}${bc.endpoint}`, {
+        const syncRes = await safeFetch(`${baseUrl}${bc.endpoint}`, {
           method: 'POST',
           headers,
           body: JSON.stringify({ [bc.bodyKey]: batchRows.map((r) => r.payload_json) }),
@@ -409,34 +437,47 @@ export async function runHybridSync(
               [txId]
             );
           } else {
+            const matchedRow = batchRows.find((br) => br.client_tx_id === txId);
+            const nextAttempts = Number(matchedRow?.attempts ?? 0) + 1;
+            const backoffSec = Math.min(300, Math.pow(2, Math.min(nextAttempts, 6)) * 5);
+            const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
             await db.query(
               `UPDATE sync_outbox
                SET status = 'FAILED',
                    last_error = $2,
-                   next_retry_at = NOW() + (INTERVAL '1 second' * LEAST(300, POWER(2, LEAST(attempts, 6)) * 5)),
+                   next_retry_at = $3,
                    updated_at = NOW()
                WHERE client_tx_id = $1`,
-              [txId, r.error || 'Sync error']
+              [txId, r.error || 'Sync error', nextRetryAt]
             );
           }
         }
       } catch (batchErr: any) {
         const msg = batchErr?.message || `Sync failed for ${bc.entityType}`;
         lastBatchError = msg;
+        const maxAttempts = Math.max(1, ...batchRows.map((br) => Number(br.attempts ?? 0) + 1));
+        const backoffSec = Math.min(300, Math.pow(2, Math.min(maxAttempts, 6)) * 5);
+        const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
         await db.query(
           `UPDATE sync_outbox
            SET status = 'FAILED',
                last_error = $2,
-               next_retry_at = NOW() + (INTERVAL '1 second' * LEAST(300, POWER(2, LEAST(attempts, 6)) * 5)),
+               next_retry_at = $3,
                updated_at = NOW()
            WHERE id = ANY($1::uuid[]) AND status = 'SYNCING'`,
-          [ids, msg]
+          [ids, msg, nextRetryAt]
         );
       }
     }
 
+    // Refresh central identity verifiers for this device via explicit POST before pulling read-only snapshot
+    await safeFetch(`${baseUrl}/api/sync/identities/sync`, {
+      method: 'POST',
+      headers,
+    }).catch(() => null);
+
     // Pull central snapshot
-    const snapRes = await fetchFn(`${cfg.remoteServerUrl.replace(/\/+$/, '')}/api/sync/snapshot`, {
+    const snapRes = await safeFetch(`${baseUrl}/api/sync/snapshot`, {
       method: 'GET',
       headers,
     });
@@ -484,14 +525,20 @@ export async function runHybridSync(
     };
   } catch (err: any) {
     const msg = err?.message || 'Synchronization failed';
+    const maxAttemptsRes = await db.query<{ max_attempts: number | null }>(
+      `SELECT MAX(attempts) AS max_attempts FROM sync_outbox WHERE status = 'SYNCING'`
+    );
+    const maxAttempts = Number(maxAttemptsRes.rows[0]?.max_attempts ?? 1);
+    const delaySeconds = Math.min(300, Math.pow(2, Math.min(maxAttempts, 6)) * 5);
+    const nextRetryAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
     await db.query(
       `UPDATE sync_outbox
        SET status = 'FAILED',
            last_error = $1,
-           next_retry_at = NOW() + (INTERVAL '1 second' * LEAST(300, POWER(2, LEAST(attempts, 6)) * 5)),
+           next_retry_at = $2,
            updated_at = NOW()
        WHERE status = 'SYNCING'`,
-      [msg]
+      [msg, nextRetryAt]
     );
     await saveHybridDeviceConfig({ ...cfg, lastError: msg });
     return { status: 'ERROR', pushedCount, conflictCount, pulled: false, error: msg };
