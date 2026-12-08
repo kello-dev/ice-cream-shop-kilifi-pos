@@ -64,10 +64,11 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
         return;
       }
 
-      if (cfg && cfg.remoteServerUrl) {
+      const configuredRemoteUrl = (cfg?.remoteServerUrl || env.remoteServerUrl || '').trim();
+      if (configuredRemoteUrl) {
         let baseUrl: string;
         try {
-          baseUrl = await assertAcceptanceNetworkAllowed(cfg.remoteServerUrl);
+          baseUrl = await assertAcceptanceNetworkAllowed(configuredRemoteUrl);
         } catch (policyErr: any) {
           res.status(403).json({
             error: policyErr?.message || 'Blocked by acceptance network policy.',

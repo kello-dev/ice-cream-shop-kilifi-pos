@@ -277,4 +277,65 @@ describe('Phase 5C Remediation: Fail-Closed Auth, Snapshot Device Validation & V
       centralDb.transaction = origTransaction;
     }
   });
+
+  it('Unenrolled hybrid terminal uses env.remoteServerUrl for Central-first login and upserts user locally', async () => {
+    const savedRemoteUrl = env.remoteServerUrl;
+    const origTermDeviceConfig = await termDb.query<{ value: any }>(
+      `SELECT value FROM sync_state WHERE key = 'device_config'`
+    );
+    await termDb.query(`DELETE FROM sync_state WHERE key = 'device_config'`);
+    const savedUsers = await termDb.query(`SELECT * FROM users WHERE username = 'admin'`);
+    await termDb.query(`DELETE FROM users WHERE username = 'admin'`);
+
+    env.remoteServerUrl = 'http://central.example.test';
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          token: 'central-jwt',
+          user: {
+            id: savedUsers.rows[0].id,
+            username: 'admin',
+            full_name: 'Central Admin',
+            email: null,
+            email_verified: false,
+            role: 'ADMIN',
+            is_active: true,
+            can_manage_products: true,
+            can_manage_inventory: true,
+            can_authorize_discounts: true,
+            can_manage_recipes: true,
+            can_manage_suppliers_purchases: true,
+            can_manage_shifts: true,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    try {
+      const res = await withDb(termDb, true, () =>
+        request(termApp).post('/api/auth/login').send({
+          username: 'admin',
+          password: env.seedAdminPassword,
+        })
+      );
+      expect(res.status).toBe(200);
+      expect(res.body.authMode).toBe('ONLINE');
+      expect(res.body.user?.id).toBe(savedUsers.rows[0].id);
+
+      const localCheck = await termDb.query<{ id: string }>(
+        'SELECT id FROM users WHERE username = $1',
+        ['admin']
+      );
+      expect(localCheck.rows[0]?.id).toBe(savedUsers.rows[0].id);
+    } finally {
+      env.remoteServerUrl = savedRemoteUrl;
+      if (origTermDeviceConfig.rows[0]?.value) {
+        await termDb.query(
+          `INSERT INTO sync_state (key, value, updated_at) VALUES ('device_config', $1::jsonb, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+          [JSON.stringify(origTermDeviceConfig.rows[0].value)]
+        );
+      }
+    }
+  });
 });
