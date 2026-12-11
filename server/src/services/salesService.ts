@@ -587,10 +587,6 @@ export async function processSale(
         flavourName = flavRes.rows[0].name;
       }
 
-      if (prod.requires_flavour && !flavourId) {
-        throw new ServiceError(400, `Flavour selection is required for ${prod.name}`);
-      }
-
       // Snapshot active recipe version & cost at time of sale
       const recipeRes = await tx.query<{
         active_version_id: string | null;

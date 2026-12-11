@@ -64,9 +64,6 @@ async function resolveAuthoritativeOrderItems(
       return { ok: false, status: 400, error: `${prod.name} is archived and cannot be ordered` };
     }
     const effectiveFlavourId = item.flavourId ?? prod.flavour_id ?? null;
-    if (prod.requires_flavour && !effectiveFlavourId) {
-      return { ok: false, status: 400, error: `Flavour selection is required for ${prod.name}` };
-    }
     const hasToppings = Boolean(item.hasToppings && prod.has_toppings_option && prod.toppings_price !== null);
     const authoritativeUnitPrice = hasToppings ? Number(prod.toppings_price) : Number(prod.base_price);
 

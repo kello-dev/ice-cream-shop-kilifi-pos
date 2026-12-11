@@ -427,7 +427,7 @@ const verifyPaymentSchema = z
     message: 'Confirm payment on shop M-Pesa phone or provide a transaction reference',
   });
 
-paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER', 'CASHIER'), async (req, res, next) => {
   try {
     const parsed = verifyPaymentSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -464,7 +464,7 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
     const outcome = await getDb().transaction(async (tx) => {
       // Lock payment row first (consistent lock order: payments -> sales)
       const paymentRes = await tx.query(
-        `SELECT p.*, s.status AS sale_status
+        `SELECT p.*, s.status AS sale_status, s.cashier_id AS sale_cashier_id
          FROM payments p
          JOIN sales s ON s.id = p.sale_id
          WHERE p.id = $1
@@ -473,8 +473,19 @@ paymentsRouter.post('/:id/verify', requireRole('ADMIN', 'MANAGER'), async (req, 
       );
       const payment = paymentRes.rows[0];
       if (!payment) return { status: 404, error: 'Payment not found' };
+      if (req.user!.role === 'CASHIER') {
+        if (payment.method !== 'MPESA') {
+          return { status: 403, error: 'Cashiers may only verify manual M-Pesa payments' };
+        }
+        if (payment.sale_cashier_id !== req.user!.id) {
+          return { status: 403, error: 'Cashiers may only verify manual M-Pesa payments on their own sales' };
+        }
+      }
       if (payment.status === 'REFUNDED' || payment.sale_status === 'REFUNDED') {
         return { status: 400, error: 'Cannot verify a payment on a refunded sale' };
+      }
+      if (payment.status === 'FAILED') {
+        return { status: 400, error: 'Cannot verify a payment that has already failed or been rejected' };
       }
       if (payment.status === 'PAID' || payment.verification_status === 'CONFIRMED') {
         return { status: 400, error: 'Payment is already confirmed as PAID' };

@@ -512,7 +512,7 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
     expect(legVerify.body.saleCompleted).toBe(true);
   });
 
-  it('handles direct Send Money manual verification, blocks Cashiers, prevents duplicate codes & wrong amounts, and keeps offline cash safe', async () => {
+  it('handles direct Send Money manual verification by Cashier & Admin, prevents duplicate codes & wrong amounts, and keeps offline cash safe', async () => {
     const smSale1 = await request(app)
       .post('/api/sales')
       .set('Authorization', `Bearer ${cashierToken}`)
@@ -526,13 +526,6 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
     expect(smSale1.status).toBe(201);
     const payId1 = smSale1.body.payments[0].id;
 
-    // Cashier cannot verify Send Money
-    const cashierVerify = await request(app)
-      .post(`/api/payments/${payId1}/verify`)
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({ transactionReference: 'SM_CODE_001', receivedAmount: 500 });
-    expect(cashierVerify.status).toBe(403);
-
     // Incorrect amount is rejected
     const wrongAmtVerify = await request(app)
       .post(`/api/payments/${payId1}/verify`)
@@ -540,10 +533,10 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
       .send({ transactionReference: 'SM_CODE_001', receivedAmount: 300 });
     expect(wrongAmtVerify.status).toBe(400);
 
-    // Valid Admin verification
+    // Valid Cashier verification on their own M-Pesa sale
     const okVerify = await request(app)
       .post(`/api/payments/${payId1}/verify`)
-      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Authorization', `Bearer ${cashierToken}`)
       .send({
         transactionReference: 'SM_CODE_001',
         receivedAmount: 500,

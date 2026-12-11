@@ -48,6 +48,7 @@ export function TransactionsPage() {
   const [settleError, setSettleError] = useState('');
 
   const canManagePayments = user?.role === 'ADMIN' || user?.role === 'MANAGER';
+  const canVerifyMpesa = canManagePayments || user?.role === 'CASHIER';
 
   const loadInHouse = async (
     status = ihStatusFilter,
@@ -692,24 +693,49 @@ export function TransactionsPage() {
 
 
 
-                    {canManagePayments && s.payment_status === 'PENDING' && (
-                      <button
-                        onClick={() => {
-                          setActionError('');
-                          const pendingLeg = (s.payments || []).find((p: any) => p.status === 'PENDING');
-                          setVerifyAmount(String(pendingLeg?.amount ?? s.total_amount));
-                          setVerifyPhone(pendingLeg?.payer_phone || '');
-                          setVerifyTarget({
-                            ...s,
-                            payment_id: pendingLeg?.id || s.payment_id,
-                            expected_leg_amount: pendingLeg?.amount ?? s.total_amount,
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                      >
-                        <CheckCircle className="h-3.5 w-3.5" /> Verify
-                      </button>
-                    )}
+                    {(() => {
+                      const pendingMpesaLeg =
+                        (s.payments || []).find((p: any) => p.method === 'MPESA' && p.status === 'PENDING') ||
+                        (s.payment_status === 'PENDING' && s.payment_method === 'MPESA'
+                          ? {
+                              id: s.payment_id,
+                              amount: s.total_amount,
+                              payer_phone: null,
+                              transaction_reference: s.transaction_reference,
+                            }
+                          : null);
+                      const pendingAnyLeg = canManagePayments
+                        ? (s.payments || []).find((p: any) => p.status === 'PENDING') ||
+                          (s.payment_status === 'PENDING'
+                            ? {
+                                id: s.payment_id,
+                                amount: s.total_amount,
+                                payer_phone: null,
+                                transaction_reference: s.transaction_reference,
+                              }
+                            : null)
+                        : null;
+                      const targetLeg = pendingAnyLeg || (canVerifyMpesa ? pendingMpesaLeg : null);
+                      if (!targetLeg) return null;
+                      return (
+                        <button
+                          onClick={() => {
+                            setActionError('');
+                            setVerifyAmount(String(targetLeg.amount ?? s.total_amount));
+                            setVerifyPhone(targetLeg.payer_phone || '');
+                            setVerifyRef(targetLeg.transaction_reference || s.transaction_reference || '');
+                            setVerifyTarget({
+                              ...s,
+                              payment_id: targetLeg.id || s.payment_id,
+                              expected_leg_amount: targetLeg.amount ?? s.total_amount,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <CheckCircle className="h-3.5 w-3.5" /> Verify
+                        </button>
+                      );
+                    })()}
 
                     {canManagePayments &&
                       (s.payments || []).some((p: any) => p.method === 'IN_HOUSE' && !p.in_house_settled) && (

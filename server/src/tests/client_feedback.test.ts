@@ -94,26 +94,36 @@ describe('Final Client Feedback: M-Pesa CONFIRMED/NOT_CONFIRMED, Purchase Edit &
     expect(repBefore.body.summary.unconfirmed_mpesa_amount).toBe(150);
     expect(repBefore.body.summary.unconfirmed_mpesa_count).toBe(1);
 
-    // Reject empty verification claim and reject Cashier verification
+    // Reject empty verification claim
     const emptyClaim = await request(app)
       .post(`/api/payments/${payment.id}/verify`)
-      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Authorization', `Bearer ${cashierToken}`)
       .send({});
     expect(emptyClaim.status).toBe(400);
 
-    const cashierAttempt = await request(app)
+    // Cashier or Manager confirms on shop phone without collecting customer phone/name
+    const confirmRes = await request(app)
       .post(`/api/payments/${payment.id}/verify`)
       .set('Authorization', `Bearer ${cashierToken}`)
       .send({ confirmShopPhone: true });
-    expect(cashierAttempt.status).toBe(403);
-
-    // Authorised Manager confirms on shop phone without collecting customer phone/name
-    const confirmRes = await request(app)
-      .post(`/api/payments/${payment.id}/verify`)
-      .set('Authorization', `Bearer ${managerToken}`)
-      .send({ confirmShopPhone: true });
     expect(confirmRes.status).toBe(200);
     expect(confirmRes.body.saleCompleted).toBe(true);
+
+    // Manager verification on shop phone also works
+    const sale2Res = await request(app)
+      .post('/api/sales')
+      .set('Authorization', `Bearer ${cashierToken}`)
+      .send({
+        terminalId: 'T-FB',
+        items: [{ productId: strawberryId, quantity: 1 }],
+        paymentMethod: 'MPESA',
+        mpesaMode: 'PAYBILL_MANUAL',
+      });
+    const managerConfirmRes = await request(app)
+      .post(`/api/payments/${sale2Res.body.payments[0].id}/verify`)
+      .set('Authorization', `Bearer ${managerToken}`)
+      .send({ confirmShopPhone: true });
+    expect(managerConfirmRes.status).toBe(200);
 
     const statusRes = await request(app)
       .get(`/api/sales/${saleRes.body.sale.id}/payment-status`)
@@ -131,7 +141,7 @@ describe('Final Client Feedback: M-Pesa CONFIRMED/NOT_CONFIRMED, Purchase Edit &
     const repAfter = await request(app)
       .get('/api/reports/overview')
       .set('Authorization', `Bearer ${adminToken}`);
-    expect(repAfter.body.summary.actual_mpesa_collected).toBe(150);
+    expect(repAfter.body.summary.actual_mpesa_collected).toBe(300);
     expect(repAfter.body.summary.unconfirmed_mpesa_amount).toBe(0);
   });
 

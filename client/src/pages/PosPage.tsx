@@ -29,7 +29,6 @@ import {
 } from '../db/indexedDb';
 import {
   CartItem,
-  Flavour,
   OpenOrder,
   PendingOfflinePaymentLeg,
   Product,
@@ -70,16 +69,11 @@ function ProductThumbnail({ src, alt }: { src?: string | null; alt: string }) {
 
 export function PosPage() {
   const { user } = useAuth();
-  const { isOnline, categories, flavours, products, settings, refreshPending, refreshCatalog } = useSync();
+  const { isOnline, categories, products, settings, refreshPending, refreshCatalog } = useSync();
 
   const activeCategories = useMemo(
     () => categories.filter((c) => c.is_active),
     [categories]
-  );
-
-  const activeFlavours = useMemo(
-    () => flavours.filter((f) => f.is_active),
-    [flavours]
   );
 
   // Requirement 2: No "All Menu" option; default to first category
@@ -101,9 +95,6 @@ export function PosPage() {
   const [activeOrderRef, setActiveOrderRef] = useState<string | null>(null);
   const [customerLabel, setCustomerLabel] = useState('');
   const [orderSaving, setOrderSaving] = useState(false);
-
-  // Milkshake / flavour picker modal state
-  const [flavourPickerProduct, setFlavourPickerProduct] = useState<Product | null>(null);
 
   // Discount state (Admin or authorized Manager only)
   const [draftClientTxId, setDraftClientTxId] = useState<string>(() => uuidv4());
@@ -285,11 +276,11 @@ export function PosPage() {
     };
   }, [isOnline, refreshCatalog]);
 
-  const addToCart = (product: Product, hasToppings: boolean, chosenFlavour?: Flavour) => {
+  const addToCart = (product: Product, hasToppings: boolean) => {
     const available = Number(product.stock_units ?? 0);
     if (available <= 0) return;
-    const flavourId = chosenFlavour?.id ?? product.flavour_id ?? null;
-    const flavourName = chosenFlavour?.name ?? product.flavour_name ?? null;
+    const flavourId = product.flavour_id ?? null;
+    const flavourName = product.flavour_name ?? null;
     const unitPrice =
       hasToppings && product.toppings_price !== null
         ? product.toppings_price
@@ -329,10 +320,6 @@ export function PosPage() {
   const handleProductClick = (product: Product, hasToppings: boolean) => {
     const isInStock = Number(product.stock_units ?? 0) > 0;
     if (!isInStock) return;
-    if (product.requires_flavour && !product.flavour_id) {
-      setFlavourPickerProduct(product);
-      return;
-    }
     addToCart(product, hasToppings);
   };
 
@@ -1177,11 +1164,6 @@ export function PosPage() {
                         {product.description}
                       </p>
                     )}
-                    {product.requires_flavour && !product.flavour_id && product.category_name === 'Milkshakes' && (
-                      <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
-                        Choose from {activeFlavours.length} menu flavours
-                      </p>
-                    )}
                   </div>
 
                   <div className="mt-4 flex flex-wrap gap-2">
@@ -1745,7 +1727,7 @@ export function PosPage() {
                     </span>
                   </div>
                   <p className="text-[11px] text-amber-800">
-                    Saved as <strong>PENDING</strong> until an authorized Admin/Manager verifies it.
+                    Saved as <strong>PENDING</strong> until verified by an authorized Admin, Manager, or Cashier.
                   </p>
                 </div>
               )}
@@ -1825,51 +1807,6 @@ export function PosPage() {
           </div>
         </div>
       </div>
-
-      {/* Milkshake Flavour Picker Modal */}
-      {flavourPickerProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-white p-6 shadow-2xl border border-kilifi-cream-border">
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h3 className="font-bold text-lg text-kilifi-chocolate">
-                  Select Flavour for {flavourPickerProduct.name}
-                </h3>
-                <p className="text-xs text-kilifi-chocolate-soft">
-                  KSh {flavourPickerProduct.base_price.toLocaleString()}
-                </p>
-              </div>
-              <button
-                onClick={() => setFlavourPickerProduct(null)}
-                className="text-sm font-semibold text-kilifi-chocolate-soft hover:text-kilifi-chocolate"
-              >
-                Close
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-80 overflow-y-auto">
-              {activeFlavours.map((flavour) => {
-                const flavInStock = flavour.stock_units > 0;
-                return (
-                  <button
-                    key={flavour.id}
-                    disabled={!flavInStock}
-                    onClick={() => {
-                      addToCart(flavourPickerProduct, false, flavour);
-                      setFlavourPickerProduct(null);
-                    }}
-                    className="rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2.5 text-sm font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition text-left disabled:opacity-40"
-                  >
-                    <div>{flavour.name}</div>
-                    <div className={`text-[10px] ${flavInStock ? 'text-emerald-700' : 'text-red-700'}`}>
-                      {flavInStock ? 'IN STOCK' : 'OUT OF STOCK'}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Discount Authorization Modal */}
       {showDiscountModal && (
