@@ -20,7 +20,7 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
   let vanillaId = '';
   let bananaSplitId = '';
 
-  const origDaraja = { ...env.daraja };
+  const origMpesa = { ...env.mpesa };
 
   beforeAll(async () => {
     const pg = new PGlite();
@@ -29,16 +29,10 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
     await seedDatabase(db);
     app = createApp();
 
-    // Mocked Daraja Paybill & Send Money configuration (no real payments)
-    env.daraja.env = 'sandbox';
-    env.daraja.consumerKey = 'test-key';
-    env.daraja.consumerSecret = 'test-secret';
-    env.daraja.paybillNumber = '522522';
-    env.daraja.passkey = 'test-passkey';
-    env.daraja.callbackUrl = 'https://example.test/api/payments/webhooks/daraja';
-    env.daraja.webhookToken = 'secret-cb-token';
-    env.daraja.sendMoneyPhone = '0700123456';
-    env.daraja.sendMoneyName = 'Ice Cream Shop Kilifi';
+    // Manual Paybill & Send Money configuration (Daraja retired)
+    env.mpesa.paybillNumber = '522522';
+    env.mpesa.sendMoneyPhone = '0700123456';
+    env.mpesa.sendMoneyName = 'Ice Cream Shop Kilifi';
 
     adminToken = (
       await request(app)
@@ -73,7 +67,7 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
   }, 60000);
 
   afterAll(async () => {
-    Object.assign(env.daraja, origDaraja);
+    Object.assign(env.mpesa, origMpesa);
     await db.close();
   });
 
@@ -93,8 +87,27 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
     expect(cfgRes.body.passkey).toBeUndefined();
   });
 
-  it('handles Paybill C2B callbacks, account reference matching, duplicates, ambiguous & unmatched payments', async () => {
-    // 1. Manual Paybill sale for KSh 500
+  it('retires Daraja C2B/STK webhooks with 410 while keeping historical unmatched M-Pesa records manually allocatable', async () => {
+    // 1. All retired Daraja webhooks return HTTP 410 DARAJA_RETIRED
+    const valRes = await request(app)
+      .post('/api/payments/webhooks/c2b/validation')
+      .send({ TransID: 'PB_VAL_1', TransAmount: '500' });
+    expect(valRes.status).toBe(410);
+    expect(valRes.body.code).toBe('DARAJA_RETIRED');
+
+    const confRes = await request(app)
+      .post('/api/payments/webhooks/c2b/confirmation')
+      .send({ TransID: 'PB_CONF_1', TransAmount: '500' });
+    expect(confRes.status).toBe(410);
+    expect(confRes.body.code).toBe('DARAJA_RETIRED');
+
+    const stkCb = await request(app)
+      .post('/api/payments/webhooks/daraja')
+      .send({ Body: { stkCallback: { CheckoutRequestID: 'ANY', ResultCode: 0 } } });
+    expect(stkCb.status).toBe(410);
+    expect(stkCb.body.code).toBe('DARAJA_RETIRED');
+
+    // 2. Historical unmatched M-Pesa records can still be reviewed and manually allocated by Admin/Manager
     const saleRes = await request(app)
       .post('/api/sales')
       .set('Authorization', `Bearer ${cashierToken}`)
@@ -107,283 +120,44 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
     expect(saleRes.status).toBe(201);
     expect(saleRes.body.sale.status).toBe('PENDING_PAYMENT');
     const saleId = saleRes.body.sale.id;
-    const accountRef = saleRes.body.payments[0].account_reference;
-    expect(accountRef).toMatch(/^KLF/);
+    const paymentId = saleRes.body.payments[0].id;
 
-    // 2. C2B Validation check
-    const valOk = await request(app)
-      .post('/api/payments/webhooks/c2b/validation?token=secret-cb-token')
-      .send({ TransID: 'PB_VAL_1', TransAmount: '500' });
-    expect(valOk.body.ResultCode).toBe(0);
+    const unmatchedId = crypto.randomUUID();
+    await db.query(
+      `INSERT INTO unmatched_mpesa_payments (id, trans_id, trans_amount, bill_ref_number, msisdn, first_name, raw_payload)
+       VALUES ($1, 'LEGACY_UNMATCH_1', 500, 'LEGACY_REF', '254712345678', 'Amina', '{}')`,
+      [unmatchedId]
+    );
 
-    // 3. C2B Confirmation queues into unmatched_mpesa_payments instead of auto-settling (manual-only policy)
-    const c2bPayload = {
-      TransID: 'PB_TX_1001',
-      TransAmount: '500.00',
-      MSISDN: '254722000111',
-      BillRefNumber: accountRef,
-      FirstName: 'Amina',
-      BusinessShortCode: '522522',
-      TransTime: '20261123120000',
-    };
-    const cb1 = await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send(c2bPayload);
-    expect(cb1.status).toBe(200);
-    expect(cb1.body.ResultCode).toBe(0);
-
-    // Duplicate C2B callback must be idempotent
-    const cbDup = await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send(c2bPayload);
-    expect(cbDup.status).toBe(200);
-
-    // Sale MUST remain PENDING_PAYMENT until authorized human allocation/verification
-    const statusRes = await request(app)
-      .get(`/api/sales/${saleId}/payment-status`)
-      .set('Authorization', `Bearer ${cashierToken}`);
-    expect(statusRes.body.saleStatus).toBe('PENDING_PAYMENT');
-    expect(statusRes.body.payments[0].status).toBe('PENDING');
-
-    // Admin manually allocates the queued C2B confirmation to the sale
-    const unmList0 = await request(app)
+    const listRes = await request(app)
       .get('/api/payments/unmatched')
       .set('Authorization', `Bearer ${adminToken}`);
-    const queuedItem = unmList0.body.unmatched.find((u: any) => u.trans_id === 'PB_TX_1001');
-    expect(queuedItem).toBeTruthy();
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.unmatched.some((u: any) => u.id === unmatchedId)).toBe(true);
 
-    const alloc0 = await request(app)
-      .post(`/api/payments/unmatched/${queuedItem.id}/allocate`)
+    // Cashier cannot allocate unmatched historical M-Pesa records
+    const cashierAlloc = await request(app)
+      .post(`/api/payments/unmatched/${unmatchedId}/allocate`)
+      .set('Authorization', `Bearer ${cashierToken}`)
+      .send({ paymentId });
+    expect(cashierAlloc.status).toBe(403);
+
+    // Admin can manually allocate historical unmatched payment to the pending sale
+    const allocRes = await request(app)
+      .post(`/api/payments/unmatched/${unmatchedId}/allocate`)
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ paymentId: saleRes.body.payments[0].id });
-    expect(alloc0.status).toBe(200);
-    expect(alloc0.body.saleCompleted).toBe(true);
+      .send({ paymentId });
+    expect(allocRes.status).toBe(200);
+    expect(allocRes.body.saleCompleted).toBe(true);
 
     const afterAllocStatus = await request(app)
       .get(`/api/sales/${saleId}/payment-status`)
       .set('Authorization', `Bearer ${cashierToken}`);
     expect(afterAllocStatus.body.saleStatus).toBe('COMPLETED');
-    expect(afterAllocStatus.body.payments[0].mpesa_receipt_number).toBe('PB_TX_1001');
-
-    // 4. Ambiguous / unmatched C2B payment (two pending sales for KSh 150, no BillRefNumber)
-    const sA = await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-1',
-        items: [{ productId: vanillaId, hasToppings: false, quantity: 1 }],
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-      });
-    await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-2',
-        items: [{ productId: vanillaId, hasToppings: false, quantity: 1 }],
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-      });
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_AMBIG_99',
-        TransAmount: '150.00',
-        MSISDN: '254799888777',
-        FirstName: 'Juma',
-      });
-
-    // Neither sale should auto-complete
-    const stA = await request(app)
-      .get(`/api/sales/${sA.body.sale.id}/payment-status`)
-      .set('Authorization', `Bearer ${cashierToken}`);
-    expect(stA.body.saleStatus).toBe('PENDING_PAYMENT');
-
-    // Admin allocates unmatched payment to sale A
-    const unmList = await request(app)
-      .get('/api/payments/unmatched')
-      .set('Authorization', `Bearer ${adminToken}`);
-    const unmItem = unmList.body.unmatched.find((u: any) => u.trans_id === 'PB_AMBIG_99');
-    expect(unmItem).toBeTruthy();
-
-    const allocRes = await request(app)
-      .post(`/api/payments/unmatched/${unmItem.id}/allocate`)
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ paymentId: sA.body.payments[0].id });
-    expect(allocRes.status).toBe(200);
-    expect(allocRes.body.saleCompleted).toBe(true);
-
-    // 5. Incorrect or missing BusinessShortCode must NOT auto-settle; routes to unmatched queue
-    const sShortcode = await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-1',
-        items: [{ productId: bananaSplitId, quantity: 1 }],
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-      });
-    const scRef = sShortcode.body.payments[0].account_reference;
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_BAD_SC_01',
-        TransAmount: '500.00',
-        BillRefNumber: scRef,
-        BusinessShortCode: '999999', // wrong Paybill!
-      });
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_MISSING_SC_02',
-        TransAmount: '500.00',
-        BillRefNumber: scRef,
-        // missing BusinessShortCode!
-      });
-
-    const stSc = await request(app)
-      .get(`/api/sales/${sShortcode.body.sale.id}/payment-status`)
-      .set('Authorization', `Bearer ${cashierToken}`);
-    expect(stSc.body.saleStatus).toBe('PENDING_PAYMENT');
-
-    const unmAfterSc = await request(app)
-      .get('/api/payments/unmatched')
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(unmAfterSc.body.unmatched.some((u: any) => u.trans_id === 'PB_BAD_SC_01')).toBe(true);
-    expect(unmAfterSc.body.unmatched.some((u: any) => u.trans_id === 'PB_MISSING_SC_02')).toBe(true);
-
-    // 6. Strict BillRefNumber rules: missing ref w/ matching phone, wrong ref w/ matching phone,
-    //    correct ref w/ wrong amount, and multiple pending payments with same account_reference
-    const sStrict = await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-1',
-        items: [{ productId: bananaSplitId, quantity: 1 }], // KSh 500
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-        mpesaPhone: '0733445566',
-      });
-    const strictRef = sStrict.body.payments[0].account_reference;
-
-    // 6a. Missing reference with matching phone and amount -> unmatched
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_NO_REF_PHONE',
-        TransAmount: '500.00',
-        MSISDN: '254733445566',
-        BusinessShortCode: '522522',
-      });
-
-    // 6b. Wrong reference with matching phone and amount -> unmatched
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_WRONG_REF_PHONE',
-        TransAmount: '500.00',
-        MSISDN: '254733445566',
-        BillRefNumber: 'WRONG-REF',
-        BusinessShortCode: '522522',
-      });
-
-    // 6c. Correct reference but incorrect amount (including +/- KSh 0.01) -> unmatched
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_WRONG_AMT',
-        TransAmount: '450.00',
-        MSISDN: '254733445566',
-        BillRefNumber: strictRef,
-        BusinessShortCode: '522522',
-      });
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_UNDER_1CENT',
-        TransAmount: '499.99',
-        MSISDN: '254733445566',
-        BillRefNumber: strictRef,
-        BusinessShortCode: '522522',
-      });
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_OVER_1CENT',
-        TransAmount: '500.01',
-        MSISDN: '254733445566',
-        BillRefNumber: strictRef,
-        BusinessShortCode: '522522',
-      });
-
-    const stStrict = await request(app)
-      .get(`/api/sales/${sStrict.body.sale.id}/payment-status`)
-      .set('Authorization', `Bearer ${cashierToken}`);
-    expect(stStrict.body.saleStatus).toBe('PENDING_PAYMENT');
-
-    const unmStrict = await request(app)
-      .get('/api/payments/unmatched')
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(unmStrict.body.unmatched.some((u: any) => u.trans_id === 'PB_NO_REF_PHONE')).toBe(true);
-    expect(unmStrict.body.unmatched.some((u: any) => u.trans_id === 'PB_WRONG_REF_PHONE')).toBe(true);
-    expect(unmStrict.body.unmatched.some((u: any) => u.trans_id === 'PB_WRONG_AMT')).toBe(true);
-    expect(unmStrict.body.unmatched.some((u: any) => u.trans_id === 'PB_UNDER_1CENT')).toBe(true);
-    expect(unmStrict.body.unmatched.some((u: any) => u.trans_id === 'PB_OVER_1CENT')).toBe(true);
-
-    // 6d. Multiple pending payments with the same account_reference -> ambiguous -> unmatched
-    const dupRefNum = 'KLF-SHARED-REF';
-    const sDup1 = await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-1',
-        receiptNumber: 'KLF-DUP-1',
-        items: [{ productId: vanillaId, hasToppings: false, quantity: 1 }],
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-      });
-    const sDup2 = await request(app)
-      .post('/api/sales')
-      .set('Authorization', `Bearer ${cashierToken}`)
-      .send({
-        terminalId: 'T-2',
-        receiptNumber: 'KLF-DUP-2',
-        items: [{ productId: vanillaId, hasToppings: false, quantity: 1 }],
-        paymentMethod: 'MPESA',
-        mpesaMode: 'PAYBILL_MANUAL',
-      });
-    await db.query('UPDATE payments SET account_reference = $1 WHERE id IN ($2, $3)', [
-      dupRefNum,
-      sDup1.body.payments[0].id,
-      sDup2.body.payments[0].id,
-    ]);
-
-    await request(app)
-      .post('/api/payments/webhooks/c2b/confirmation?token=secret-cb-token')
-      .send({
-        TransID: 'PB_AMBIG_REF',
-        TransAmount: '150.00',
-        BillRefNumber: dupRefNum,
-        BusinessShortCode: '522522',
-      });
-
-    const stDup1 = await request(app)
-      .get(`/api/sales/${sDup1.body.sale.id}/payment-status`)
-      .set('Authorization', `Bearer ${cashierToken}`);
-    expect(stDup1.body.saleStatus).toBe('PENDING_PAYMENT');
+    expect(afterAllocStatus.body.payments[0].mpesa_receipt_number).toBe('LEGACY_UNMATCH_1');
   });
 
   it('enforces manual-only M-Pesa policy: rejects PAYBILL_STK, disables initiate-stk (410), ignores STK callbacks, and keeps legacy PAYBILL_STK records manually reconcilable', async () => {
-    let fetchCalled = false;
-    const mockDarajaFetch = (async () => {
-      fetchCalled = true;
-      return new Response('{}', { status: 200 });
-    }) as typeof fetch;
 
     // 1. Reject PAYBILL_STK at API validation & service level without external Daraja calls
     const apiStkRes = await request(app)
@@ -409,11 +183,9 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
           ],
         },
         cashierUser,
-        db,
-        mockDarajaFetch
+        db
       )
     ).rejects.toThrow(/PAYBILL_STK.*disabled/i);
-    expect(fetchCalled).toBe(false);
 
     // 2. Split Payment: Cash 200 + PAYBILL_MANUAL 300 = 500 stays PENDING_PAYMENT until verified
     const splitResult = await processSale(
@@ -438,27 +210,19 @@ describe('M-Pesa Paybill & Direct Send Money Integration', () => {
       .send({ mpesaPhone: '0712345678', confirmCustomerPresent: true });
     expect(initStkRes.status).toBe(410);
 
-    // 4. Unauthorized STK webhook -> 401; Authorized STK webhook -> 200 ignored without settling
-    expect((await request(app).post('/api/payments/webhooks/daraja?token=bad').send({})).status).toBe(401);
-
-    const stkIgnoreRes = await request(app)
-      .post('/api/payments/webhooks/daraja?token=secret-cb-token')
+    // 4. Retired Daraja STK webhook returns 410 Gone
+    const stkRetiredRes = await request(app)
+      .post('/api/payments/webhooks/daraja')
       .send({
         Body: {
           stkCallback: {
             CheckoutRequestID: 'CR-IGNORED-01',
             ResultCode: 0,
-            CallbackMetadata: {
-              Item: [
-                { Name: 'Amount', Value: 300 },
-                { Name: 'MpesaReceiptNumber', Value: 'STK_IGNORED_01' },
-              ],
-            },
           },
         },
       });
-    expect(stkIgnoreRes.status).toBe(200);
-    expect(stkIgnoreRes.body.ResultCode).toBe(0);
+    expect(stkRetiredRes.status).toBe(410);
+    expect(stkRetiredRes.body.code).toBe('DARAJA_RETIRED');
 
     // 5. Legacy historical PAYBILL_STK row remains readable and manually reconcilable by Admin
     const legacySaleRes = await db.query<{ id: string }>(

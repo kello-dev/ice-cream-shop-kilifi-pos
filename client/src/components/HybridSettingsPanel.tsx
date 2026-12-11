@@ -152,19 +152,30 @@ export function HybridSettingsPanel() {
     setEnrollErr('');
     setEnrollMsg('');
     try {
-      const res = await apiRequest<{ deviceId: string; deviceName: string; terminalCode: string }>(
-        '/hybrid/enroll',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            remoteServerUrl: remoteUrl.trim(),
-            deviceName: deviceName.trim(),
-            terminalCode: terminalCode.trim(),
-            username: enrollUser.trim(),
-            password: enrollPass,
-          }),
+      const enrollPayload = {
+        remoteServerUrl: remoteUrl.trim(),
+        deviceName: deviceName.trim(),
+        terminalCode: terminalCode.trim(),
+        username: enrollUser.trim(),
+        password: enrollPass,
+      };
+      const desktopApi = (window as any).kilifiDesktop;
+      let res: { deviceId: string; deviceName: string; terminalCode: string };
+      if (desktopApi?.hybridEnroll) {
+        const ipcRes = await desktopApi.hybridEnroll(enrollPayload);
+        if (!ipcRes?.ok) {
+          throw new Error(ipcRes?.data?.error || 'Device enrollment failed');
         }
-      );
+        res = ipcRes.data;
+      } else {
+        res = await apiRequest<{ deviceId: string; deviceName: string; terminalCode: string }>(
+          '/hybrid/enroll',
+          {
+            method: 'POST',
+            body: JSON.stringify(enrollPayload),
+          }
+        );
+      }
       setEnrollPass('');
       setEnrollMsg(
         `Enrolled ${res.deviceName} (${res.terminalCode}) and pulled initial central catalog/users snapshot.`

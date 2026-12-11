@@ -219,7 +219,43 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
             'SELECT COALESCE(token_version, 1) AS token_version FROM users WHERE id = $1',
             [cu.id]
           );
-          const localTv = Number(localTvRes.rows[0]?.token_version ?? 1);
+          const localTv = Math.max(Number(localTvRes.rows[0]?.token_version ?? 1), Number(cu.token_version ?? 1));
+          if (cu.token_version && Number(cu.token_version) > Number(localTvRes.rows[0]?.token_version ?? 1)) {
+            await db.query('UPDATE users SET token_version = $1 WHERE id = $2', [localTv, cu.id]);
+          }
+
+          if (cfg?.deviceId && cfg?.deviceToken && !cfg.revoked) {
+            const tokenHash = crypto.createHash('sha256').update(cfg.deviceToken).digest('hex');
+            const binding = crypto
+              .createHmac('sha256', tokenHash)
+              .update(`${cfg.deviceId}:${cu.id}:${localHash}`)
+              .digest('hex');
+            const packedLocalVerifier = JSON.stringify({
+              alg: 'local-scrypt+hmac-v1',
+              hash: localHash,
+              binding,
+            });
+            const offlineExp =
+              typeof centralBody?.offlineExpiresAt === 'string' && centralBody.offlineExpiresAt
+                ? new Date(centralBody.offlineExpiresAt)
+                : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+            await db.query(
+              `INSERT INTO pos_devices (id, device_name, terminal_code, device_token_hash, is_active)
+               VALUES ($1, $2, $3, $4, TRUE)
+               ON CONFLICT (id) DO NOTHING`,
+              [cfg.deviceId, cfg.deviceName || 'Kilifi POS', cfg.terminalCode || 'COUNTER', tokenHash]
+            );
+            await db.query(
+              `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
+               VALUES ($1, $2, $3, $4, NULL)
+               ON CONFLICT (device_id, user_id) DO UPDATE SET
+                 offline_verifier_hash = EXCLUDED.offline_verifier_hash,
+                 expires_at = EXCLUDED.expires_at,
+                 revoked_at = NULL,
+                 updated_at = NOW()`,
+              [cfg.deviceId, cu.id, packedLocalVerifier, offlineExp]
+            );
+          }
 
           if (terminalId) {
             await db.query(
@@ -319,12 +355,13 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
         return;
       }
       if (cfg?.deviceId && cfg?.deviceToken) {
-        let parsedVerifier: { alg?: string; hash?: string; binding?: string } | null = null;
-        try {
-          parsedVerifier = JSON.parse(enrollment.offline_verifier_hash);
-        } catch {
-          parsedVerifier = null;
-        }
+        const parsedVerifier = (() => {
+          try {
+            return JSON.parse(enrollment.offline_verifier_hash);
+          } catch {
+            return null;
+          }
+        })();
         const tokenHash = crypto.createHash('sha256').update(cfg.deviceToken).digest('hex');
         const expectedBinding =
           parsedVerifier?.hash
@@ -340,7 +377,11 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
             Buffer.from(expectedBinding, 'utf8'),
             Buffer.from(String(parsedVerifier?.binding || ''), 'utf8')
           );
-        if (!parsedVerifier || parsedVerifier.alg !== 'pghash+hmac-v1' || !bindingValid) {
+        if (
+          !parsedVerifier ||
+          (parsedVerifier.alg !== 'local-scrypt+hmac-v1' && parsedVerifier.alg !== 'pghash+hmac-v1') ||
+          !bindingValid
+        ) {
           res.status(401).json({
             error: 'Offline credential binding is invalid for this device. Please connect to the central server.',
           });
@@ -359,6 +400,7 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
     }
 
     let offlineStaffAuthToken: string | undefined;
+    let offlineExpiresAt: string | undefined;
     if (!isHybridLocalEnabled()) {
       const devId = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
       const devTok = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
@@ -377,6 +419,7 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
           crypto.timingSafeEqual(Buffer.from(tokHash, 'utf8'), Buffer.from(dev.device_token_hash, 'utf8'))
         ) {
           const newExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+          offlineExpiresAt = newExpiry.toISOString();
           await getDb().query(
             `UPDATE device_offline_enrollments
              SET expires_at = $3, revoked_at = NULL, updated_at = NOW()
@@ -404,8 +447,12 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
       terminalId: terminalId ?? null,
     });
 
-    const { password_hash: _, token_version: _tv, ...safeUser } = user;
-    res.json({ token, user: safeUser, ...(offlineStaffAuthToken ? { offlineStaffAuthToken } : {}) });
+    const { password_hash: _, ...safeUser } = user;
+    res.json({
+      token,
+      user: safeUser,
+      ...(offlineStaffAuthToken ? { offlineStaffAuthToken, offlineExpiresAt } : {}),
+    });
   } catch (err) {
     next(err);
   }

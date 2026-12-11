@@ -500,3 +500,213 @@ Add to the Section 9 matrix:
 
 1. **Offline First-Use Before Online Login on Upgraded Terminal:** If a cashier logs in **offline** on an upgraded terminal *before* ever logging in online after the upgrade, they will not yet have a cached `staffOfflineAuthToken`. Mitigation: Require one online login (or provision `staffOfflineAuthToken` per user during `/api/sync/identities/sync`? **No**—never distribute bearer-like staff auth tokens for all staff to a shared device snapshot, as that would let anyone with device credentials impersonate any staff member! Each staff member's `staffOfflineAuthToken` must be issued **only** when that staff member authenticates online with their password, OR offline-queued items created after offline-password-login wait for that staff member's next online authentication / manager sync approval).
 2. **Render Outbound Egress & DNS Caching:** Pinned DNS `lookup` must resolve fresh per request (no stale IP caching across requests) so legitimate CDN/Render IP rotations still succeed while TOCTOU rebinding within a single request is prevented.
+
+---
+
+## Phase 0C — Final Design Corrections
+
+This section specifies the final, authoritative design corrections across snapshot confidentiality, three-stage rollout, credential renewal, mixed-actor batch isolation, discount atomicity, pinned SSRF transport, outbox retry state transitions, mandatory Electron main-process IPC proxy, `COUNTER-1` compatibility, and regression tests **T18–T23**.
+
+---
+
+### 0C.1 Snapshot Confidentiality (`/api/sync/snapshot` and `/api/sync/identities/sync`)
+
+- **Security Requirement:** Define explicit field-level response allowlists for `/api/sync/snapshot` and `/api/sync/identities/sync`. Prohibit Central `users.password_hash` and reusable staff authorization credentials (`staffOfflineAuthToken`, JWTs, or other users' tokens) from being distributed to terminals via shared snapshots.
+- **Threat Prevented:** Compromise of a single counter PC's SQLite file (`kilifi-pos.sqlite`) or device credentials (`x-device-id` + `x-device-token`) cannot harvest offline-crackable Central `scrypt` password hashes for every shop Admin/Manager or mint/replay reusable staff authorization credentials for other employees.
+- **Intended Implementation Behaviour:**
+  - **`GET /api/sync/snapshot` Allowlist:**
+    - `categories`: `id, name, sort_order, is_active`
+    - `flavours`: `id, name, stock_units, is_active`
+    - `products`: `id, category_id, flavour_id, name, base_price, toppings_price, stock_units, low_stock_threshold, is_active, purchase_unit, consumption_unit, scoops_per_packet, requires_flavour` (strictly omit `last_purchase_cost` for device/Cashier snapshots)
+    - `suppliers`: `id, name, contact_name, phone, email, is_active`
+    - `ingredients`: `id, name, unit_of_measure, current_stock, low_stock_threshold, purchase_cost, conversion_factor` (only when needed for recipes/POS, never `password_hash`)
+    - `settings`: non-secret shop configuration keys only (explicit allowlist: `tax_config`, `receipt_footer`, `shop_profile`)
+    - `enrolledUsers`: `id, username, full_name, email, email_verified, role, is_active, token_version, can_manage_*` (metadata + authorization state only — **never** Central `users.password_hash` and **never** `staffOfflineAuthToken` for other staff).
+    - `deactivatedUserIds`: `id[]`
+  - **`POST /api/sync/identities/sync` Allowlist:** Same explicit user metadata allowlist (`id, username, full_name, role, is_active, token_version, can_manage_*`, `expires_at`, `revoked_at`); **never** returns `password_hash` or `staffOfflineAuthToken`.
+- **Offline Verifier Contract — Option (a) Selected (Terminal-Local Scrypt Verifier):**
+  1. Never distribute Central `users.password_hash` through `/api/sync/snapshot` or `/api/sync/identities/sync`.
+  2. Never copy the Central password hash directly into the local SQLite database.
+  3. Generate a separate terminal-specific scrypt verifier (`hashPassword(password)` using a fresh random 16-byte salt and `N=16384, r=8, p=1` scrypt parameters, bound with `HMAC-SHA256(deviceTokenHash, "${deviceId}:${userId}:${localHash}")`) only following successful online staff authentication (`POST /api/auth/login`).
+  4. Protect the verifier and local device secrets at rest using desktop-protected storage (Electron `safeStorage` / Windows DPAPI where available, plus restricted OS user-profile permissions).
+  5. Never persist plaintext passwords anywhere on disk or in logs.
+  6. Associate each verifier strictly with `(device_id, user_id)` in `device_offline_enrollments` so it is bound to the exact staff identity and terminal.
+  7. Offline authentication (`/api/hybrid/offline-login` and local fallback) cannot change the original staff identity or impersonate another user.
+  8. Refresh the terminal-local verifier, `staffOfflineAuthToken`, and cached authorization state (`role`, `can_manage_*`, `token_version`, `expires_at`) on each subsequent successful online authentication.
+  9. When Central becomes reachable, `/api/sync/snapshot`, `/api/sync/identities/sync`, and online `/api/auth/login` immediately propagate `is_active = FALSE` deactivation, `token_version` increments, and `role`/`can_manage_*` changes into SQLite (`GREATEST` for local logout `token_version` preservation), invalidating deactivated/revoked accounts and stale `staffOfflineAuthToken`s.
+  10. If the protected verifier is missing, corrupted, malformed JSON, fails `timingSafeEqual` HMAC binding, or cannot be decrypted, **fail closed (`401`)** — never fall back to Central password hashes or device identity.
+- **Regression Test:** **T18 (`sync_auth_hardening.test.ts`)** — Verify `/api/sync/snapshot` and `/api/sync/identities/sync` responses contain no `password_hash`, no `staffOfflineAuthToken`, and no `last_purchase_cost` on device-only or Cashier requests, and verify local-only verifier behavior on offline login.
+- **Unresolved Assumptions:** Staff who have never logged in online on a terminal must authenticate online once before using offline login on that terminal.
+
+---
+
+### 0C.2 Three-Stage Deployment Model
+
+- **Security Requirement:** Separate rollout into three non-breaking stages: (1) Central Compatibility Release, (2) Upgraded Desktop Release, (3) Strict Central Enforcement Release.
+- **Threat Prevented:** Avoids locking out live terminals (`COUNTER-1`) before they have cached `staffOfflineAuthToken` credentials, while preventing indefinite retention of weak fallback paths.
+- **Intended Implementation Behaviour:**
+  1. **Stage 1 — Central Compatibility Release:**
+     - Central `POST /api/auth/login` issues `staffOfflineAuthToken` whenever valid `x-device-id` + `x-device-token` accompany an online login, and `POST /api/sync/devices/enroll` issues `staffOfflineAuthToken` for the enrolling Admin.
+     - Central removes `dev.enrolled_by` Admin impersonation (`syncRouter.use` sets `req.device` only) and enforces `doe.expires_at > NOW()`, while verifying `staffOfflineAuthToken` whenever present.
+  2. **Stage 2 — Upgraded Desktop Release:**
+     - Deploy updated Windows Desktop RC to `COUNTER-1` (and new terminals) with mandatory main-process IPC proxy, DPAPI `safeStorage`, `staffOfflineAuthToken` caching/attachment, and `actorId` on all outbox producers.
+     - Staff authenticate online once on the upgraded terminal to receive and cache their personal `staffOfflineAuthToken`.
+  3. **Stage 3 — Strict Central Enforcement Release:**
+     - Once `COUNTER-1` and all active terminals are confirmed upgraded and drained (`0` unsigned outbox rows), Central rejects any sync mutation item lacking a valid Central JWT (`req.user` / `creatorAuthToken`) or a valid device-bound `staffOfflineAuthToken`.
+- **Regression Test:** **T11 & T12 (`sync_auth_hardening.test.ts`)** — Verify Stage 1 token issuance on online login + Stage 3 rejection of raw `actorId`/`cashierId` without `staffOfflineAuthToken`.
+- **Unresolved Assumptions:** All active terminals must complete at least one online login after Stage 2 upgrade before Stage 3 strict enforcement is enabled.
+
+---
+
+### 0C.3 Credential Renewal Without Actor/Transaction Mutation
+
+- **Security Requirement:** Credential renewal (`REAUTH_REQUIRED` recovery) must preserve the original `actor` (`cashierId`/`actorId`), `deviceId`, `clientTxId`, `items`, `quantities`, `unitPrice`, `discounts`, and audit history. An Admin must never silently reauthorize another staff member's queued operation as if the Admin were the original actor.
+- **Threat Prevented:** Prevents silent actor-substitution (`CASHIER` sale re-attributed to `ADMIN`), receipt tampering, or duplicate transaction IDs during credential refresh.
+- **Intended Implementation Behaviour:**
+  - When a `sync_outbox` item fails with `REAUTH_REQUIRED`, it remains in `sync_outbox` with `status = 'FAILED'` and its original `payload_json` (`clientTxId`, `cashierId`/`actorId`, `items`, `payments`, `soldAt`) immutable.
+  - Only an online login by the **same `user_id` (`payload.cashierId || payload.actorId`) on the same `deviceId`** refreshes `staff_offline_tokens_v1[userId]`, and `runHybridSync()` attaches the renewed `staffOfflineAuthToken` in-flight without mutating `clientTxId`, quantities, prices, discounts, or `cashierId`/`actorId`.
+  - If an Admin logs in on that terminal, the Admin's token **must not** overwrite or authorize the Cashier's pending `REAUTH_REQUIRED` item.
+- **Regression Test:** **T19 (`sync_auth_hardening.test.ts`)** — Queue a Cashier sale, expire/invalidate the Cashier's token (`REAUTH_REQUIRED`), log in as `ADMIN` (must NOT clear/steal the Cashier's item), then re-authenticate as the **same Cashier** online and verify the item syncs with the original `clientTxId`, `cashierId`, prices, and audit trail.
+- **Unresolved Assumptions:** If a staff member leaves the shop permanently with unsynced `REAUTH_REQUIRED` items, an explicit Manager/Admin override workflow (audited as `ADMIN_OVERRIDE_SYNC`, preserving `originalCashierId`) would be required separately rather than silent actor replacement.
+
+---
+
+### 0C.4 Mixed-Actor Batch Isolation
+
+- **Security Requirement:** Every item inside a batch sync request (`/transactions`, `/purchases`, `/expenditures`, `/shifts`, `/in-house-settlements`, `/stock-adjustments`) must be authenticated and authorized independently. Neither a request-level credential nor one item's credential may authorize another item in the same batch.
+- **Threat Prevented:** Privilege smuggling where a `CASHIER` piggybacks an `ADMIN`/`MANAGER` item (or another cashier's sale) onto a batch containing one valid item or request header.
+- **Intended Implementation Behaviour:**
+  - In `runHybridSync()` and Central batch endpoints, **never** share `item[0]`'s `staffOfflineAuthToken` or `creatorAuthToken` across `item[1..n]`.
+  - For each item `i` in `batch`:
+    - Resolve `actorOutcome_i = resolveSyncActor(req, item_i)` independently.
+    - Verify `item_i.cashierId` / `item_i.actorId` matches `actorOutcome_i.user.id`.
+    - Enforce endpoint role/permission checks (`ADMIN`/`MANAGER`/capabilities) against `actorOutcome_i.user` for `item_i` alone.
+    - Return per-item status (`SYNCED`, `REAUTH_REQUIRED`, `ERROR`, etc.) without aborting valid sibling items.
+- **Regression Test:** **T20 (`sync_auth_hardening.test.ts`)** — Submit a single `POST /api/sync/transactions` batch containing: Item 1 with valid Cashier-A `staffOfflineAuthToken`, Item 2 with valid Admin `staffOfflineAuthToken`, and Item 3 claiming Cashier-B with **no** token (or Cashier-A's token). Verify Item 1 & Item 2 return `SYNCED` with their respective actors, and Item 3 returns `REAUTH_REQUIRED`. Repeat for `/purchases` mixed Admin + Cashier items (Cashier item rejected `ERROR`).
+- **Unresolved Assumptions:** None.
+
+---
+
+### 0C.5 Discount Atomicity & Server-Side Effective-Discount Calculation
+
+- **Security Requirement:** Calculate `effectiveDiscount` server-side (`discountAmount + sum(max(0, catalogUnitPrice - unitPrice) * quantity)`), validate against `subtotal`, bind `discountAuthToken` to `clientTxId`, `cashierId`, and `maxDiscountAmount`, and execute `discount_authorizations` `jti` consumption atomically inside the same DB transaction as `sales` insertion.
+- **Threat Prevented:** TOCTOU double-spend of a single `discountAuthToken` across concurrent sales, split-discount bypass (`unitPrice` reduction + `discountAmount`), or orphan `jti` consumption when a sale rolls back.
+- **Intended Implementation Behaviour:**
+  - Inside `db.transaction` (`salesService.ts`):
+    1. Lock `products` (`FOR UPDATE`), compute `catalogSubtotal` and `effectiveReduction = discountAmount + sum(max(0, catalogUnitPrice - unitPrice) * qty)`.
+    2. Validate `discountAmount <= subtotal` and `effectiveReduction <= subtotal`.
+    3. Verify `discountAuthToken` (`targetType === 'SALE'`, `clientTxId === input.clientTxId`, `cashierId === actor.id`, `effectiveReduction <= claims.maxDiscountAmount`) and execute `UPDATE discount_authorizations SET consumed_at = NOW() WHERE jti = $1 ... AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > NOW() RETURNING jti` **inside the same transaction**.
+    4. If `sales` insert or payment leg validation fails, the transaction rolls back so `consumed_at` remains `NULL` (safe retry with same `clientTxId` and `discountAuthToken`).
+    5. On duplicate `clientTxId` retry after success, idempotency check (`sales` lookup) returns `DEDUPLICATED` before attempting `jti` re-consumption.
+- **Regression Test:** **T21 (`sync_auth_hardening.test.ts`)** — Verify: (a) combined `discountAmount` + `unitPrice` reduction exceeding `maxDiscountAmount` is rejected; (b) failed sale transaction leaves `discount_authorizations.consumed_at IS NULL` so retry succeeds; (c) concurrent replay of same `jti` with a *different* `clientTxId` fails while retry with the *same* `clientTxId` returns `DEDUPLICATED`.
+- **Unresolved Assumptions:** None.
+
+---
+
+### 0C.6 Concrete SSRF Transport (Node `https`/`http` Pinned-DNS + TLS SNI)
+
+- **Security Requirement:** Use a concrete Node-compatible transport (`node:https` / `node:http` with custom `lookup` option, or `undici` `Agent` `connect.lookup`) that pins validated DNS IP addresses directly to the TCP socket while preserving original `hostname` for TLS SNI and certificate SAN verification, explicitly rejects all `3xx` HTTP redirect responses without following redirects, ignores proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`), rejects mixed public+private DNS responses, and re-resolves fresh per request (no cross-request stale DNS cache).
+- **Threat Prevented:** DNS rebinding TOCTOU between validation and TCP connect, `302` redirect to `169.254.169.254` / `127.0.0.1`, proxy-variable hijacking (`HTTPS_PROXY`), and mixed-record DNS bypasses.
+- **Intended Implementation Behaviour:**
+  - `validateAndResolveRemoteHost(rawUrl)` resolves `dns.promises.lookup(hostname, { all: true, verbatim: true })`, checks **every** returned IPv4/IPv6/IPv4-mapped-IPv6 (`::ffff:0:0/96`) address against all private/reserved/metadata ranges, and fails if any record is disallowed or empty.
+  - `requestWithPinnedAddress` (`node:https` / `node:http`) passes `hostname: expectedHostname`, `servername: expectedHostname` (for TLS SNI & cert verification), and `lookup: (_h, opts, cb) => cb(null, opts.all ? pinned : pinned[0].address, pinned[0].family)` directly to `https.request` (which bypasses `HTTP_PROXY`/`HTTPS_PROXY` env vars by default in Node!).
+  - Any `3xx` response immediately aborts and throws `REMOTE_URL_BLOCKED`.
+- **Regression Test:** **T22 (`hybrid_enrollment_security.test.ts`)** — Verify: (a) `lookup` pins validated IP to the socket options while preserving `servername` / `hostname`; (b) setting `HTTPS_PROXY=http://127.0.0.1:9999` does not divert the request; (c) mixed DNS (`[public, private]`) and DNS rebinding on second call are rejected; (d) `302` redirect is rejected.
+- **Unresolved Assumptions:** Standard Node `https.request` does not honor `HTTP_PROXY`/`HTTPS_PROXY` automatically; no third-party proxy agent (`https-proxy-agent`) may be introduced into `remoteUrlPolicy.ts`.
+
+---
+
+### 0C.7 Outbox Retry State Transitions & Identity Preservation
+
+- **Security Requirement:** Explicitly define deterministic `sync_outbox` state transitions for every Central outcome without ever mutating `client_tx_id`, `payload_json` business fields (`cashierId`/`actorId`, `items`, `quantities`, `unitPrice`, `discounts`), or silently deleting unsynced rows.
+- **Threat Prevented:** Silent data loss on transient errors, unauthorized settlement on `NEEDS_DISCOUNT_APPROVAL`, or infinite tight retry loops.
+- **Intended Implementation Behaviour:**
+
+| Central Item Outcome | `sync_outbox.status` | `synced_at` | `next_retry_at` | Preserved / Next Action |
+| :--- | :--- | :--- | :--- | :--- |
+| **`SYNCED`** | `'SYNCED'` | `NOW()` | `NULL` | Terminal success. |
+| **`DEDUPLICATED`** | `'SYNCED'` | `NOW()` | `NULL` | Terminal success (idempotent match). |
+| **`CONFLICT`** | `'CONFLICT'` | `NOW()` | `NULL` | Preserved & visible in UI/reports for manager review (stock/price drift). |
+| **`NEEDS_DISCOUNT_APPROVAL`** | `'FAILED'` | `NULL` | Exponential backoff | **Never deleted or settled.** Awaits Admin/Manager `discountAuthToken` attachment without changing `clientTxId`/items. |
+| **`REAUTH_REQUIRED`** | `'FAILED'` | `NULL` | Exponential backoff | **Never deleted or settled.** Awaits online login by the **same original actor** on the **same device**. |
+| **`ERROR` / Network Failure** | `'FAILED'` | `NULL` | Exponential backoff (`min(300s, 5s * 2^attempts)`) | **Never deleted.** Retried on subsequent `runHybridSync()` ticks. |
+
+- **Regression Test:** **T19 & T23 (`sync_auth_hardening.test.ts`)** — Verify each of the 6 status transitions leaves `client_tx_id` and `payload_json` business fields untouched, marks `CONFLICT` distinctly from `SYNCED`, keeps `NEEDS_DISCOUNT_APPROVAL`/`REAUTH_REQUIRED`/`ERROR` in `FAILED` with `next_retry_at`, and succeeds on subsequent retry.
+- **Unresolved Assumptions:** None.
+
+---
+
+### 0C.8 Mandatory Electron Main-Process IPC Proxy in Production
+
+- **Security Requirement:** Make the narrow Electron main-process IPC proxy (`ipcMain.handle('hybrid-enroll')` and `ipcMain.handle('hybrid-activate')`) **mandatory in production**, removing broad renderer `webRequest` header injection in production builds.
+- **Threat Prevented:** Even if an attacker achieves renderer XSS or subframe/iframe navigation inside Electron, `KILIFI_DESKTOP_SECRET` cannot be attached to arbitrary `fetch()` calls because the secret lives strictly in Electron's Node main process and never touches renderer JS, `preload.cjs`, logs, or `webRequest`.
+- **Intended Implementation Behaviour:**
+  - `desktop/main.cjs` generates `DESKTOP_CAPABILITY_SECRET` at startup, passes `KILIFI_DESKTOP_SECRET` in curated `childEnv`, and exposes `hybridEnroll` / `hybridActivate` via `contextBridge` (`preload.cjs`).
+  - `ipcMain.handle('hybrid-enroll' | 'hybrid-activate')` validates:
+    1. `event.sender === mainWindow.webContents`
+    2. `event.senderFrame === mainWindow.webContents.mainFrame` (rejects subframes/iframes)
+    3. Frame URL origin matches exact `localOrigin` (`http://127.0.0.1:${port}`) or trusted local file (`setup.html`)
+    4. Exact destination URL is `${localOrigin}/api/hybrid/enroll` or `${localOrigin}/api/hybrid/activate`
+  - **Fail-Closed Backend:** In `NODE_ENV === 'production'` (`isHybridLocalEnabled()`), if `KILIFI_DESKTOP_SECRET` is absent/empty, `/api/hybrid/enroll` and `/api/hybrid/activate` fail closed with `503 DESKTOP_CAPABILITY_UNCONFIGURED`.
+  - Update frontend `TerminalActivationPage.tsx` and `HybridSettingsPanel.tsx` to invoke `window.kilifiDesktop.hybridActivate` / `hybridEnroll` when running in Electron, and remove the transitional `webRequest.onBeforeSendHeaders` secret injector once renderer callers are migrated.
+- **Regression Test:** **T16 (`hybrid_enrollment_security.test.ts`) + Electron IPC tests** — Verify `503` fail-closed when `KILIFI_DESKTOP_SECRET` absent, `403` on missing/wrong header, and `assertTrustedIpcSender` rejection of non-mainFrame and foreign `webContents`.
+- **Unresolved Assumptions:** Renderer pages (`TerminalActivationPage.tsx`, `HybridSettingsPanel.tsx`) must call `window.kilifiDesktop.hybridActivate` / `hybridEnroll` when `window.kilifiDesktop` is present before `webRequest.onBeforeSendHeaders` fallback is removed.
+
+---
+
+### 0C.9 `COUNTER-1` Compatibility (Zero Legacy `actorId`-Only Exceptions)
+
+- **Security Requirement:** Preserve the mandatory read-only `COUNTER-1` `sync_outbox` pre-deployment inspection. Do **not** introduce legacy `actorId`-only or device-token-only authorization exceptions on Central.
+- **Threat Prevented:** Any permanent or temporary `actorId`-only bypass would re-open `FIND-CRIT-01` impersonation for any attacker holding `x-device-id` + `x-device-token`.
+- **Intended Implementation Behaviour:**
+  - Run read-only SQLite inspection on `COUNTER-1` (`%LOCALAPPDATA%\KilifiPOS-Production-Verification\kilifi-pos.sqlite`) confirming `SELECT entity_type, status, COUNT(*) FROM sync_outbox WHERE status != 'SYNCED'` returns `0` rows before Stage 3 strict Central enforcement.
+  - Upgrade `COUNTER-1` via Stage 2 in-place installer and complete one online login per staff user.
+- **Regression Test:** **T2, T11, T12 (`sync_auth_hardening.test.ts`)** — Confirm raw `actorId`/`cashierId` without `staffOfflineAuthToken` or Central JWT is always rejected `REAUTH_REQUIRED`.
+- **Unresolved Assumptions:** None (already verified `0` non-`SYNCED` rows on `COUNTER-1` in read-only inspection).
+
+---
+
+### 0C.10 Consolidated Regression-Test Matrix (T1–T23)
+
+| ID | Test Scenario | Expected Result | Target Test File |
+| :--- | :--- | :--- | :--- |
+| **T1–T17** | Baseline Phase 0/0B security tests (device-only `401`, raw `actorId` `REAUTH_REQUIRED`, expiry/cross-device/`token_version`/demotion, `COUNTER-1` `staffOfflineAuthToken`, positive drift `CONFLICT`, zero-price `ERROR`/`NEEDS_DISCOUNT_APPROVAL`, idempotency, `KILIFI_DESKTOP_SECRET` `403`/`503`, `ALREADY_ENROLLED`/`DEVICE_REVOKED`, SSRF/DNS-pinning/redirects) | All pass as specified in Sections 9 & 0B.7. | `sync_auth_hardening.test.ts`, `hybrid_enrollment_security.test.ts` |
+| **T18** | Snapshot & identity sync confidentiality (`GET /api/sync/snapshot`, `POST /api/sync/identities/sync`) | Response omits `password_hash`, `staffOfflineAuthToken`, and `last_purchase_cost` for device/Cashier callers. | `sync_auth_hardening.test.ts` |
+| **T19** | Credential renewal without mutation (`REAUTH_REQUIRED` recovery) | `ADMIN` login does NOT hijack Cashier's pending item; same Cashier re-login refreshes token and syncs original `clientTxId`, `cashierId`, prices, and audit log. | `sync_auth_hardening.test.ts` |
+| **T20** | Mixed-actor batch isolation (`/transactions`, `/purchases`) | Item 1 (valid Cashier-A token) & Item 2 (valid Admin token) succeed independently; Item 3 (missing/mismatched token or unauthorized Cashier on `/purchases`) returns `REAUTH_REQUIRED`/`ERROR` without borrowing sibling credentials. | `sync_auth_hardening.test.ts` |
+| **T21** | Discount atomicity & effective-discount binding | `discountAmount + priceReduction > maxDiscountAmount` rejected; failed sale leaves `consumed_at IS NULL` for retry; replay with same `clientTxId` returns `DEDUPLICATED`; concurrent replay with different `clientTxId` fails. | `sync_auth_hardening.test.ts` |
+| **T22** | Concrete SSRF transport (pinned DNS, TLS SNI, proxy-env immunity) | `lookup` pins validated IP while preserving `servername` (`hostname`); `HTTPS_PROXY` ignored; mixed DNS & `302` redirect rejected. | `hybrid_enrollment_security.test.ts` |
+| **T23** | Outbox retry state transitions (`SYNCED`, `DEDUPLICATED`, `CONFLICT`, `NEEDS_DISCOUNT_APPROVAL`, `REAUTH_REQUIRED`, `ERROR`) | Only `SYNCED`/`DEDUPLICATED` mark `'SYNCED'`; `CONFLICT` marks `'CONFLICT'`; all failure/reauth states stay `'FAILED'` with backoff and immutable `client_tx_id`/payload. | `sync_auth_hardening.test.ts` |
+
+---
+
+### 0C.11 Updated Implementation Sequence
+
+1. **Snapshot Confidentiality & Option (a) Offline Verifier (`sync.ts`, `auth.ts`, `hybridSyncService.ts`, `hybrid.ts`):**
+   - Update `/api/sync/snapshot` and `/api/sync/identities/sync` with explicit field allowlists (remove `users.password_hash`, `offline_verifier_hash` password hashes, and `last_purchase_cost` exposure, **T18**).
+   - Update `auth.ts` online-login flow to generate and store the terminal-local scrypt verifier (fresh random salt, `HMAC-SHA256` device binding) alongside `staffOfflineAuthToken`.
+   - Update `hybridSyncService.ts` (`applySnapshotToLocalDb`) so metadata/role/activation/`token_version` updates apply cleanly without expecting or overwriting with Central `password_hash`.
+   - Update `hybrid.ts` (`/offline-login`) and local protected verifier storage/migration handling to verify the terminal-local protected verifier and fail closed (`401`) if missing, corrupted, or undecryptable.
+2. **Mandatory Electron Main-Process IPC Proxy (`TerminalActivationPage.tsx`, `HybridSettingsPanel.tsx`, `desktop/main.cjs`):**
+   - Update `TerminalActivationPage.tsx` and `HybridSettingsPanel.tsx` to invoke mandatory `window.kilifiDesktop.hybridEnroll` / `hybridActivate` IPC proxy when in Electron, then remove transitional `webRequest.onBeforeSendHeaders` secret injection in `desktop/main.cjs`.
+3. **Regression Tests & Full Verification:**
+   - Add explicit regression tests **T18–T23** to `sync_auth_hardening.test.ts` and `hybrid_enrollment_security.test.ts`, including tests for successful offline login, incorrect passwords, corrupted/undecryptable verifier, cross-device replay, and account/`token_version` invalidation.
+   - Verify full `server`, `client`, `desktop` IPC, and packaged Electron suites.
+
+### 0C.12 Updated Three-Stage Deployment Sequence
+
+1. **Stage 1 (Central Compatibility):** Deploy Central with `staffOfflineAuthToken` issuance on `/api/auth/login` & `/api/sync/devices/enroll`, `req.device` separation, and snapshot allowlists; run migration `022_device_activation_codes.sql` with `ACTIVATION_RECOVERY_KEY` configured in Render.
+2. **Stage 2 (Desktop Upgrade):** Run read-only `COUNTER-1` `sync_outbox` check (`0` non-`SYNCED` rows), upgrade `COUNTER-1` in-place with the new Windows RC installer, and sign in online with each staff account to cache `staffOfflineAuthToken`.
+3. **Stage 3 (Strict Central Enforcement):** Confirm all active terminals are upgraded and synced, then enforce strict `central-jwt` or `req.device + staffOfflineAuthToken` on all Central sync mutations.
+
+### 0C.13 Remaining Unresolved Risks
+
+1. **External PostgreSQL Live Test Coverage:** Local host lacks PostgreSQL/Docker (`real_postgres_hybrid.test.ts` skipped); external PG16 verification must be confirmed on Render staging/production health checks.
+2. **Authenticode Installer Signing (`FIND-HIGH-09`):** Windows installer remains unsigned until a code-signing certificate is provisioned in GitHub Secrets.
+3. **Render `PG_SSL_CA` Pinning (`FIND-HIGH-10`):** `PG_SSL_ALLOW_RENDER_INTERNAL_SELF_SIGNED` remains active until Render Managed Postgres root CA is pinned in `PG_SSL_CA`.
+4. **Offline First-Use Before Online Login:** Staff who have never logged in online on an upgraded terminal cannot sync offline-created items until they authenticate online once to obtain their `staffOfflineAuthToken`.
+
+### 0C.14 Read-Only Compliance Confirmation
+
+- **Only `SECURITY_PHASE_0_IMPLEMENTATION_DESIGN.md` was modified** in this Phase 0C task.
+- **Zero source files, tests, migrations, databases, installers, Render settings, or Git history were modified, committed, pushed, or deployed.**

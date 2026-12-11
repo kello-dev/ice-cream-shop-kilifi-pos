@@ -180,19 +180,17 @@ describe('Security Audit Regression Suite', () => {
     expect(JSON.stringify(auditRes.rows[0].details)).not.toContain('WrongPass');
   });
 
-  it('fails closed on M-Pesa webhooks in production when DARAJA_WEBHOOK_TOKEN is unset', async () => {
+  it('retires Daraja M-Pesa webhooks with 410 Gone without requiring DARAJA_WEBHOOK_TOKEN', async () => {
     const origEnv = env.nodeEnv;
-    const origToken = env.daraja.webhookToken;
     try {
       env.nodeEnv = 'production';
-      env.daraja.webhookToken = '';
       const res = await request(app)
         .post('/api/payments/webhooks/daraja')
         .send({ Body: { stkCallback: { CheckoutRequestID: 'ws_CO_123', ResultCode: 0 } } });
-      expect(res.status).toBe(401);
+      expect(res.status).toBe(410);
+      expect(res.body.code).toBe('DARAJA_RETIRED');
     } finally {
       env.nodeEnv = origEnv;
-      env.daraja.webhookToken = origToken;
     }
   });
 });

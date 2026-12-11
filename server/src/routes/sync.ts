@@ -1368,9 +1368,7 @@ syncRouter.post('/identities/sync', syncRateLimiter, async (req, res, next) => {
     const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
 
     const summary = await db.transaction(async (tx) => {
-      const usersRes = await tx.query<{ id: string; password_hash: string; is_active: boolean }>(
-        'SELECT id, password_hash, is_active FROM users'
-      );
+      const usersRes = await tx.query<{ id: string; is_active: boolean }>('SELECT id, is_active FROM users');
 
       let activeCount = 0;
       const deactivatedIds: string[] = [];
@@ -1381,25 +1379,15 @@ syncRouter.post('/identities/sync', syncRateLimiter, async (req, res, next) => {
           continue;
         }
         activeCount += 1;
-        const deviceBoundVerifier = crypto
-          .createHmac('sha256', dev.device_token_hash)
-          .update(`${dev.id}:${u.id}:${u.password_hash}`)
-          .digest('hex');
-        const packedVerifier = JSON.stringify({
-          alg: 'pghash+hmac-v1',
-          hash: u.password_hash,
-          binding: deviceBoundVerifier,
-        });
 
         await tx.query(
           `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
-           VALUES ($1, $2, $3, $4, NULL)
+           VALUES ($1, $2, '!ONLINE_LOGIN_REQUIRED!', $3, NULL)
            ON CONFLICT (device_id, user_id) DO UPDATE SET
-             offline_verifier_hash = EXCLUDED.offline_verifier_hash,
              expires_at = EXCLUDED.expires_at,
              revoked_at = NULL,
              updated_at = NOW()`,
-          [dev.id, u.id, packedVerifier, expiresAt]
+          [dev.id, u.id, expiresAt]
         );
       }
 
@@ -1472,19 +1460,31 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
           await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
         }
         return Promise.all([
-          tx.query('SELECT * FROM categories ORDER BY sort_order, name'),
-          tx.query('SELECT * FROM flavours ORDER BY name'),
-          tx.query('SELECT * FROM products ORDER BY name'),
-          tx.query('SELECT * FROM suppliers ORDER BY name'),
-          tx.query('SELECT * FROM ingredients ORDER BY name'),
-          tx.query('SELECT key, value FROM settings'),
+          tx.query('SELECT id, name, description, has_toppings_option, requires_flavour, sort_order FROM categories ORDER BY sort_order, name'),
+          tx.query('SELECT id, name, stock_units, is_active FROM flavours ORDER BY name'),
+          tx.query(
+            `SELECT id, category_id, flavour_id, name, base_price, toppings_price,
+                    stock_units, low_stock_threshold, is_active, purchase_unit,
+                    consumption_unit, scoops_per_packet, last_purchase_cost
+             FROM products ORDER BY name`
+          ),
+          tx.query('SELECT id, name, contact_person, phone, email, is_active FROM suppliers ORDER BY name'),
+          tx.query(
+            `SELECT id, sku, name, description, category, supplier_id, purchase_unit, consumption_unit,
+                    pack_size, conversion_factor, purchase_cost, current_stock, reorder_level, expiry_date, is_active
+             FROM ingredients ORDER BY name`
+          ),
+          tx.query(
+            `SELECT key, value FROM settings
+             WHERE key IN ('tax_config', 'receipt_footer', 'shop_profile', 'opening_stock_snapshot')`
+          ),
           deviceId
             ? tx.query(
                 `SELECT u.id, u.username, u.full_name, u.email, u.email_verified, u.role, u.is_active,
                         u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
                         u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts,
                         COALESCE(u.token_version, 1) AS token_version,
-                        doe.offline_verifier_hash, doe.expires_at, doe.revoked_at
+                        doe.expires_at, doe.revoked_at
                  FROM device_offline_enrollments doe
                  JOIN users u ON u.id = doe.user_id
                  WHERE doe.device_id = $1 AND doe.revoked_at IS NULL AND doe.expires_at > NOW() AND u.is_active = TRUE`,

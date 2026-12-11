@@ -1,3 +1,4 @@
+import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -170,5 +171,58 @@ describe('Phase 0 Security Remediation: Hybrid Enrollment Capability, SSRF & Sec
 
     expect(resolveWindowsInstallerState('//evil.com/setup.exe').available).toBe(false);
     expect(resolveWindowsInstallerState('/downloads/setup.exe').available).toBe(true);
+  });
+
+  it('T22: native node:http/https SSRF transport ignores HTTP_PROXY/HTTPS_PROXY, pins DNS, and rejects 3xx redirects & mixed DNS', async () => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address() as { port: number };
+
+    const origHttpProxy = process.env.HTTP_PROXY;
+    const origHttpsProxy = process.env.HTTPS_PROXY;
+    const origAllowLocal = process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+    process.env.HTTP_PROXY = 'http://127.0.0.1:1';
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:1';
+    process.env.ALLOW_LOCAL_HTTP_CENTRAL = 'true';
+
+    try {
+      const guardedFetch = createSsrfGuardedFetch(undefined, async () => [
+        { address: '127.0.0.1', family: 4 },
+      ]);
+
+      // Proxy env vars are ignored; pinned DNS connects directly to local server
+      const okRes = await guardedFetch(`http://localhost:${addr.port}/ok`);
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toEqual({ ok: true });
+
+      // 3xx redirect is rejected without following
+      await expect(guardedFetch(`http://localhost:${addr.port}/redirect`)).rejects.toThrow(
+        /HTTP redirects are not permitted/
+      );
+
+      // Mixed public + private DNS response is rejected
+      await expect(
+        validateAndResolveRemoteHost('https://mixed-dns.example.com', async () => [
+          { address: '93.184.216.34', family: 4 },
+          { address: '10.0.0.5', family: 4 },
+        ])
+      ).rejects.toThrow(/REMOTE_URL_BLOCKED/);
+    } finally {
+      if (origHttpProxy === undefined) delete process.env.HTTP_PROXY;
+      else process.env.HTTP_PROXY = origHttpProxy;
+      if (origHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
+      else process.env.HTTPS_PROXY = origHttpsProxy;
+      if (origAllowLocal === undefined) delete process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+      else process.env.ALLOW_LOCAL_HTTP_CENTRAL = origAllowLocal;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

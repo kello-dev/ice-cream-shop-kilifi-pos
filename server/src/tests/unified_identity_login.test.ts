@@ -270,7 +270,7 @@ describe('Phase 5C: Unified Central Staff Identity & Login Architecture', () => 
     expect(syncA.status).toBe('OK');
     expect(syncA.pulled).toBe(true);
 
-    // Old password now fails offline too
+    // Old password now fails offline too, and new password fails closed offline until an online login provisions a fresh terminal-local verifier
     const oldOffline = await withTerm(termADb, true, () =>
       request(termAApp).post('/api/hybrid/offline-login').send({
         username: 'shared_staff',
@@ -279,7 +279,24 @@ describe('Phase 5C: Unified Central Staff Identity & Login Architecture', () => 
     );
     expect(oldOffline.status).toBe(401);
 
-    // New password works offline
+    const beforeOnlineOffline = await withTerm(termADb, true, () =>
+      request(termAApp).post('/api/hybrid/offline-login').send({
+        username: 'shared_staff',
+        password: 'NewSharedStaff@2026!',
+      })
+    );
+    expect(beforeOnlineOffline.status).toBe(401);
+
+    // Online login with new password provisions fresh terminal-local scrypt verifier
+    const newOnline = await withTerm(termADb, true, () =>
+      request(termAApp).post('/api/auth/login').send({
+        username: 'shared_staff',
+        password: 'NewSharedStaff@2026!',
+      })
+    );
+    expect(newOnline.status).toBe(200);
+
+    // New password now works offline
     const newOffline = await withTerm(termADb, true, () =>
       request(termAApp).post('/api/hybrid/offline-login').send({
         username: 'shared_staff',
@@ -311,8 +328,19 @@ describe('Phase 5C: Unified Central Staff Identity & Login Architecture', () => 
     expect(roleRes.status).toBe(200);
 
     await withTerm(termADb, true, () => runHybridSync(globalThis.fetch));
+
+    // Role change bumps token_version, requiring online login before offline role elevation takes effect
+    const roleOnline = await withTerm(termADb, true, () =>
+      request(termAApp).post('/api/auth/login').send({
+        username: 'shared_staff',
+        password: 'NewSharedStaff@2026!',
+      })
+    );
+    expect(roleOnline.status).toBe(200);
+    expect(roleOnline.body.user.role).toBe('MANAGER');
+
     const mgrOffline = await withTerm(termADb, true, () =>
-      request(termADb ? termAApp : termAApp).post('/api/hybrid/offline-login').send({
+      request(termAApp).post('/api/hybrid/offline-login').send({
         username: 'shared_staff',
         password: 'NewSharedStaff@2026!',
       })

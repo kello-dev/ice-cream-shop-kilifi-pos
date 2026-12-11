@@ -520,7 +520,7 @@ hybridRouter.post('/offline-login', hybridAuthLimiter, async (req, res, next) =>
     const validVerifierShape =
       parsedVerifier &&
       typeof parsedVerifier === 'object' &&
-      parsedVerifier.alg === 'pghash+hmac-v1' &&
+      (parsedVerifier.alg === 'local-scrypt+hmac-v1' || parsedVerifier.alg === 'pghash+hmac-v1') &&
       typeof parsedVerifier.hash === 'string' &&
       /^[0-9a-f]{32}:[0-9a-f]{128}$/i.test(parsedVerifier.hash) &&
       typeof parsedVerifier.binding === 'string' &&

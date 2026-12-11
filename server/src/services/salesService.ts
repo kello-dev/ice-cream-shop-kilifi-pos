@@ -91,8 +91,7 @@ export class ServiceError extends Error {
 export async function processSale(
   input: CreateSaleInput,
   actor: AuthenticatedUser,
-  db: DbPool = getDb(),
-  darajaFetchFn?: typeof fetch
+  db: DbPool = getDb()
 ) {
   const clientTxId = input.clientTxId || uuidv4();
 

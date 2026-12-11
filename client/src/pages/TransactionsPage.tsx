@@ -448,7 +448,7 @@ export function TransactionsPage() {
               Unmatched M-Pesa Payments ({unmatched.length})
             </h3>
             <p className="text-xs text-kilifi-chocolate-soft">
-              Buy Goods C2B payments that could not be matched automatically. Review and allocate to a pending sale.
+              Historical unmatched M-Pesa records awaiting manual review and allocation to a pending sale.
             </p>
           </div>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

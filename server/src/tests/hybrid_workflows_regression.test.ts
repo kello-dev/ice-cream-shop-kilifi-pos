@@ -135,6 +135,11 @@ describe('Complete Hybrid Business Workflow Regression', () => {
         password: env.seedAdminPassword,
       });
       expect(enrollRes.status).toBe(201);
+
+      const onlineLoginRes = await request(localApp)
+        .post('/api/auth/login')
+        .send({ username: 'admin', password: env.seedAdminPassword });
+      expect(onlineLoginRes.status).toBe(200);
     } finally {
       globalThis.fetch = origFetch;
     }

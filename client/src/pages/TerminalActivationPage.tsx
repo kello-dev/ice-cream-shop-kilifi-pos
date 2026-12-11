@@ -40,15 +40,30 @@ export function TerminalActivationPage() {
       if (deviceName.trim()) payload.deviceName = deviceName.trim();
       if (terminalCode.trim()) payload.terminalCode = terminalCode.trim();
 
-      const res = await apiRequest<{
-        success: boolean;
-        deviceName: string;
-        terminalCode: string;
-        synced: boolean;
-      }>('/hybrid/activate', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
+      const desktopApi = (window as any).kilifiDesktop;
+      let res: { success: boolean; deviceName: string; terminalCode: string; synced: boolean };
+      if (desktopApi?.hybridActivate) {
+        const ipcRes = await desktopApi.hybridActivate(payload);
+        if (!ipcRes?.ok) {
+          const err: any = new Error(
+            ipcRes?.data?.error || 'Unable to register this terminal. Please check the code and try again.'
+          );
+          err.code = ipcRes?.data?.code;
+          err.status = ipcRes?.status || 500;
+          throw err;
+        }
+        res = ipcRes.data;
+      } else {
+        res = await apiRequest<{
+          success: boolean;
+          deviceName: string;
+          terminalCode: string;
+          synced: boolean;
+        }>('/hybrid/activate', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      }
 
       setSuccessInfo({
         deviceName: res.deviceName,

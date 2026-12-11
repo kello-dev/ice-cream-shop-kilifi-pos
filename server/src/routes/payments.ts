@@ -21,25 +21,6 @@ function safeTokenEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function verifyWebhookToken(req: Request): boolean {
-  if (!env.daraja.webhookToken) {
-    if (
-      env.nodeEnv === 'test' ||
-      process.env.DARAJA_ALLOW_UNAUTHENTICATED_WEBHOOKS_FOR_TEST === 'true'
-    ) {
-      return true;
-    }
-    console.error('Security rejection: DARAJA_WEBHOOK_TOKEN is not configured.');
-    return false;
-  }
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
-  const headerToken = typeof req.headers['x-daraja-token'] === 'string' ? req.headers['x-daraja-token'] : '';
-  return (
-    (queryToken.length > 0 && safeTokenEqual(queryToken, env.daraja.webhookToken)) ||
-    (headerToken.length > 0 && safeTokenEqual(headerToken, env.daraja.webhookToken))
-  );
-}
-
 async function settleSaleIfFullyPaid(
   saleId: string,
   actorId: string | null,
@@ -77,152 +58,33 @@ async function settleSaleIfFullyPaid(
   return false;
 }
 
-// 1. Safaricom Daraja STK Push Callback Webhook
-paymentsRouter.post('/webhooks/daraja', async (req, res, next) => {
-  try {
-    if (!verifyWebhookToken(req)) {
-      res.status(401).json({ error: 'Unauthorized callback token' });
-      return;
-    }
-
-    const callback = req.body?.Body?.stkCallback;
-    if (!callback?.CheckoutRequestID || callback.ResultCode === undefined) {
-      res.status(400).json({ error: 'Invalid Daraja STK callback payload' });
-      return;
-    }
-
-    const checkoutId = String(callback.CheckoutRequestID);
-    const resultCode = Number(callback.ResultCode);
-
-    // Manual-only M-Pesa policy: STK callbacks never settle or modify payments/sales
-    await recordAudit({
-      action: 'MPESA_STK_CALLBACK_IGNORED',
-      entityType: 'payment',
-      details: { checkoutId, resultCode, policy: 'MANUAL_ONLY' },
-    });
-
-    res.json({ ResultCode: 0, ResultDesc: 'Ignored: manual-only M-Pesa policy active' });
-  } catch (err) {
-    next(err);
-  }
+// 1. Retired Safaricom Daraja STK Push Callback Webhook
+paymentsRouter.post('/webhooks/daraja', async (_req, res) => {
+  await recordAudit({
+    action: 'MPESA_STK_CALLBACK_IGNORED',
+    entityType: 'payment',
+    details: { policy: 'MANUAL_ONLY', retired: true },
+  }).catch(() => {});
+  res.status(410).json({
+    error: 'Daraja M-Pesa integration is retired. Use manual M-Pesa recording and verification.',
+    code: 'DARAJA_RETIRED',
+  });
 });
 
-// 2. Safaricom Daraja C2B Validation Webhook
-paymentsRouter.post('/webhooks/c2b/validation', async (req, res) => {
-  if (!verifyWebhookToken(req)) {
-    res.status(401).json({ ResultCode: 'C2B00016', ResultDesc: 'Unauthorized' });
-    return;
-  }
-
-  const transId = req.body?.TransID ? String(req.body.TransID).trim() : '';
-  const rawAmt = req.body?.TransAmount !== undefined ? String(req.body.TransAmount).trim() : '';
-  const transAmount = Number(rawAmt);
-
-  if (!transId || !/^\d+(\.\d{1,2})?$/.test(rawAmt) || !Number.isFinite(transAmount) || transAmount <= 0) {
-    res.json({ ResultCode: 'C2B00011', ResultDesc: 'Invalid Amount or Transaction ID' });
-    return;
-  }
-
-  res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+// 2. Retired Safaricom Daraja C2B Validation Webhook
+paymentsRouter.post('/webhooks/c2b/validation', (_req, res) => {
+  res.status(410).json({
+    error: 'Daraja C2B validation is retired. Use manual M-Pesa recording and verification.',
+    code: 'DARAJA_RETIRED',
+  });
 });
 
-// 3. Safaricom Daraja C2B Buy Goods Confirmation Webhook
-paymentsRouter.post('/webhooks/c2b/confirmation', async (req, res, next) => {
-  try {
-    if (!verifyWebhookToken(req)) {
-      res.status(401).json({ error: 'Unauthorized callback token' });
-      return;
-    }
-
-    const body = req.body || {};
-    const transId = body.TransID ? String(body.TransID).trim() : '';
-    const rawAmt = body.TransAmount !== undefined ? String(body.TransAmount).trim() : '';
-    const transAmount = Number(rawAmt);
-
-    if (
-      !transId ||
-      !/^\d+(\.\d{1,2})?$/.test(rawAmt) ||
-      !Number.isFinite(transAmount) ||
-      transAmount <= 0
-    ) {
-      res.status(400).json({ error: 'Invalid C2B confirmation payload' });
-      return;
-    }
-
-    const rawMsisdn = body.MSISDN ? String(body.MSISDN).trim() : '';
-    let normalizedMsisdn: string | null = null;
-    if (rawMsisdn && /^\+?(254|0)(7|1)\d{8}$/.test(rawMsisdn)) {
-      try {
-        normalizedMsisdn = normalizeKenyanPhone(rawMsisdn);
-      } catch {
-        normalizedMsisdn = null;
-      }
-    }
-
-    const billRef = body.BillRefNumber ? String(body.BillRefNumber).trim() : '';
-    const incomingShortcode = body.BusinessShortCode ? String(body.BusinessShortCode).trim() : '';
-    const expectedPaybill = env.daraja.paybillNumber ? env.daraja.paybillNumber.trim() : '';
-    const shortcodeMatches = !expectedPaybill || incomingShortcode === expectedPaybill;
-
-    await getDb().transaction(async (tx) => {
-      // Duplicate callback protection inside transaction
-      const [existingPay, existingUnmatched] = await Promise.all([
-        tx.query('SELECT id FROM payments WHERE mpesa_receipt_number = $1', [transId]),
-        tx.query('SELECT id FROM unmatched_mpesa_payments WHERE trans_id = $1', [transId]),
-      ]);
-      if (existingPay.rows[0] || existingUnmatched.rows[0]) {
-        return;
-      }
-
-      // Manual-only M-Pesa policy: C2B callbacks never auto-match or auto-settle payments/sales.
-      // Queue for explicit authorized human review and allocation.
-      const mismatchNote = !shortcodeMatches
-        ? `BusinessShortCode mismatch: expected "${expectedPaybill}", received "${incomingShortcode || 'missing'}"`
-        : null;
-
-      const unmRes = await tx.query<{ id: string }>(
-        `INSERT INTO unmatched_mpesa_payments (
-          trans_id, trans_amount, msisdn, first_name, middle_name, last_name,
-          bill_ref_number, business_short_code, trans_time, status, notes, raw_payload
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'UNMATCHED', $10, $11::jsonb)
-        ON CONFLICT (trans_id) DO NOTHING
-        RETURNING id`,
-        [
-          transId,
-          transAmount,
-          rawMsisdn || null,
-          body.FirstName ? String(body.FirstName) : null,
-          body.MiddleName ? String(body.MiddleName) : null,
-          body.LastName ? String(body.LastName) : null,
-          billRef || null,
-          incomingShortcode || null,
-          body.TransTime ? String(body.TransTime) : null,
-          mismatchNote,
-          JSON.stringify(body),
-        ]
-      );
-      if (unmRes.rows[0]) {
-        await recordAudit(
-          {
-            action: !shortcodeMatches ? 'MPESA_C2B_SHORTCODE_MISMATCH' : 'MPESA_C2B_QUEUED_UNMATCHED',
-            entityType: 'unmatched_mpesa_payment',
-            entityId: unmRes.rows[0].id,
-            details: {
-              transId,
-              transAmount,
-              billRef,
-              incomingShortcode: incomingShortcode || null,
-            },
-          },
-          tx
-        );
-      }
-    });
-
-    res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-  } catch (err) {
-    next(err);
-  }
+// 3. Retired Safaricom Daraja C2B Buy Goods Confirmation Webhook
+paymentsRouter.post('/webhooks/c2b/confirmation', (_req, res) => {
+  res.status(410).json({
+    error: 'Daraja C2B confirmation is retired. Use manual M-Pesa recording and verification.',
+    code: 'DARAJA_RETIRED',
+  });
 });
 
 // Paystack M-Pesa Charge Webhook (HMAC-SHA512 verified via x-paystack-signature)
@@ -264,16 +126,15 @@ paymentsRouter.post('/webhooks/paystack', async (req, res, next) => {
 
 paymentsRouter.use(requireAuth);
 
-// Public-safe M-Pesa configuration for POS UI (never exposes secrets)
+// Public-safe M-Pesa configuration for POS UI (manual-only; never exposes secrets)
 paymentsRouter.get('/mpesa/config', (_req, res) => {
   res.json({
-    paybillNumber: env.daraja.paybillNumber || null,
+    paybillNumber: env.mpesa.paybillNumber || null,
     stkPushEnabled: false,
     stkProvider: 'none',
     manualOnly: true,
-    sendMoneyPhone: env.daraja.sendMoneyPhone || null,
-    sendMoneyName: env.daraja.sendMoneyName || 'Ice Cream Shop Kilifi',
-    env: env.daraja.env,
+    sendMoneyPhone: env.mpesa.sendMoneyPhone || null,
+    sendMoneyName: env.mpesa.sendMoneyName || 'Ice Cream Shop Kilifi',
   });
 });
 

@@ -53,19 +53,10 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
     seedAdminUsername: source.SEED_ADMIN_USERNAME || 'admin',
     seedAdminPassword: rawAdminPassword || 'KilifiAdmin@2026!',
     seedAdminName: source.SEED_ADMIN_NAME || 'Kilifi Administrator',
-    daraja: {
-      env: source.DARAJA_ENV || 'sandbox',
-      consumerKey: source.DARAJA_CONSUMER_KEY || '',
-      consumerSecret: source.DARAJA_CONSUMER_SECRET || '',
-      shortcode: source.DARAJA_SHORTCODE || '',
-      paybillNumber: source.DARAJA_PAYBILL_NUMBER || source.DARAJA_SHORTCODE || '',
-      passkey: source.DARAJA_PASSKEY || '',
-      callbackUrl: source.DARAJA_CALLBACK_URL || '',
-      c2bConfirmationUrl: source.DARAJA_C2B_CONFIRMATION_URL || '',
-      c2bValidationUrl: source.DARAJA_C2B_VALIDATION_URL || '',
-      webhookToken: source.DARAJA_WEBHOOK_TOKEN || '',
-      sendMoneyPhone: source.MPESA_SEND_MONEY_PHONE || '',
-      sendMoneyName: source.MPESA_SEND_MONEY_NAME || 'Ice Cream Shop Kilifi',
+    mpesa: {
+      paybillNumber: source.MPESA_PAYBILL_NUMBER?.trim() || source.DARAJA_PAYBILL_NUMBER?.trim() || '',
+      sendMoneyPhone: source.MPESA_SEND_MONEY_PHONE?.trim() || '',
+      sendMoneyName: source.MPESA_SEND_MONEY_NAME?.trim() || 'Ice Cream Shop Kilifi',
     },
     paystack: {
       secretKey: source.PAYSTACK_SECRET_KEY?.trim() || '',

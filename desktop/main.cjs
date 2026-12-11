@@ -584,29 +584,6 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
-  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    const reqUrl = String(details.url || '');
-    const isHybridEnrollOrActivate =
-      Boolean(localOrigin) &&
-      (reqUrl === `${localOrigin}/api/hybrid/enroll` || reqUrl === `${localOrigin}/api/hybrid/activate`);
-    if (
-      isHybridEnrollOrActivate &&
-      mainWindow &&
-      details.webContentsId === mainWindow.webContents.id &&
-      details.frame &&
-      details.frame === mainWindow.webContents.mainFrame &&
-      (!details.initiator || details.initiator === localOrigin || details.initiator.startsWith('file://'))
-    ) {
-      callback({
-        requestHeaders: {
-          ...details.requestHeaders,
-          'x-kilifi-desktop-secret': DESKTOP_CAPABILITY_SECRET,
-        },
-      });
-      return;
-    }
-    callback({ requestHeaders: details.requestHeaders });
-  });
   if (isProductionRemoteBlocked()) {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
       const url = String(details.url || '');

@@ -240,7 +240,14 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
       );
 
       for (const u of snapshot.enrolledUsers) {
-        const parsedVerifier = JSON.parse(u.offline_verifier_hash);
+        const existingLocal = await tx.query<{ token_version: number }>(
+          'SELECT COALESCE(token_version, 1) AS token_version FROM users WHERE id = $1',
+          [u.id]
+        );
+        const prevLocalTv = Number(existingLocal.rows[0]?.token_version ?? 0);
+        const incomingTv = Number(u.token_version ?? 1);
+        const centralPasswordChanged = existingLocal.rows[0] !== undefined && incomingTv > prevLocalTv;
+
         await tx.query(
           `INSERT INTO users (
             id, username, full_name, email, email_verified, password_hash, role, is_active,
@@ -252,7 +259,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
             full_name = EXCLUDED.full_name,
             email = EXCLUDED.email,
             email_verified = EXCLUDED.email_verified,
-            password_hash = EXCLUDED.password_hash,
+            password_hash = CASE WHEN $16 THEN '!REAUTH_REQUIRED!' ELSE users.password_hash END,
             role = EXCLUDED.role,
             is_active = EXCLUDED.is_active,
             can_manage_products = EXCLUDED.can_manage_products,
@@ -268,7 +275,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
             u.full_name,
             u.email ?? null,
             Boolean(u.email_verified),
-            parsedVerifier.hash,
+            '!ONLINE_LOGIN_REQUIRED!',
             u.role,
             Boolean(u.is_active),
             Boolean(u.can_manage_products),
@@ -277,19 +284,20 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
             Boolean(u.can_manage_recipes),
             Boolean(u.can_manage_suppliers_purchases),
             Boolean(u.can_manage_shifts),
-            Number(u.token_version ?? 1),
+            incomingTv,
+            centralPasswordChanged,
           ]
         );
 
         await tx.query(
           `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
-           VALUES ($1, $2, $3, $4, NULL)
+           VALUES ($1, $2, '!ONLINE_LOGIN_REQUIRED!', $3, NULL)
            ON CONFLICT (device_id, user_id) DO UPDATE SET
-             offline_verifier_hash = EXCLUDED.offline_verifier_hash,
+             offline_verifier_hash = CASE WHEN $4 THEN '!REAUTH_REQUIRED!' ELSE device_offline_enrollments.offline_verifier_hash END,
              expires_at = EXCLUDED.expires_at,
              revoked_at = NULL,
              updated_at = NOW()`,
-          [cfg.deviceId, u.id, u.offline_verifier_hash, u.expires_at]
+          [cfg.deviceId, u.id, u.expires_at, centralPasswordChanged]
         );
       }
     }

@@ -43,12 +43,7 @@ export function createApp() {
           imgSrc: ["'self'", 'data:', 'blob:'],
           connectSrc: isHybridLocal
             ? ["'self'"]
-            : [
-                "'self'",
-                'https://api.paystack.co',
-                'https://sandbox.safaricom.co.ke',
-                'https://api.safaricom.co.ke',
-              ],
+            : ["'self'", 'https://api.paystack.co'],
           objectSrc: ["'none'"],
           frameAncestors: ["'none'"],
         },

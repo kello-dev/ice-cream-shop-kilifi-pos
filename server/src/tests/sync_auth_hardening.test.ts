@@ -11,7 +11,11 @@ import { createEmbeddedSqlitePool } from '../db/sqliteAdapter.js';
 import { runMigrations } from '../db/migrate.js';
 import { seedDatabase } from '../db/seed.js';
 import { signAuthToken } from '../middleware/auth.js';
-import { applySnapshotToLocalDb, saveHybridDeviceConfig } from '../services/hybridSyncService.js';
+import {
+  applySnapshotToLocalDb,
+  runHybridSync,
+  saveHybridDeviceConfig,
+} from '../services/hybridSyncService.js';
 import { signDiscountAuthToken } from '../utils/discountAuth.js';
 import { signOfflineStaffAuthToken } from '../utils/offlineStaffAuth.js';
 import { hashPassword } from '../utils/password.js';
@@ -96,7 +100,7 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
     expect(enroll2.status).toBe(201);
     otherDeviceId = enroll2.body.deviceId;
     otherDeviceToken = enroll2.body.deviceToken;
-  });
+  }, 60_000);
 
   afterAll(async () => {
     await centralDb?.close().catch(() => {});
@@ -457,5 +461,450 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
     ]);
     await sqPool.close();
     setDb(centralDb);
+  });
+
+  it('T18: snapshot and identities/sync never expose Central password_hash, offline_verifier_hash, staffOfflineAuthToken, or last_purchase_cost', async () => {
+    const snapRes = await request(app)
+      .get('/api/sync/snapshot')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(snapRes.status).toBe(200);
+    expect(Array.isArray(snapRes.body.enrolledUsers)).toBe(true);
+    expect(snapRes.body.enrolledUsers.length).toBeGreaterThan(0);
+    for (const u of snapRes.body.enrolledUsers) {
+      expect(u.password_hash).toBeUndefined();
+      expect(u.offline_verifier_hash).toBeUndefined();
+      expect(u.staffOfflineAuthToken).toBeUndefined();
+    }
+    for (const p of snapRes.body.products || []) {
+      expect(p.last_purchase_cost).toBeUndefined();
+    }
+
+    const idRes = await request(app)
+      .post('/api/sync/identities/sync')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(idRes.status).toBe(200);
+    for (const u of idRes.body.users || []) {
+      expect(u.password_hash).toBeUndefined();
+      expect(u.offline_verifier_hash).toBeUndefined();
+      expect(u.staffOfflineAuthToken).toBeUndefined();
+    }
+  });
+
+  it('T19: REAUTH_REQUIRED preserves original actor and clientTxId until the same staff member renews credential', async () => {
+    const txIdT19 = crypto.randomUUID();
+    const wrongDeviceToken = signOfflineStaffAuthToken({
+      userId: cashierId,
+      deviceId: crypto.randomUUID(),
+      role: 'CASHIER',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const adminOfflineTok = signOfflineStaffAuthToken({
+      userId: adminId,
+      deviceId,
+      role: 'ADMIN',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    // 1. Wrong-device/expired cashier credential -> REAUTH_REQUIRED
+    const r1 = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txIdT19,
+            receiptNumber: 'KLF-T19-001',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: wrongDeviceToken,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(r1.status).toBe(200);
+    expect(r1.body.results[0].status).toBe('REAUTH_REQUIRED');
+
+    // 2. Admin token cannot silently take over Cashier's transaction
+    const rAdminMismatch = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txIdT19,
+            receiptNumber: 'KLF-T19-001',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: adminOfflineTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(rAdminMismatch.status).toBe(200);
+    expect(rAdminMismatch.body.results[0].status).toBe('REAUTH_REQUIRED');
+
+    // 3. Same Cashier renews credential -> original clientTxId & cashierId sync cleanly
+    const freshCashierTok = signOfflineStaffAuthToken({
+      userId: cashierId,
+      deviceId,
+      role: 'CASHIER',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const r2 = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txIdT19,
+            receiptNumber: 'KLF-T19-001',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: freshCashierTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(r2.status).toBe(200);
+    expect(r2.body.results[0].status).toBe('SYNCED');
+    const saleCheck = await centralDb.query<{ cashier_id: string }>(
+      'SELECT cashier_id FROM sales WHERE client_tx_id = $1',
+      [txIdT19]
+    );
+    expect(saleCheck.rows[0]?.cashier_id).toBe(cashierId);
+  });
+
+  it('T20: mixed-actor batches authenticate and authorize every item independently', async () => {
+    const cashierOfflineTok = signOfflineStaffAuthToken({
+      userId: cashierId,
+      deviceId,
+      role: 'CASHIER',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const adminOfflineTok = signOfflineStaffAuthToken({
+      userId: adminId,
+      deviceId,
+      role: 'ADMIN',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const txRes = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: crypto.randomUUID(),
+            receiptNumber: 'KLF-T20-1',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: cashierOfflineTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+          {
+            clientTxId: crypto.randomUUID(),
+            receiptNumber: 'KLF-T20-2',
+            terminalId: 'COUNTER-1',
+            cashierId: adminId,
+            staffOfflineAuthToken: adminOfflineTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+          {
+            clientTxId: crypto.randomUUID(),
+            receiptNumber: 'KLF-T20-3',
+            terminalId: 'COUNTER-1',
+            cashierId: managerId,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            paymentMethod: 'CASH',
+            amountTendered: catalogPrice,
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(txRes.status).toBe(200);
+    expect(txRes.body.results[0].status).toBe('SYNCED');
+    expect(txRes.body.results[1].status).toBe('SYNCED');
+    expect(txRes.body.results[2].status).toBe('REAUTH_REQUIRED');
+
+    const pRes = await request(app)
+      .post('/api/sync/purchases')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        purchases: [
+          {
+            clientPurchaseId: crypto.randomUUID(),
+            productId,
+            packetsPurchased: 2,
+            purchaseDate: new Date().toISOString(),
+            vatTreatment: 'EXEMPT',
+            subtotal: 500,
+            totalCost: 500,
+            actorId: adminId,
+            staffOfflineAuthToken: adminOfflineTok,
+          },
+          {
+            clientPurchaseId: crypto.randomUUID(),
+            productId,
+            packetsPurchased: 1,
+            purchaseDate: new Date().toISOString(),
+            vatTreatment: 'EXEMPT',
+            subtotal: 250,
+            totalCost: 250,
+            actorId: cashierId,
+            staffOfflineAuthToken: cashierOfflineTok,
+          },
+        ],
+      });
+    expect(pRes.status).toBe(200);
+    expect(pRes.body.results[0].status).toBe('SYNCED');
+    expect(pRes.body.results[1].status).toBe('ERROR');
+  });
+
+  it('T21: discount authorization enforces combined discount+priceReduction ceiling, is not consumed on rejection, and is idempotent on retry', async () => {
+    const jti = crypto.randomUUID();
+    const txId = crypto.randomUUID();
+    const maxAllowed = Math.max(50, catalogPrice);
+    await centralDb.query(
+      `INSERT INTO discount_authorizations (
+         jti, target_type, bound_client_tx_id, authorizer_id, cashier_id, max_discount_amount, expires_at
+       ) VALUES ($1, 'SALE', $2, $3, $4, $5, NOW() + INTERVAL '15 minutes')`,
+      [jti, txId, adminId, cashierId, maxAllowed]
+    );
+    const discToken = signDiscountAuthToken({
+      jti,
+      targetType: 'SALE',
+      clientTxId: txId,
+      orderId: null,
+      authorizerId: adminId,
+      cashierId,
+      maxDiscountAmount: maxAllowed,
+    });
+    const cashierOfflineTok = signOfflineStaffAuthToken({
+      userId: cashierId,
+      deviceId,
+      role: 'CASHIER',
+      tokenVersion: 1,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const overLimit = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txId,
+            receiptNumber: 'KLF-T21-OVER',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: cashierOfflineTok,
+            items: [
+              { productId, quantity: 1, unitPrice: 0 },
+              { productId, quantity: 1, unitPrice: catalogPrice },
+            ],
+            discountAmount: 60, // catalogPrice + 60 > maxAllowed
+            discountAuthToken: discToken,
+            paymentMethod: 'CASH',
+            amountTendered: Math.max(0, catalogPrice - 60),
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(overLimit.status).toBe(200);
+    expect(overLimit.body.results[0].status).toBe('NEEDS_DISCOUNT_APPROVAL');
+
+    // JTI must NOT be consumed on failed authorization
+    const jtiCheck1 = await centralDb.query<{ consumed_at: string | null }>(
+      'SELECT consumed_at FROM discount_authorizations WHERE jti = $1',
+      [jti]
+    );
+    expect(jtiCheck1.rows[0]?.consumed_at).toBeNull();
+
+    // Retry within ceiling -> SYNCED & JTI consumed atomically
+    const okRes = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txId,
+            receiptNumber: 'KLF-T21-OK',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: cashierOfflineTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            discountAmount: 50,
+            discountAuthToken: discToken,
+            paymentMethod: 'CASH',
+            amountTendered: Math.max(0, catalogPrice - 50),
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.results[0].status).toBe('SYNCED');
+
+    const jtiCheck2 = await centralDb.query<{ consumed_at: string | null }>(
+      'SELECT consumed_at FROM discount_authorizations WHERE jti = $1',
+      [jti]
+    );
+    expect(jtiCheck2.rows[0]?.consumed_at).toBeTruthy();
+
+    // Replay same clientTxId -> DEDUPLICATED
+    const replay = await request(app)
+      .post('/api/sync/transactions')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken)
+      .send({
+        transactions: [
+          {
+            clientTxId: txId,
+            receiptNumber: 'KLF-T21-OK',
+            terminalId: 'COUNTER-1',
+            cashierId,
+            staffOfflineAuthToken: cashierOfflineTok,
+            items: [{ productId, quantity: 1, unitPrice: catalogPrice }],
+            discountAmount: 50,
+            discountAuthToken: discToken,
+            paymentMethod: 'CASH',
+            amountTendered: Math.max(0, catalogPrice - 50),
+            soldAt: new Date().toISOString(),
+          },
+        ],
+      });
+    expect(replay.status).toBe(200);
+    expect(replay.body.results[0].status).toBe('DEDUPLICATED');
+  });
+
+  it('T23: outbox transitions preserve original clientTxId/payload across SYNCED, DEDUPLICATED, CONFLICT, NEEDS_DISCOUNT_APPROVAL, REAUTH_REQUIRED, and ERROR', async () => {
+    const sqPath = path.join(tmpDir, 't23-outbox.sqlite');
+    const sqPool = await createEmbeddedSqlitePool(sqPath);
+    setDb(sqPool);
+    await runMigrations();
+    await saveHybridDeviceConfig({
+      deviceId,
+      deviceName: 'COUNTER-1',
+      terminalCode: 'COUNTER-1',
+      deviceToken,
+      remoteServerUrl: 'http://127.0.0.1:4999',
+      enrolledAt: new Date().toISOString(),
+      revoked: false,
+    });
+
+    const ids = {
+      synced: crypto.randomUUID(),
+      dedup: crypto.randomUUID(),
+      conflict: crypto.randomUUID(),
+      needsDisc: crypto.randomUUID(),
+      reauth: crypto.randomUUID(),
+      error: crypto.randomUUID(),
+    };
+
+    for (const [label, txId] of Object.entries(ids)) {
+      const payloadJson = JSON.stringify({ clientTxId: txId, receiptNumber: `KLF-${label}`, cashierId });
+      const payloadHash = crypto.createHash('sha256').update(payloadJson).digest('hex');
+      await sqPool.query(
+        `INSERT INTO sync_outbox (id, entity_type, client_tx_id, payload_json, payload_hash, status)
+         VALUES ($1, 'SALE', $2, $3, $4, 'PENDING')`,
+        [crypto.randomUUID(), txId, payloadJson, payloadHash]
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/sync/transactions')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { clientTxId: ids.synced, status: 'SYNCED' },
+              { clientTxId: ids.dedup, status: 'DEDUPLICATED' },
+              { clientTxId: ids.conflict, status: 'CONFLICT', syncNotes: 'Price drift' },
+              { clientTxId: ids.needsDisc, status: 'NEEDS_DISCOUNT_APPROVAL', message: 'Discount needed' },
+              { clientTxId: ids.reauth, status: 'REAUTH_REQUIRED', message: 'Reauth required' },
+              { clientTxId: ids.error, status: 'ERROR', message: 'Temporary error' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/sync/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            serverTime: new Date().toISOString(),
+            users: [],
+            categories: [],
+            products: [],
+            toppings: [],
+            sales: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const origAllowLocal = process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+    process.env.ALLOW_LOCAL_HTTP_CENTRAL = 'true';
+    try {
+      const syncRes = await runHybridSync(mockFetch);
+      expect(syncRes.status).toBe('OK');
+
+      const outRows = await sqPool.query<{
+        client_tx_id: string;
+        status: string;
+        next_retry_at: string | null;
+        payload_json: string;
+      }>('SELECT client_tx_id, status, next_retry_at, payload_json FROM sync_outbox');
+      const byId = new Map(outRows.rows.map((r) => [r.client_tx_id, r]));
+
+      expect(byId.get(ids.synced)?.status).toBe('SYNCED');
+      expect(byId.get(ids.dedup)?.status).toBe('SYNCED');
+      expect(byId.get(ids.conflict)?.status).toBe('CONFLICT');
+      expect(byId.get(ids.needsDisc)?.status).toBe('FAILED');
+      expect(byId.get(ids.needsDisc)?.next_retry_at).toBeTruthy();
+      expect(byId.get(ids.reauth)?.status).toBe('FAILED');
+      expect(byId.get(ids.reauth)?.next_retry_at).toBeTruthy();
+      expect(byId.get(ids.error)?.status).toBe('FAILED');
+      expect(byId.get(ids.error)?.next_retry_at).toBeTruthy();
+      for (const row of outRows.rows) {
+        const parsedPayload =
+          typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json;
+        expect(parsedPayload.cashierId).toBe(cashierId);
+      }
+    } finally {
+      if (origAllowLocal === undefined) delete process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+      else process.env.ALLOW_LOCAL_HTTP_CENTRAL = origAllowLocal;
+      await sqPool.close();
+      setDb(centralDb);
+    }
   });
 });
