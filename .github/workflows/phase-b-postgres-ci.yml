@@ -1,0 +1,107 @@
+name: Phase B PostgreSQL 16 CI Verification
+
+on:
+  push:
+    branches:
+      - phase-b-postgres-ci
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-16-hybrid-acceptance:
+    name: PostgreSQL 16 Hybrid & Migration Acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pos_ci_user
+          POSTGRES_PASSWORD: pos_ci_test_password
+          POSTGRES_DB: kilifi_pos_ci_hybrid
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U pos_ci_user -d kilifi_pos_ci_hybrid"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Verify PostgreSQL 16 health and server version
+        working-directory: server
+        env:
+          TEST_PG_URL: postgresql://pos_ci_user:pos_ci_test_password@127.0.0.1:5432/kilifi_pos_ci_hybrid
+        run: |
+          pg_isready -h 127.0.0.1 -p 5432 -U pos_ci_user -d kilifi_pos_ci_hybrid
+          node --input-type=module -e "
+            import { Pool } from 'pg';
+            const pool = new Pool({ connectionString: process.env.TEST_PG_URL });
+            const res = await pool.query('SELECT version() AS version');
+            console.log('PostgreSQL version:', res.rows[0].version);
+            await pool.end();
+          "
+
+      - name: Run real_postgres_hybrid.test.ts (fail if skipped or failed)
+        working-directory: server
+        env:
+          NODE_ENV: test
+          TEST_PG_URL: postgresql://pos_ci_user:pos_ci_test_password@127.0.0.1:5432/kilifi_pos_ci_hybrid
+          JWT_SECRET: ci-ephemeral-jwt-secret-key-minimum-32-chars-phase-b
+        run: |
+          npx vitest run --reporter=verbose --reporter=json --outputFile=/tmp/pg16-hybrid-results.json src/tests/real_postgres_hybrid.test.ts
+          node -e "
+            const fs = require('node:fs');
+            const report = JSON.parse(fs.readFileSync('/tmp/pg16-hybrid-results.json', 'utf8'));
+            console.log('real_postgres_hybrid summary:', {
+              total: report.numTotalTests,
+              passed: report.numPassedTests,
+              failed: report.numFailedTests,
+              skipped: report.numPendingTests
+            });
+            if (report.numFailedTests > 0 || report.numPendingTests > 0 || report.numPassedTests < 1) {
+              console.error('ERROR: real_postgres_hybrid.test.ts must execute and pass without skips.');
+              process.exit(1);
+            }
+          "
+
+      - name: Create isolated database for PostgreSQL concurrency suite
+        working-directory: server
+        env:
+          PG_ADMIN_URL: postgresql://pos_ci_user:pos_ci_test_password@127.0.0.1:5432/kilifi_pos_ci_hybrid
+        run: |
+          node --input-type=module -e "
+            import { Pool } from 'pg';
+            const pool = new Pool({ connectionString: process.env.PG_ADMIN_URL });
+            await pool.query('CREATE DATABASE kilifi_pos_ci_concurrency');
+            await pool.end();
+          "
+
+      - name: Run PostgreSQL concurrency & migration regression suite
+        working-directory: server
+        env:
+          NODE_ENV: test
+          POSTGRES_CONCURRENCY_ALLOWED: 'true'
+          DATABASE_URL: postgresql://pos_ci_user:pos_ci_test_password@127.0.0.1:5432/kilifi_pos_ci_concurrency
+          PG_POOL_MAX: '20'
+          JWT_SECRET: ci-ephemeral-jwt-secret-key-minimum-32-chars-phase-b
+        run: npm run test:postgres-concurrency
