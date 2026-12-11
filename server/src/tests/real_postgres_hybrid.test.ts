@@ -237,6 +237,11 @@ describe.skipIf(!PG_URL)('Real PostgreSQL Central + Two Separate PGlite Computer
         password: env.seedAdminPassword,
       });
       expect(enrollA.status).toBe(201);
+      const mgrOnlineA = await request(compAApp).post('/api/auth/login').send({
+        username: 'pg_mgr',
+        password: 'Password123!',
+      });
+      expect(mgrOnlineA.status).toBe(200);
 
       setDb(compBDb);
       const enrollB = await request(compBApp).post('/api/hybrid/enroll').send({
@@ -248,6 +253,11 @@ describe.skipIf(!PG_URL)('Real PostgreSQL Central + Two Separate PGlite Computer
       });
       expect(enrollB.status).toBe(201);
       devBId = enrollB.body.deviceId;
+      const mgrOnlineB = await request(compBApp).post('/api/auth/login').send({
+        username: 'pg_mgr',
+        password: 'Password123!',
+      });
+      expect(mgrOnlineB.status).toBe(200);
     } finally {
       globalThis.fetch = origFetch;
     }
