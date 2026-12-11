@@ -1463,7 +1463,7 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
           tx.query('SELECT id, name, description, has_toppings_option, requires_flavour, sort_order FROM categories ORDER BY sort_order, name'),
           tx.query('SELECT id, name, stock_units, is_active FROM flavours ORDER BY name'),
           tx.query(
-            `SELECT id, category_id, flavour_id, name, base_price, toppings_price,
+            `SELECT id, category_id, flavour_id, name, description, image_url, base_price, toppings_price,
                     stock_units, low_stock_threshold, is_active, purchase_unit,
                     consumption_unit, scoops_per_packet, last_purchase_cost
              FROM products ORDER BY name`

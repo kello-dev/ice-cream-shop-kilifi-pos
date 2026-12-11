@@ -170,13 +170,15 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
     for (const p of snapshot.products || []) {
       await tx.query(
         `INSERT INTO products (
-          id, category_id, flavour_id, name, base_price, toppings_price,
+          id, category_id, flavour_id, name, description, image_url, base_price, toppings_price,
           stock_units, low_stock_threshold, is_active, purchase_unit, consumption_unit, scoops_per_packet, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
         ON CONFLICT (id) DO UPDATE SET
           category_id = EXCLUDED.category_id,
           flavour_id = EXCLUDED.flavour_id,
           name = EXCLUDED.name,
+          description = EXCLUDED.description,
+          image_url = EXCLUDED.image_url,
           base_price = EXCLUDED.base_price,
           toppings_price = EXCLUDED.toppings_price,
           stock_units = ${hasPendingOutbox ? 'products.stock_units' : 'EXCLUDED.stock_units'},
@@ -191,6 +193,8 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
           p.category_id,
           p.flavour_id ?? null,
           p.name,
+          p.description ?? null,
+          p.image_url ?? null,
           Number(p.base_price),
           p.toppings_price !== null && p.toppings_price !== undefined ? Number(p.toppings_price) : null,
           Number(p.stock_units ?? 0),

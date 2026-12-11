@@ -907,4 +907,76 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
       setDb(centralDb);
     }
   });
+  it('IMG-SYNC-01: snapshot includes image_url and description and applySnapshotToLocalDb persists static and data:image URLs in SQLite without clobbering pending outbox stock', async () => {
+    const customImg =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    await centralDb.query(
+      `UPDATE products SET image_url = $1, description = $2 WHERE id = $3`,
+      [customImg, 'Rich creamy scoop', productId]
+    );
+
+    const snapRes = await request(app)
+      .get('/api/sync/snapshot')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(snapRes.status).toBe(200);
+    const snapProd = snapRes.body.products.find((p: any) => p.id === productId);
+    expect(snapProd?.image_url).toBe(customImg);
+    expect(snapProd?.description).toBe('Rich creamy scoop');
+
+    const staticProd = snapRes.body.products.find(
+      (p: any) => p.id !== productId && typeof p.image_url === 'string' && p.image_url.startsWith('/images/products/')
+    );
+    expect(staticProd).toBeTruthy();
+
+    const sqPath = path.join(tmpDir, 'img-sync.sqlite');
+    const sqPool = await createEmbeddedSqlitePool(sqPath);
+    setDb(sqPool);
+    await runMigrations();
+    try {
+      await applySnapshotToLocalDb(snapRes.body);
+      const localRows = await sqPool.query<{ id: string; image_url: string | null; description: string | null; stock_units: number }>(
+        'SELECT id, image_url, description, stock_units FROM products WHERE id IN ($1, $2)',
+        [productId, staticProd.id]
+      );
+      const localCustom = localRows.rows.find((r) => r.id === productId);
+      const localStatic = localRows.rows.find((r) => r.id === staticProd.id);
+      expect(localCustom?.image_url).toBe(customImg);
+      expect(localCustom?.description).toBe('Rich creamy scoop');
+      expect(localStatic?.image_url).toBe(staticProd.image_url);
+
+      // Pending outbox protects local stock_units while still preserving/updating image_url
+      await sqPool.query('UPDATE products SET stock_units = 7 WHERE id = $1', [productId]);
+      const pendingTxId = crypto.randomUUID();
+      await sqPool.query(
+        `INSERT INTO sync_outbox (id, entity_type, client_tx_id, payload_json, payload_hash, status)
+         VALUES ($1, 'SALE', $2, '{}', 'hash', 'PENDING')`,
+        [crypto.randomUUID(), pendingTxId]
+      );
+
+      await applySnapshotToLocalDb(snapRes.body);
+      const afterPending = await sqPool.query<{ image_url: string | null; stock_units: number }>(
+        'SELECT image_url, stock_units FROM products WHERE id = $1',
+        [productId]
+      );
+      expect(afterPending.rows[0]?.image_url).toBe(customImg);
+      expect(Number(afterPending.rows[0]?.stock_units)).toBe(7);
+
+      // Null image_url/description handled safely without error
+      const nullSnap = {
+        ...snapRes.body,
+        products: [{ ...snapProd, image_url: null, description: null }],
+      };
+      await applySnapshotToLocalDb(nullSnap);
+      const afterNull = await sqPool.query<{ image_url: string | null; description: string | null }>(
+        'SELECT image_url, description FROM products WHERE id = $1',
+        [productId]
+      );
+      expect(afterNull.rows[0]?.image_url).toBeNull();
+      expect(afterNull.rows[0]?.description).toBeNull();
+    } finally {
+      await sqPool.close();
+      setDb(centralDb);
+    }
+  });
 });
