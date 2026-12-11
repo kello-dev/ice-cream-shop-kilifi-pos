@@ -126,7 +126,7 @@ describe.skipIf(!PG_URL)('Real PostgreSQL Central + Two Separate PGlite Computer
       `CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`
     );
 
-    for (const file of files.filter((f) => !f.startsWith('021_'))) {
+    for (const file of files.filter((f) => f < '021_')) {
       const done = await centralDb.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
       if (done.rows.length === 0) {
         const sql = fs.readFileSync(path.join(migDir, file), 'utf8');
@@ -147,6 +147,16 @@ describe.skipIf(!PG_URL)('Real PostgreSQL Central + Two Separate PGlite Computer
       'INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING',
       ['021_hybrid_devices_and_discrepancies.sql']
     );
+
+    // Ensure 022+ migrations run only after 021 (pos_devices) exists
+    for (const file of files.filter((f) => f >= '022_')) {
+      const done = await centralDb.query('SELECT 1 FROM schema_migrations WHERE filename = $1', [file]);
+      if (done.rows.length === 0) {
+        const sql = fs.readFileSync(path.join(migDir, file), 'utf8');
+        await centralDb.exec(sql);
+        await centralDb.query('INSERT INTO schema_migrations (filename) VALUES ($1)', [file]);
+      }
+    }
 
     centralApp = createApp();
     const adminLogin = await request(centralApp)
