@@ -37,7 +37,13 @@ export function clearClientSessionStorage(clearIdbCaches?: () => Promise<void> |
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith('kilifi_cart_') || k.startsWith('kilifi_recent_receipts_'))) {
+      if (
+        k &&
+        (k.startsWith('kilifi_cart_') ||
+          k.startsWith('kilifi_active_cart_') ||
+          k.startsWith('kilifi_recent_receipts_') ||
+          k.startsWith('kilifi_prepared_whatsapp_receipts'))
+      ) {
         keysToRemove.push(k);
       }
     }

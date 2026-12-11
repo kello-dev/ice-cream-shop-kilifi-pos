@@ -187,8 +187,18 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
     const passwordChanged = Boolean(data.password);
     const nextIsActive = data.is_active ?? Boolean(existing.is_active);
 
-    const canManageProducts = nextRole === 'ADMIN' ? true : (data.can_manage_products ?? existing.can_manage_products);
-    const canManageInventory = nextRole === 'ADMIN' ? true : (data.can_manage_inventory ?? existing.can_manage_inventory);
+    const canManageProducts =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_manage_products ?? existing.can_manage_products);
+    const canManageInventory =
+      nextRole === 'ADMIN'
+        ? true
+        : nextRole === 'CASHIER'
+        ? false
+        : (data.can_manage_inventory ?? existing.can_manage_inventory);
     const canAuthorizeDiscounts =
       nextRole === 'ADMIN'
         ? true
@@ -219,11 +229,23 @@ usersRouter.patch('/:id', requireRole('ADMIN'), async (req, res, next) => {
     const nextEmailVerified = emailChanged ? false : Boolean(existing.email_verified);
     const nextEmailVerifiedAt = emailChanged ? null : (existing.email_verified_at ?? null);
 
+    if (nextRole === 'ADMIN' && existing.role !== 'ADMIN' && (!nextEmail || !nextEmailVerified)) {
+      res.status(400).json({
+        error: 'A verified email address is required before promoting an account to ADMIN.',
+      });
+      return;
+    }
+
     const shouldBumpTokenVersion =
       passwordChanged ||
       emailChanged ||
       nextRole !== existing.role ||
+      Boolean(canManageProducts) !== Boolean(existing.can_manage_products) ||
+      Boolean(canManageInventory) !== Boolean(existing.can_manage_inventory) ||
       Boolean(canAuthorizeDiscounts) !== Boolean(existing.can_authorize_discounts) ||
+      Boolean(canManageRecipes) !== Boolean(existing.can_manage_recipes) ||
+      Boolean(canManageSuppliers) !== Boolean(existing.can_manage_suppliers_purchases) ||
+      Boolean(canManageShifts) !== Boolean(existing.can_manage_shifts) ||
       nextIsActive !== Boolean(existing.is_active);
 
     const updatedRes = await getDb().query(

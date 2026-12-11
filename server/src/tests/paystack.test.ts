@@ -53,7 +53,10 @@ describe('Paystack Kenya M-Pesa STK Push Integration', () => {
       .set('Authorization', `Bearer ${adminToken}`);
     const singleScoop =
       catRes.body.products.find((p: any) => p.requires_flavour) || catRes.body.products[0];
-    const vanilla = catRes.body.flavours[0];
+    const vanilla =
+      (singleScoop.flavour_id
+        ? catRes.body.flavours.find((f: any) => f.id === singleScoop.flavour_id)
+        : null) || catRes.body.flavours[0];
     const initialStock = vanilla.stock_units;
 
     // 1. PAYBILL_STK sale is rejected at API validation

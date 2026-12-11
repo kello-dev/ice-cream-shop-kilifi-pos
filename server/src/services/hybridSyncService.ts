@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 import { getDb } from '../db/pool.js';
-import { signAuthToken } from '../middleware/auth.js';
 import { recordAudit } from '../utils/audit.js';
 import {
   assertAcceptanceNetworkAllowed,
   createAcceptanceGuardedFetch,
 } from '../security/acceptanceNetworkPolicy.js';
+import { createSsrfGuardedFetch } from '../security/remoteUrlPolicy.js';
 
 export interface HybridDeviceConfig {
   deviceId: string;
@@ -60,6 +60,46 @@ export async function enqueueSyncOutbox(
   );
 }
 
+export async function saveStaffOfflineAuthToken(userId: string, token: string): Promise<void> {
+  if (!userId || !token) return;
+  const db = getDb();
+  const res = await db.query<{ value: Record<string, string> | string }>(
+    `SELECT value FROM sync_state WHERE key = 'staff_offline_tokens_v1'`
+  );
+  let map: Record<string, string> = {};
+  const raw = res.rows[0]?.value;
+  if (raw) {
+    try {
+      map = typeof raw === 'string' ? JSON.parse(raw) : { ...raw };
+    } catch {
+      map = {};
+    }
+  }
+  map[userId] = token;
+  await db.query(
+    `INSERT INTO sync_state (key, value, updated_at)
+     VALUES ('staff_offline_tokens_v1', $1::jsonb, NOW())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+    [JSON.stringify(map)]
+  );
+}
+
+export async function getStaffOfflineAuthToken(userId: string): Promise<string | null> {
+  if (!userId) return null;
+  const db = getDb();
+  const res = await db.query<{ value: Record<string, string> | string }>(
+    `SELECT value FROM sync_state WHERE key = 'staff_offline_tokens_v1'`
+  );
+  const raw = res.rows[0]?.value;
+  if (!raw) return null;
+  try {
+    const map = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return typeof map?.[userId] === 'string' ? map[userId] : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function recoverInterruptedOutbox(): Promise<number> {
   const res = await getDb().query(
     `UPDATE sync_outbox
@@ -73,6 +113,11 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
   const db = getDb();
   const cfg = await getHybridDeviceConfig();
   await db.transaction(async (tx) => {
+    const outboxDirtyRes = await tx.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM sync_outbox WHERE status IN ('PENDING', 'FAILED', 'SYNCING')`
+    );
+    const hasPendingOutbox = Number(outboxDirtyRes.rows[0]?.count ?? 0) > 0;
+
     for (const c of snapshot.categories || []) {
       const existingByName = await tx.query<{ id: string }>(
         'SELECT id FROM categories WHERE name = $1 AND id <> $2',
@@ -115,7 +160,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
          VALUES ($1, $2, $3, $4, NOW())
          ON CONFLICT (id) DO UPDATE SET
            name = EXCLUDED.name,
-           stock_units = EXCLUDED.stock_units,
+           stock_units = ${hasPendingOutbox ? 'flavours.stock_units' : 'EXCLUDED.stock_units'},
            is_active = EXCLUDED.is_active,
            updated_at = NOW()`,
         [f.id, f.name, Number(f.stock_units ?? 0), f.is_active !== false]
@@ -134,7 +179,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
           name = EXCLUDED.name,
           base_price = EXCLUDED.base_price,
           toppings_price = EXCLUDED.toppings_price,
-          stock_units = EXCLUDED.stock_units,
+          stock_units = ${hasPendingOutbox ? 'products.stock_units' : 'EXCLUDED.stock_units'},
           low_stock_threshold = EXCLUDED.low_stock_threshold,
           is_active = EXCLUDED.is_active,
           purchase_unit = EXCLUDED.purchase_unit,
@@ -216,7 +261,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
             can_manage_recipes = EXCLUDED.can_manage_recipes,
             can_manage_suppliers_purchases = EXCLUDED.can_manage_suppliers_purchases,
             can_manage_shifts = EXCLUDED.can_manage_shifts,
-            token_version = EXCLUDED.token_version`,
+            token_version = GREATEST(COALESCE(users.token_version, 1), EXCLUDED.token_version)`,
           [
             u.id,
             u.username,
@@ -292,7 +337,7 @@ export async function runHybridSync(
       error: policyErr?.message || 'Blocked by acceptance network policy',
     };
   }
-  const safeFetch = createAcceptanceGuardedFetch(fetchFn);
+  const safeFetch = createAcceptanceGuardedFetch(createSsrfGuardedFetch(fetchFn));
 
   await recoverInterruptedOutbox();
   const db = getDb();
@@ -311,42 +356,13 @@ export async function runHybridSync(
      LIMIT 100`
   );
 
-  let authToken = bearerToken;
-  if (!authToken) {
-    const adminUser = await db.query<{
-      id: string;
-      username: string;
-      full_name: string;
-      role: 'ADMIN' | 'MANAGER' | 'CASHIER';
-      token_version: number;
-      can_manage_products: boolean;
-      can_manage_inventory: boolean;
-      can_authorize_discounts: boolean;
-      can_manage_recipes: boolean;
-      can_manage_suppliers_purchases: boolean;
-      can_manage_shifts: boolean;
-    }>(
-      `SELECT id, username, full_name, role, COALESCE(token_version, 1) AS token_version,
-              can_manage_products, can_manage_inventory, can_authorize_discounts,
-              can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
-       FROM users WHERE is_active = TRUE ORDER BY CASE WHEN role = 'ADMIN' THEN 0 ELSE 1 END LIMIT 1`
-    );
-    if (adminUser.rows[0]) {
-      authToken = signAuthToken({
-        id: adminUser.rows[0].id,
-        role: adminUser.rows[0].role,
-        token_version: adminUser.rows[0].token_version,
-      });
-    }
-  }
-
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'x-device-id': cfg.deviceId,
     'x-device-token': cfg.deviceToken,
   };
-  if (authToken) {
-    headers.Authorization = `Bearer ${authToken}`;
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
   }
 
   let pushedCount = 0;
@@ -390,10 +406,21 @@ export async function runHybridSync(
       );
 
       try {
+        const enrichedPayloads = await Promise.all(
+          batchRows.map(async (r) => {
+            const p = r.payload_json && typeof r.payload_json === 'object' ? { ...r.payload_json } : {};
+            const actorId = p.cashierId || p.actorId;
+            if (!p.staffOfflineAuthToken && !p.creatorAuthToken && typeof actorId === 'string' && actorId) {
+              const cachedToken = await getStaffOfflineAuthToken(actorId);
+              if (cachedToken) p.staffOfflineAuthToken = cachedToken;
+            }
+            return p;
+          })
+        );
         const syncRes = await safeFetch(`${baseUrl}${bc.endpoint}`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ [bc.bodyKey]: batchRows.map((r) => r.payload_json) }),
+          body: JSON.stringify({ [bc.bodyKey]: enrichedPayloads }),
         });
 
         if (syncRes.status === 403) {

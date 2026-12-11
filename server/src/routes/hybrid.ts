@@ -11,8 +11,10 @@ import {
   isHybridLocalEnabled,
   runHybridSync,
   saveHybridDeviceConfig,
+  saveStaffOfflineAuthToken,
 } from '../services/hybridSyncService.js';
 import { recordAudit } from '../utils/audit.js';
+import { hashActivationCode, normalizeActivationCode } from '../utils/activationCodes.js';
 import { verifyPassword } from '../utils/password.js';
 import {
   assertAcceptanceNetworkAllowed,
@@ -20,8 +22,41 @@ import {
   isAcceptanceNetworkRestricted,
   validateLoopbackOnlyUrl,
 } from '../security/acceptanceNetworkPolicy.js';
+import { createSsrfGuardedFetch, validateRemoteCentralUrl } from '../security/remoteUrlPolicy.js';
 
 export const hybridRouter = Router();
+
+function checkDesktopCapability(
+  req: { headers: Record<string, any> },
+  res: { status: (code: number) => { json: (body: any) => void } }
+): boolean {
+  const configuredSecret = process.env.KILIFI_DESKTOP_SECRET?.trim() || '';
+  if (!configuredSecret) {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_UNAUTHENTICATED_LOCAL_ENROLL !== 'true') {
+      res.status(503).json({
+        error: 'Desktop enrollment capability is not configured.',
+        code: 'DESKTOP_CAPABILITY_UNCONFIGURED',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  const provided =
+    typeof req.headers['x-kilifi-desktop-secret'] === 'string'
+      ? req.headers['x-kilifi-desktop-secret'].trim()
+      : '';
+  const bufA = Buffer.from(provided, 'utf8');
+  const bufB = Buffer.from(configuredSecret, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    res.status(403).json({
+      error: 'Enrollment is only permitted from the authorized desktop application.',
+      code: 'DESKTOP_CAPABILITY_REQUIRED',
+    });
+    return false;
+  }
+  return true;
+}
 
 const hybridAuthLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
@@ -84,14 +119,31 @@ const enrollSchema = z.object({
   remoteServerUrl: z.string().url(),
   deviceName: z.string().trim().min(2).max(120),
   terminalCode: z.string().trim().min(2).max(64),
-  username: z.string().trim().min(1),
-  password: z.string().min(1),
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(1).max(256),
 });
 
 hybridRouter.post('/enroll', async (req, res, next) => {
   try {
     if (!isHybridLocalEnabled()) {
       res.status(403).json({ error: 'Local device enrollment is only available in Hybrid Desktop mode.' });
+      return;
+    }
+    if (!checkDesktopCapability(req, res)) return;
+
+    const existingCfg = await getHybridDeviceConfig();
+    if (existingCfg?.revoked) {
+      res.status(403).json({
+        error: 'This terminal has been revoked by an administrator. Please contact your shop administrator.',
+        code: 'DEVICE_REVOKED',
+      });
+      return;
+    }
+    if (existingCfg && existingCfg.deviceId && existingCfg.deviceToken) {
+      res.status(409).json({
+        error: 'This terminal is already enrolled.',
+        code: 'ALREADY_ENROLLED',
+      });
       return;
     }
 
@@ -104,13 +156,13 @@ hybridRouter.post('/enroll', async (req, res, next) => {
     const { remoteServerUrl, deviceName, terminalCode, username, password } = parsed.data;
     let baseUrl: string;
     try {
-      baseUrl = await assertAcceptanceNetworkAllowed(remoteServerUrl);
+      baseUrl = validateRemoteCentralUrl(await assertAcceptanceNetworkAllowed(remoteServerUrl));
     } catch (policyErr: any) {
-      res.status(403).json({ error: policyErr?.message || 'Blocked by acceptance network policy.' });
+      res.status(403).json({ error: policyErr?.message || 'Blocked by network security policy.' });
       return;
     }
 
-    const guardedFetch = createAcceptanceGuardedFetch(fetch);
+    const guardedFetch = createAcceptanceGuardedFetch(createSsrfGuardedFetch(fetch));
 
     // 1. Authenticate Admin against central server
     const loginRes = await guardedFetch(`${baseUrl}/api/auth/login`, {
@@ -125,7 +177,6 @@ hybridRouter.post('/enroll', async (req, res, next) => {
     }
 
     // 2. Enroll this device on central server
-    const existingCfg = await getHybridDeviceConfig();
     const deviceId = existingCfg?.deviceId || process.env.DEVICE_ID?.trim() || crypto.randomUUID();
     const enrollRes = await guardedFetch(`${baseUrl}/api/sync/devices/enroll`, {
       method: 'POST',
@@ -154,6 +205,9 @@ hybridRouter.post('/enroll', async (req, res, next) => {
       revoked: false,
     };
     await saveHybridDeviceConfig(newCfg);
+    if (typeof enrollData.staffOfflineAuthToken === 'string' && typeof enrollData.enrolledByUserId === 'string') {
+      await saveStaffOfflineAuthToken(enrollData.enrolledByUserId, enrollData.staffOfflineAuthToken);
+    }
 
     // 4. Pull initial snapshot (catalog, settings, enrolled users)
     const snapRes = await guardedFetch(`${baseUrl}/api/sync/snapshot`, {
@@ -182,9 +236,213 @@ hybridRouter.post('/enroll', async (req, res, next) => {
   }
 });
 
+const activateSchema = z.object({
+  activationCode: z.string().trim().min(8).max(64),
+  deviceName: z.string().trim().min(2).max(120).optional(),
+  terminalCode: z.string().trim().min(2).max(64).optional(),
+  remoteServerUrl: z.string().url().optional(),
+});
+
+hybridRouter.post('/activate', hybridAuthLimiter, async (req, res, next) => {
+  try {
+    if (!isHybridLocalEnabled()) {
+      res.status(403).json({ error: 'Terminal activation is only available in Hybrid Desktop mode.' });
+      return;
+    }
+    if (!checkDesktopCapability(req, res)) return;
+
+    const existingCfg = await getHybridDeviceConfig();
+    if (existingCfg?.revoked) {
+      res.status(403).json({
+        error: 'This terminal has been revoked by an administrator. Please contact your shop administrator.',
+        code: 'DEVICE_REVOKED',
+      });
+      return;
+    }
+    if (existingCfg && existingCfg.deviceId && existingCfg.deviceToken) {
+      res.status(409).json({
+        error: 'This terminal is already registered. Please sign in with your staff account.',
+        code: 'ALREADY_ENROLLED',
+      });
+      return;
+    }
+
+    const parsed = activateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please check your activation details.' });
+      return;
+    }
+
+    const normalized = normalizeActivationCode(parsed.data.activationCode);
+    if (!normalized) {
+      res.status(400).json({
+        error: 'Please enter the full 16-character activation code provided by your administrator.',
+        code: 'INVALID_ACTIVATION_CODE',
+      });
+      return;
+    }
+    const codeHash = hashActivationCode(normalized);
+
+    const rawRemoteUrl = (parsed.data.remoteServerUrl || env.remoteServerUrl || '').trim();
+    if (!rawRemoteUrl) {
+      res.status(400).json({ error: 'Central POS server URL is not configured.' });
+      return;
+    }
+
+    let baseUrl: string;
+    try {
+      baseUrl = validateRemoteCentralUrl(await assertAcceptanceNetworkAllowed(rawRemoteUrl));
+    } catch (policyErr: any) {
+      res.status(403).json({ error: policyErr?.message || 'Blocked by network security policy.' });
+      return;
+    }
+
+    const deviceId =
+      existingCfg?.deviceId || process.env.DEVICE_ID?.trim() || env.deviceId || crypto.randomUUID();
+    const db = getDb();
+
+    const pendingRes = await db.query<{ value: any }>(
+      `SELECT value FROM sync_state WHERE key = 'pending_activation_request'`
+    );
+    const pendingRaw = pendingRes.rows[0]?.value;
+    const pending =
+      typeof pendingRaw === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(pendingRaw);
+            } catch {
+              return null;
+            }
+          })()
+        : pendingRaw;
+
+    const activationRequestId =
+      pending &&
+      pending.codeHash === codeHash &&
+      pending.deviceId === deviceId &&
+      typeof pending.requestId === 'string' &&
+      pending.requestId.length >= 16
+        ? pending.requestId
+        : crypto.randomBytes(24).toString('hex');
+
+    await db.query(
+      `INSERT INTO sync_state (key, value, updated_at)
+       VALUES ('pending_activation_request', $1::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [
+        JSON.stringify({
+          codeHash,
+          deviceId,
+          requestId: activationRequestId,
+          deviceName: parsed.data.deviceName?.trim() || null,
+          terminalCode: parsed.data.terminalCode?.trim() || null,
+        }),
+      ]
+    );
+
+    const guardedFetch = createAcceptanceGuardedFetch(createSsrfGuardedFetch(fetch));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let activateRes: Response | null = null;
+    try {
+      activateRes = await guardedFetch(`${baseUrl}/api/sync/devices/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activationCode: normalized,
+          deviceId,
+          activationRequestId,
+          deviceName: parsed.data.deviceName?.trim() || undefined,
+          terminalCode: parsed.data.terminalCode?.trim() || undefined,
+        }),
+        signal: controller.signal,
+      });
+    } catch {
+      activateRes = null;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!activateRes) {
+      res.status(503).json({
+        error: 'Cannot reach the Central POS server right now. Check your internet connection and click Retry.',
+        code: 'CENTRAL_UNREACHABLE',
+      });
+      return;
+    }
+
+    const activateData = (await activateRes.json().catch(() => ({}))) as any;
+    if (activateRes.status >= 500) {
+      res.status(503).json({
+        error: activateData?.error || 'The Central POS server is temporarily unavailable. Please retry.',
+        code: activateData?.code || 'CENTRAL_SERVER_ERROR',
+      });
+      return;
+    }
+
+    if (!activateRes.ok || !activateData?.deviceToken || !activateData?.deviceId) {
+      const terminalCodes = new Set([
+        'ACTIVATION_CODE_REVOKED',
+        'ACTIVATION_CODE_EXPIRED',
+        'ACTIVATION_CODE_USED',
+        'DEVICE_REVOKED',
+      ]);
+      if (terminalCodes.has(String(activateData?.code || ''))) {
+        await db.query(`DELETE FROM sync_state WHERE key = 'pending_activation_request'`).catch(() => {});
+      }
+      res.status(activateRes.status || 400).json({
+        error: activateData?.error || 'Terminal activation failed. Please check the code and try again.',
+        code: activateData?.code || 'ACTIVATION_FAILED',
+      });
+      return;
+    }
+
+    const newCfg = {
+      deviceId: String(activateData.deviceId),
+      deviceName: String(activateData.deviceName || parsed.data.deviceName || 'Kilifi POS Desktop'),
+      terminalCode: String(activateData.terminalCode || parsed.data.terminalCode || 'COUNTER'),
+      deviceToken: String(activateData.deviceToken),
+      remoteServerUrl: baseUrl,
+      enrolledAt: new Date().toISOString(),
+      lastSyncedAt: null as string | null,
+      lastError: null as string | null,
+      revoked: false,
+    };
+    await saveHybridDeviceConfig(newCfg);
+
+    const snapRes = await guardedFetch(`${baseUrl}/api/sync/snapshot`, {
+      method: 'GET',
+      headers: {
+        'x-device-id': newCfg.deviceId,
+        'x-device-token': newCfg.deviceToken,
+      },
+    }).catch(() => null);
+
+    let synced = false;
+    if (snapRes && snapRes.ok) {
+      const snapshot = await snapRes.json();
+      await applySnapshotToLocalDb(snapshot);
+      await saveHybridDeviceConfig({ ...newCfg, lastSyncedAt: new Date().toISOString() });
+      synced = true;
+    }
+
+    await db.query(`DELETE FROM sync_state WHERE key = 'pending_activation_request'`).catch(() => {});
+
+    res.status(activateData.recovered ? 200 : 201).json({
+      success: true,
+      deviceName: newCfg.deviceName,
+      terminalCode: newCfg.terminalCode,
+      synced,
+      recovered: Boolean(activateData.recovered),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 const offlineLoginSchema = z.object({
   username: z.string().trim().min(1).max(64),
-  password: z.string().min(1),
+  password: z.string().min(1).max(256),
 });
 
 hybridRouter.post('/offline-login', hybridAuthLimiter, async (req, res, next) => {
@@ -289,7 +547,9 @@ hybridRouter.post('/offline-login', hybridAuthLimiter, async (req, res, next) =>
       .update(`${cfg.deviceId}:${user.id}:${verifierHash}`)
       .digest('hex');
 
-    if (expectedBinding !== verifierBinding) {
+    const bindingBufA = Buffer.from(expectedBinding, 'utf8');
+    const bindingBufB = Buffer.from(verifierBinding, 'utf8');
+    if (bindingBufA.length !== bindingBufB.length || !crypto.timingSafeEqual(bindingBufA, bindingBufB)) {
       res.status(401).json({ error: 'Device-bound credential verification failed.' });
       return;
     }

@@ -22,10 +22,18 @@ export interface AuthenticatedUser {
   can_manage_shifts: boolean;
 }
 
+export interface AuthenticatedDevice {
+  deviceId: string;
+  deviceName: string;
+  terminalCode: string;
+  isActive: boolean;
+}
+
 declare global {
   namespace Express {
     interface Request {
       user?: AuthenticatedUser;
+      device?: AuthenticatedDevice;
       terminalId?: string;
     }
   }
@@ -46,8 +54,11 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
 
     const token = authHeader.slice(7).trim();
-    const payload = jwt.verify(token, env.jwtSecret) as { sub?: string; tv?: number };
-    if (!payload.sub) {
+    const payload = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] }) as {
+      sub?: string;
+      tv?: number;
+    };
+    if (!payload.sub || typeof payload.tv !== 'number' || !Number.isFinite(payload.tv)) {
       res.status(401).json({ error: 'Invalid authentication token' });
       return;
     }
@@ -66,7 +77,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       return;
     }
 
-    if (payload.tv !== undefined && Number(payload.tv) !== Number(user.token_version)) {
+    if (Number(payload.tv) !== Number(user.token_version)) {
       res.status(401).json({ error: 'Session invalidated. Please sign in again.' });
       return;
     }

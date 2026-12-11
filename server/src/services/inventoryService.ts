@@ -33,7 +33,7 @@ export async function recordIngredientMovement(
     purchase_cost: string;
     conversion_factor: string;
   }>(
-    'SELECT id, current_stock, purchase_cost, conversion_factor FROM ingredients WHERE id = $1',
+    'SELECT id, current_stock, purchase_cost, conversion_factor FROM ingredients WHERE id = $1 FOR UPDATE',
     [input.ingredientId]
   );
   const ing = ingRes.rows[0];

@@ -693,6 +693,7 @@ purchasesRouter.post('/product-stock', async (req, res, next) => {
           vatTreatment: d.vatTreatment,
           purchaseDate: (d.purchaseDate ? new Date(d.purchaseDate) : new Date()).toISOString(),
           notes: d.notes ?? undefined,
+          actorId: req.user!.id,
         });
       }
 

@@ -226,6 +226,19 @@ describe('Two Separate SQLite Computers + Central PostgreSQL Hybrid Sync', () =>
       });
       expect(enrollB.status).toBe(201);
       devBId = enrollB.body.deviceId;
+
+      // Staff member logs in online once on each terminal to cache Central-signed staffOfflineAuthToken
+      setDb(compADb);
+      const mgrOnlineA = await request(compAApp)
+        .post('/api/auth/login')
+        .send({ username: 'sq_mgr', password: 'Password123!' });
+      expect(mgrOnlineA.status).toBe(200);
+
+      setDb(compBDb);
+      const mgrOnlineB = await request(compBApp)
+        .post('/api/auth/login')
+        .send({ username: 'sq_mgr', password: 'Password123!' });
+      expect(mgrOnlineB.status).toBe(200);
     } finally {
       globalThis.fetch = origFetch;
     }

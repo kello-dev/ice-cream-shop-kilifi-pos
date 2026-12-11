@@ -1,14 +1,24 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Mail, User as UserIcon } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useSync } from '../context/SyncContext';
 import { BrandLogo } from '../components/BrandLogo';
 import { PasswordInput } from '../components/PasswordInput';
 
 export function LoginPage() {
   const { login, logout } = useAuth();
+  const { hybridStatus } = useSync();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const manualSignIn = searchParams.get('manual') === '1';
+
+  useEffect(() => {
+    if (!manualSignIn && hybridStatus?.hybridMode && (!hybridStatus.enrolled || hybridStatus.revoked)) {
+      navigate('/activate', { replace: true });
+    }
+  }, [hybridStatus, manualSignIn, navigate]);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');

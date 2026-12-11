@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
+import { TerminalActivationPage } from './pages/TerminalActivationPage';
 import { PosPage } from './pages/PosPage';
 import { UserRole } from './types';
 
@@ -58,6 +59,7 @@ export function App() {
           >
             <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/activate" element={<TerminalActivationPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
             <Route path="/reset-password" element={<ResetPasswordPage />} />

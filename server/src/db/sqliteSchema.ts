@@ -27,6 +27,7 @@ const APPLIED_MIGRATION_FILENAMES = [
   '019_fix_discount_auth_order_delete.sql',
   '020_security_and_performance_hardening.sql',
   '021_hybrid_devices_and_discrepancies.sql',
+  '022_device_activation_codes.sql',
 ] as const;
 
 const SQLITE_DDL_STATEMENTS: string[] = [
@@ -634,6 +635,26 @@ const SQLITE_DDL_STATEMENTS: string[] = [
   )`,
 
   `CREATE INDEX IF NOT EXISTS idx_device_offline_enrollments_device ON device_offline_enrollments(device_id)`,
+
+  `CREATE TABLE IF NOT EXISTS pos_activation_codes (
+    id TEXT PRIMARY KEY DEFAULT ${UUID_DEFAULT},
+    code_hash TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    preset_device_name TEXT,
+    preset_terminal_code TEXT,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT ${NOW_DEFAULT},
+    expires_at TEXT NOT NULL,
+    redeemed_at TEXT,
+    redeemed_device_id TEXT REFERENCES pos_devices(id) ON DELETE SET NULL,
+    revoked_at TEXT,
+    revoked_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    activation_request_id TEXT,
+    recovery_token_ciphertext TEXT,
+    recovery_expires_at TEXT
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_pos_activation_codes_expires ON pos_activation_codes(expires_at)`,
 
   `CREATE TABLE IF NOT EXISTS stock_discrepancies (
     id TEXT PRIMARY KEY DEFAULT ${UUID_DEFAULT},

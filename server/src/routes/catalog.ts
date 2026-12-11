@@ -258,6 +258,7 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
             stockUnitsDelta: delta,
             reason: 'Manual stock adjustment via Catalog',
             adjustedAt: new Date().toISOString(),
+            actorId: req.user!.id,
           });
         }
       }

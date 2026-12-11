@@ -3,16 +3,33 @@ import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { getDb, isSqliteDb } from '../db/pool.js';
+import { DbExecutor, getDb, isSqliteDb } from '../db/pool.js';
 import { AuthenticatedUser, requireAuth, requireRole } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { processSale, ServiceError } from '../services/salesService.js';
 import { recordAudit } from '../utils/audit.js';
+import {
+  decryptRecoveryToken,
+  encryptRecoveryToken,
+  generateActivationCode,
+  hashActivationCode,
+  normalizeActivationCode,
+} from '../utils/activationCodes.js';
+import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
+import { signOfflineStaffAuthToken, verifyOfflineStaffAuthToken } from '../utils/offlineStaffAuth.js';
 import { round4, round6 } from '../utils/units.js';
 
 export const syncRouter = Router();
 
 const UUID_FORMAT_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function safeTokenEqual(a: string, bHashHex: string): boolean {
+  const aHash = crypto.createHash('sha256').update(a).digest('hex');
+  const bufA = Buffer.from(aHash, 'utf8');
+  const bufB = Buffer.from(bHashHex, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 const DEVICE_SYNC_PATHS = new Set([
   '/snapshot',
@@ -27,6 +44,10 @@ const DEVICE_SYNC_PATHS = new Set([
 
 syncRouter.use(async (req, res, next) => {
   try {
+    if (req.path === '/devices/activate' && req.method === 'POST') {
+      next();
+      return;
+    }
     const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
     const hasDeviceIdHeader = Object.prototype.hasOwnProperty.call(req.headers, 'x-device-id');
     const deviceIdHeader = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
@@ -34,29 +55,10 @@ syncRouter.use(async (req, res, next) => {
     const deviceTokenHeader =
       typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
 
-    if (authHeader.startsWith('Bearer ')) {
-      const token = authHeader.slice(7);
-      try {
-        const payload = jwt.verify(token, env.jwtSecret) as { sub: string; role: string; token_version?: number };
-        const userRes = await getDb().query<AuthenticatedUser & { is_active: boolean; token_version: number }>(
-          `SELECT id, username, full_name, role, is_active, COALESCE(token_version, 1) AS token_version,
-                  can_manage_products, can_manage_inventory, can_authorize_discounts,
-                  can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
-           FROM users WHERE id = $1`,
-          [payload.sub]
-        );
-        const user = userRes.rows[0];
-        if (user && user.is_active && Number(user.token_version ?? 1) === Number(payload.token_version ?? 1)) {
-          req.user = user;
-          next();
-          return;
-        }
-      } catch {
-        // Token may be signed by a remote desktop device's own local jwtSecret; fall through to device auth if applicable.
-      }
-    }
+    const isDeviceCapablePath = DEVICE_SYNC_PATHS.has(req.path);
+    const hasDeviceHeaders = hasDeviceIdHeader || hasDeviceTokenHeader;
 
-    if (DEVICE_SYNC_PATHS.has(req.path) && (hasDeviceIdHeader || hasDeviceTokenHeader)) {
+    if (isDeviceCapablePath && hasDeviceHeaders) {
       if (!deviceIdHeader || !UUID_FORMAT_REGEX.test(deviceIdHeader)) {
         res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
         return;
@@ -64,13 +66,15 @@ syncRouter.use(async (req, res, next) => {
 
       const devRes = await getDb().query<{
         id: string;
+        device_name: string;
+        terminal_code: string;
         device_token_hash: string;
         is_active: boolean;
         revoked_at: string | null;
-        enrolled_by: string | null;
-      }>('SELECT id, device_token_hash, is_active, revoked_at, enrolled_by FROM pos_devices WHERE id = $1', [
-        deviceIdHeader,
-      ]);
+      }>(
+        'SELECT id, device_name, terminal_code, device_token_hash, is_active, revoked_at FROM pos_devices WHERE id = $1',
+        [deviceIdHeader]
+      );
       const dev = devRes.rows[0];
       if (!dev || !dev.is_active || dev.revoked_at) {
         res.status(403).json({
@@ -79,28 +83,63 @@ syncRouter.use(async (req, res, next) => {
         });
         return;
       }
-      const tokenHash = crypto.createHash('sha256').update(deviceTokenHeader).digest('hex');
-      if (!deviceTokenHeader || tokenHash !== dev.device_token_hash) {
+      if (!deviceTokenHeader || !safeTokenEqual(deviceTokenHeader, dev.device_token_hash)) {
         res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
         return;
       }
-      if (!dev.enrolled_by) {
-        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
-        return;
+      req.device = {
+        deviceId: dev.id,
+        deviceName: dev.device_name,
+        terminalCode: dev.terminal_code,
+        isActive: dev.is_active,
+      };
+      req.terminalId = dev.terminal_code;
+    }
+
+    if (authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      try {
+        const payload = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] }) as {
+          sub?: string;
+          tv?: number;
+        };
+        if (!payload.sub || typeof payload.tv !== 'number' || !Number.isFinite(payload.tv)) {
+          throw new Error('Invalid JWT claims');
+        }
+        const userRes = await getDb().query<AuthenticatedUser>(
+          `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version,
+                  role, is_active, can_manage_products, can_manage_inventory, can_authorize_discounts,
+                  can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+           FROM users WHERE id = $1`,
+          [payload.sub]
+        );
+        const user = userRes.rows[0];
+        if (!user || !user.is_active || Number(user.token_version) !== Number(payload.tv)) {
+          if (!req.device) {
+            res.status(401).json({ error: 'Session invalidated or account inactive.' });
+            return;
+          }
+        } else if (user.role === 'ADMIN' && user.email && !user.email_verified) {
+          res.status(403).json({
+            error: 'Administrator email verification is required before accessing protected functions.',
+            code: 'EMAIL_VERIFICATION_REQUIRED',
+          });
+          return;
+        } else {
+          req.user = user;
+        }
+      } catch {
+        // Only allow falling back to req.device on DEVICE_SYNC_PATHS when req.device is authenticated.
+        if (!req.device || !isDeviceCapablePath) {
+          res.status(401).json({ error: 'Invalid or expired authentication token' });
+          return;
+        }
       }
-      const enrUserRes = await getDb().query<AuthenticatedUser & { is_active: boolean }>(
-        `SELECT id, username, full_name, role, is_active,
-                can_manage_products, can_manage_inventory, can_authorize_discounts,
-                can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
-         FROM users WHERE id = $1`,
-        [dev.enrolled_by]
-      );
-      const enrUser = enrUserRes.rows[0];
-      if (!enrUser || !enrUser.is_active) {
-        res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
-        return;
-      }
-      req.user = enrUser;
+      next();
+      return;
+    }
+
+    if (req.device && isDeviceCapablePath) {
       next();
       return;
     }
@@ -115,9 +154,117 @@ syncRouter.use(async (req, res, next) => {
 const syncRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   maxAttempts: 60,
-  keyGenerator: (req) => `sync:${req.user?.id || req.ip || 'unknown'}`,
+  keyGenerator: (req) => `sync:${req.user?.id || req.device?.deviceId || req.ip || 'unknown'}`,
   message: 'Too many synchronization requests. Please wait a moment and try again.',
 });
+
+async function resolveSyncActor(
+  req: { user?: AuthenticatedUser; device?: { deviceId: string } },
+  opts: {
+    creatorAuthToken?: string;
+    staffOfflineAuthToken?: string;
+    claimedActorId?: string;
+  }
+): Promise<{ ok: true; user: AuthenticatedUser } | { ok: false; status: 'REAUTH_REQUIRED' | 'ERROR'; error: string }> {
+  if (opts.creatorAuthToken) {
+    let payload: { sub?: string; tv?: number };
+    try {
+      payload = jwt.verify(opts.creatorAuthToken, env.jwtSecret, { algorithms: ['HS256'] }) as {
+        sub?: string;
+        tv?: number;
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Original cashier session expired. Please re-authenticate to sync.',
+      };
+    }
+    if (
+      !payload.sub ||
+      typeof payload.tv !== 'number' ||
+      !Number.isFinite(payload.tv) ||
+      (opts.claimedActorId && opts.claimedActorId !== payload.sub)
+    ) {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Offline creator credential does not match original actor.',
+      };
+    }
+    const creatorRes = await getDb().query<AuthenticatedUser>(
+      `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version,
+              role, is_active, can_manage_products, can_manage_inventory, can_authorize_discounts,
+              can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
+       FROM users WHERE id = $1`,
+      [payload.sub]
+    );
+    const creator = creatorRes.rows[0];
+    if (!creator || !creator.is_active || Number(payload.tv) !== Number(creator.token_version)) {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Original staff account is inactive or session was invalidated.',
+      };
+    }
+    return { ok: true, user: creator };
+  }
+
+  if (opts.staffOfflineAuthToken) {
+    if (!req.device) {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Device authentication is required for offline staff credentials.',
+      };
+    }
+    const claims = verifyOfflineStaffAuthToken(opts.staffOfflineAuthToken, req.device.deviceId);
+    if (!claims || (opts.claimedActorId && opts.claimedActorId !== claims.sub)) {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Offline staff authorization credential is invalid or bound to a different device.',
+      };
+    }
+    const enrolledRes = await getDb().query<AuthenticatedUser>(
+      `SELECT u.id, u.username, u.full_name, u.email, u.email_verified,
+              COALESCE(u.token_version, 1) AS token_version, u.role, u.is_active,
+              u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
+              u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts
+       FROM users u
+       JOIN device_offline_enrollments doe ON doe.user_id = u.id
+       WHERE u.id = $1 AND doe.device_id = $2
+         AND u.is_active = TRUE AND doe.revoked_at IS NULL AND doe.expires_at > NOW()`,
+      [claims.sub, req.device.deviceId]
+    );
+    const enrolledUser = enrolledRes.rows[0];
+    if (!enrolledUser || Number(enrolledUser.token_version) !== Number(claims.tokenVersion)) {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Offline enrollment expired, revoked, or staff credentials changed. Please sign in online.',
+      };
+    }
+    return { ok: true, user: enrolledUser };
+  }
+
+  if (req.user) {
+    if (opts.claimedActorId && opts.claimedActorId !== req.user.id && req.user.role !== 'ADMIN') {
+      return {
+        ok: false,
+        status: 'REAUTH_REQUIRED',
+        error: 'Actor identity mismatch. Original staff authorization is required.',
+      };
+    }
+    return { ok: true, user: req.user };
+  }
+
+  return {
+    ok: false,
+    status: 'REAUTH_REQUIRED',
+    error: 'Staff authentication credential is required to synchronize this item.',
+  };
+}
 
 const syncItemSchema = z.object({
   productId: z.string().uuid(),
@@ -171,6 +318,7 @@ const syncTxSchema = z.object({
   discountAuthToken: z.string().min(16).max(2048).optional(),
   cashierId: z.string().uuid().optional(),
   creatorAuthToken: z.string().min(16).max(2048).optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
   payments: z.array(syncPaymentLegSchema).min(1).optional(),
   splitAllocations: z.array(syncSplitAllocationSchema).optional(),
   paymentMethod: z.enum(['CASH', 'MPESA', 'IN_HOUSE']).optional(),
@@ -234,78 +382,26 @@ syncRouter.post('/transactions', syncRateLimiter, async (req, res, next) => {
 
     for (const tx of parsed.data.transactions) {
       try {
-        let effectiveActor: AuthenticatedUser = req.user!;
-        if (tx.creatorAuthToken) {
-          let payload: { sub?: string; tv?: number };
-          try {
-            payload = jwt.verify(tx.creatorAuthToken, env.jwtSecret) as { sub?: string; tv?: number };
-          } catch {
-            results.push({
-              clientTxId: tx.clientTxId,
-              status: 'REAUTH_REQUIRED',
-              error: 'Original cashier session expired. Please re-authenticate to sync.',
-            });
-            continue;
-          }
-          if (!payload.sub || (tx.cashierId && tx.cashierId !== payload.sub)) {
-            results.push({
-              clientTxId: tx.clientTxId,
-              status: 'REAUTH_REQUIRED',
-              error: 'Offline creator credential does not match original cashier.',
-            });
-            continue;
-          }
-          const creatorRes = await getDb().query<AuthenticatedUser>(
-            `SELECT id, username, full_name, email, email_verified, COALESCE(token_version, 1) AS token_version,
-                    role, is_active, can_manage_products, can_manage_inventory, can_authorize_discounts,
-                    can_manage_recipes, can_manage_suppliers_purchases, can_manage_shifts
-             FROM users WHERE id = $1`,
-            [payload.sub]
-          );
-          const creator = creatorRes.rows[0];
-          if (
-            !creator ||
-            !creator.is_active ||
-            (payload.tv !== undefined && Number(payload.tv) !== Number(creator.token_version))
-          ) {
-            results.push({
-              clientTxId: tx.clientTxId,
-              status: 'REAUTH_REQUIRED',
-              error: 'Original cashier account is inactive or session was invalidated.',
-            });
-            continue;
-          }
-          effectiveActor = creator;
-        } else if (tx.cashierId && tx.cashierId !== req.user!.id) {
-          let trustedDeviceCashier: AuthenticatedUser | null = null;
-          if (verifiedDeviceId) {
-            const enrolledCashierRes = await getDb().query<AuthenticatedUser>(
-              `SELECT u.id, u.username, u.full_name, u.email, u.email_verified,
-                      COALESCE(u.token_version, 1) AS token_version, u.role, u.is_active,
-                      u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
-                      u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts
-               FROM users u
-               JOIN device_offline_enrollments doe ON doe.user_id = u.id
-               WHERE u.id = $1 AND doe.device_id = $2 AND u.is_active = TRUE AND doe.revoked_at IS NULL`,
-              [tx.cashierId, verifiedDeviceId]
-            );
-            trustedDeviceCashier = enrolledCashierRes.rows[0] ?? null;
-          }
-          if (!trustedDeviceCashier) {
-            results.push({
-              clientTxId: tx.clientTxId,
-              status: 'REAUTH_REQUIRED',
-              error: 'Original cashier authentication token is required to sync this sale.',
-            });
-            continue;
-          }
-          effectiveActor = trustedDeviceCashier;
+        const actorOutcome = await resolveSyncActor(req, {
+          creatorAuthToken: tx.creatorAuthToken,
+          staffOfflineAuthToken: tx.staffOfflineAuthToken,
+          claimedActorId: tx.cashierId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientTxId: tx.clientTxId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
         }
+        const effectiveActor = actorOutcome.user;
 
         const resSale = await processSale(
           {
             ...tx,
             createdOffline: true,
+            isTrustedDeviceOfflineSync: Boolean(verifiedDeviceId),
             deviceId: verifiedDeviceId,
           },
           effectiveActor
@@ -361,6 +457,8 @@ const syncPurchaseSchema = z.object({
   vatRate: z.number().finite().min(0).max(1).optional(),
   purchaseDate: z.string(),
   notes: z.string().trim().max(400).optional(),
+  actorId: z.string().uuid().optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
 });
 
 syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
@@ -368,12 +466,14 @@ syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
     const devCheck = await verifyOptionalSyncDevice(req, res);
     if (!devCheck.ok) return;
 
-    const canManage =
-      req.user!.role === 'ADMIN' ||
-      (req.user!.role === 'MANAGER' && req.user!.can_manage_suppliers_purchases);
-    if (!canManage) {
-      res.status(403).json({ error: 'Not authorized to sync purchases' });
-      return;
+    if (req.user) {
+      const canManage =
+        req.user.role === 'ADMIN' ||
+        (req.user.role === 'MANAGER' && req.user.can_manage_suppliers_purchases);
+      if (!canManage) {
+        res.status(403).json({ error: 'Not authorized to sync purchases' });
+        return;
+      }
     }
 
     const parsed = z.object({ purchases: z.array(syncPurchaseSchema).max(200) }).safeParse(req.body);
@@ -384,13 +484,37 @@ syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
 
     const results: Array<{
       clientPurchaseId: string;
-      status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR';
+      status: 'SYNCED' | 'DEDUPLICATED' | 'REAUTH_REQUIRED' | 'ERROR';
       purchaseId?: string;
       error?: string;
     }> = [];
 
     for (const d of parsed.data.purchases) {
       try {
+        const actorOutcome = await resolveSyncActor(req, {
+          staffOfflineAuthToken: d.staffOfflineAuthToken,
+          claimedActorId: d.actorId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientPurchaseId: d.clientPurchaseId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
+        }
+        const effectiveActor = actorOutcome.user;
+        const canManage =
+          effectiveActor.role === 'ADMIN' ||
+          (effectiveActor.role === 'MANAGER' && effectiveActor.can_manage_suppliers_purchases);
+        if (!canManage) {
+          results.push({
+            clientPurchaseId: d.clientPurchaseId,
+            status: 'ERROR',
+            error: 'Not authorized to sync purchases',
+          });
+          continue;
+        }
         const rate = d.vatTreatment === 'EXEMPT' ? 0 : Number(d.vatRate ?? 0.16);
         let subtotal = Number((d.subtotal ?? d.totalCost ?? 0).toFixed(2));
         let vatAmount = 0;
@@ -452,7 +576,7 @@ syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
               costPerScoop,
               new Date(d.purchaseDate),
               d.notes ?? null,
-              req.user!.id,
+              effectiveActor.id,
             ]
           );
 
@@ -480,7 +604,7 @@ syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
               Number(updProd.rows[0]?.stock_units ?? 0),
               ins.rows[0].id,
               d.notes?.trim() || 'Offline purchase sync',
-              req.user!.id,
+              effectiveActor.id,
             ]
           );
 
@@ -493,7 +617,7 @@ syncRouter.post('/purchases', syncRateLimiter, async (req, res, next) => {
 
           await recordAudit(
             {
-              actorId: req.user!.id,
+              actorId: effectiveActor.id,
               action: 'OFFLINE_PURCHASE_SYNCED',
               entityType: 'product_purchase',
               entityId: ins.rows[0].id,
@@ -540,6 +664,8 @@ const syncExpenditureSchema = z.object({
   receiptReference: z.string().trim().max(120).optional(),
   notes: z.string().trim().max(500).optional(),
   submittedAt: z.string().datetime().optional(),
+  actorId: z.string().uuid().optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
 });
 
 syncRouter.post('/expenditures', syncRateLimiter, async (req, res, next) => {
@@ -557,13 +683,26 @@ syncRouter.post('/expenditures', syncRateLimiter, async (req, res, next) => {
 
     const results: Array<{
       clientExpenseId: string;
-      status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR';
+      status: 'SYNCED' | 'DEDUPLICATED' | 'REAUTH_REQUIRED' | 'ERROR';
       expenditureId?: string;
       error?: string;
     }> = [];
 
     for (const d of parsed.data.expenditures) {
       try {
+        const actorOutcome = await resolveSyncActor(req, {
+          staffOfflineAuthToken: d.staffOfflineAuthToken,
+          claimedActorId: d.actorId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientExpenseId: d.clientExpenseId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
+        }
+        const effectiveActor = actorOutcome.user;
         const totalCost = Number((d.quantity * d.unitCost).toFixed(2));
         const outcome = await getDb().transaction(async (tx) => {
           const dup = await tx.query<{ id: string }>(
@@ -592,14 +731,14 @@ syncRouter.post('/expenditures', syncRateLimiter, async (req, res, next) => {
               totalCost,
               d.receiptReference ?? null,
               d.notes ?? null,
-              req.user!.id,
+              effectiveActor.id,
               d.submittedAt ? new Date(d.submittedAt) : new Date(),
             ]
           );
 
           await recordAudit(
             {
-              actorId: req.user!.id,
+              actorId: effectiveActor.id,
               action: 'OFFLINE_EXPENDITURE_SYNCED',
               entityType: 'daily_expenditure',
               entityId: ins.rows[0].id,
@@ -635,6 +774,40 @@ syncRouter.post('/expenditures', syncRateLimiter, async (req, res, next) => {
 // ============================================================================
 // Hybrid Device Enrollment, Snapshot Pull, and Stock Discrepancy Management
 // ============================================================================
+
+async function provisionDeviceOfflineEnrollments(
+  tx: DbExecutor,
+  deviceId: string,
+  tokenHash: string,
+  ttlDays: number
+): Promise<Date> {
+  const activeUsers = await tx.query<{ id: string; password_hash: string }>(
+    'SELECT id, password_hash FROM users WHERE is_active = TRUE'
+  );
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
+  for (const u of activeUsers.rows) {
+    const deviceBoundVerifier = crypto
+      .createHmac('sha256', tokenHash)
+      .update(`${deviceId}:${u.id}:${u.password_hash}`)
+      .digest('hex');
+    const packedVerifier = JSON.stringify({
+      alg: 'pghash+hmac-v1',
+      hash: u.password_hash,
+      binding: deviceBoundVerifier,
+    });
+    await tx.query(
+      `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
+       VALUES ($1, $2, $3, $4, NULL)
+       ON CONFLICT (device_id, user_id) DO UPDATE SET
+         offline_verifier_hash = EXCLUDED.offline_verifier_hash,
+         expires_at = EXCLUDED.expires_at,
+         revoked_at = NULL,
+         updated_at = NOW()`,
+      [deviceId, u.id, packedVerifier, expiresAt]
+    );
+  }
+  return expiresAt;
+}
 
 const enrollDeviceSchema = z.object({
   deviceId: z.string().uuid().optional(),
@@ -674,32 +847,7 @@ syncRouter.post('/devices/enroll', requireRole('ADMIN'), async (req, res, next) 
         [deviceId, deviceName, terminalCode, tokenHash, req.user!.id]
       );
 
-      // Enroll active staff members with device-bound offline credential metadata (expires in ttlDays)
-      const activeUsers = await tx.query<{ id: string; password_hash: string }>(
-        'SELECT id, password_hash FROM users WHERE is_active = TRUE'
-      );
-      const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
-      for (const u of activeUsers.rows) {
-        const deviceBoundVerifier = crypto
-          .createHmac('sha256', tokenHash)
-          .update(`${deviceId}:${u.id}:${u.password_hash}`)
-          .digest('hex');
-        const packedVerifier = JSON.stringify({
-          alg: 'pghash+hmac-v1',
-          hash: u.password_hash,
-          binding: deviceBoundVerifier,
-        });
-        await tx.query(
-          `INSERT INTO device_offline_enrollments (device_id, user_id, offline_verifier_hash, expires_at, revoked_at)
-           VALUES ($1, $2, $3, $4, NULL)
-           ON CONFLICT (device_id, user_id) DO UPDATE SET
-             offline_verifier_hash = EXCLUDED.offline_verifier_hash,
-             expires_at = EXCLUDED.expires_at,
-             revoked_at = NULL,
-             updated_at = NOW()`,
-          [deviceId, u.id, packedVerifier, expiresAt]
-        );
-      }
+      const expiresAt = await provisionDeviceOfflineEnrollments(tx, deviceId, tokenHash, ttlDays);
 
       await recordAudit(
         {
@@ -716,12 +864,22 @@ syncRouter.post('/devices/enroll', requireRole('ADMIN'), async (req, res, next) 
       return { deviceId, expiresAt: expiresAt.toISOString() };
     });
 
+    const staffOfflineAuthToken = signOfflineStaffAuthToken({
+      userId: req.user!.id,
+      deviceId: enrolled.deviceId,
+      role: req.user!.role,
+      tokenVersion: Number(req.user!.token_version ?? 1),
+      expiresAt: new Date(enrolled.expiresAt),
+    });
+
     res.status(201).json({
       deviceId: enrolled.deviceId,
       deviceToken: rawToken,
       deviceName,
       terminalCode,
       expiresAt: enrolled.expiresAt,
+      enrolledByUserId: req.user!.id,
+      staffOfflineAuthToken,
     });
   } catch (err) {
     next(err);
@@ -780,6 +938,403 @@ syncRouter.post('/devices/:id/revoke', requireRole('ADMIN'), async (req, res, ne
     }
     res.json({ success: true, device: updated });
   } catch (err) {
+    next(err);
+  }
+});
+
+const createActivationCodeSchema = z.object({
+  label: z.string().trim().min(2).max(120).optional(),
+  deviceName: z.string().trim().min(2).max(120).optional(),
+  terminalCode: z.string().trim().min(2).max(64).optional(),
+  expiresInMinutes: z.number().int().min(5).max(1440).optional(),
+});
+
+syncRouter.post('/activation-codes', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const parsed = createActivationCodeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid activation code request', details: parsed.error.flatten() });
+      return;
+    }
+
+    const expiresInMinutes = parsed.data.expiresInMinutes ?? 30;
+    const presetDeviceName = parsed.data.deviceName?.trim() || null;
+    const presetTerminalCode = parsed.data.terminalCode?.trim() || null;
+    const label = parsed.data.label?.trim() || presetDeviceName || presetTerminalCode || 'POS Terminal';
+
+    const { plaintext, hash } = generateActivationCode();
+    const id = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000);
+
+    await getDb().transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO pos_activation_codes (
+          id, code_hash, label, preset_device_name, preset_terminal_code, created_by, expires_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [id, hash, label, presetDeviceName, presetTerminalCode, req.user!.id, expiresAt]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'ACTIVATION_CODE_CREATED',
+          entityType: 'pos_activation_code',
+          entityId: id,
+          details: { label, presetDeviceName, presetTerminalCode, expiresInMinutes },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+    });
+
+    res.status(201).json({
+      id,
+      code: plaintext,
+      label,
+      deviceName: presetDeviceName,
+      terminalCode: presetTerminalCode,
+      expiresAt: expiresAt.toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+syncRouter.get('/activation-codes', requireRole('ADMIN'), async (_req, res, next) => {
+  try {
+    const rows = await getDb().query<{
+      id: string;
+      label: string;
+      preset_device_name: string | null;
+      preset_terminal_code: string | null;
+      created_at: string;
+      expires_at: string;
+      redeemed_at: string | null;
+      redeemed_device_id: string | null;
+      revoked_at: string | null;
+      created_by_username: string | null;
+      redeemed_device_name: string | null;
+      redeemed_terminal_code: string | null;
+    }>(
+      `SELECT ac.id, ac.label, ac.preset_device_name, ac.preset_terminal_code,
+              ac.created_at, ac.expires_at, ac.redeemed_at, ac.redeemed_device_id, ac.revoked_at,
+              cu.username AS created_by_username,
+              pd.device_name AS redeemed_device_name, pd.terminal_code AS redeemed_terminal_code
+       FROM pos_activation_codes ac
+       LEFT JOIN users cu ON cu.id = ac.created_by
+       LEFT JOIN pos_devices pd ON pd.id = ac.redeemed_device_id
+       ORDER BY ac.created_at DESC
+       LIMIT 100`
+    );
+
+    const nowMs = Date.now();
+    const codes = rows.rows.map((r) => {
+      let status: 'ACTIVE' | 'REDEEMED' | 'REVOKED' | 'EXPIRED' = 'ACTIVE';
+      if (r.revoked_at) status = 'REVOKED';
+      else if (r.redeemed_at) status = 'REDEEMED';
+      else if (new Date(r.expires_at).getTime() <= nowMs) status = 'EXPIRED';
+      return { ...r, status };
+    });
+
+    res.json({ codes });
+  } catch (err) {
+    next(err);
+  }
+});
+
+syncRouter.post('/activation-codes/:id/revoke', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!UUID_FORMAT_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid activation code ID' });
+      return;
+    }
+
+    const db = getDb();
+    const result = await db.transaction(async (tx) => {
+      const existing = await tx.query<{
+        id: string;
+        label: string;
+        redeemed_at: string | null;
+        revoked_at: string | null;
+      }>(
+        `SELECT id, label, redeemed_at, revoked_at FROM pos_activation_codes WHERE id = $1${
+          isSqliteDb(db) ? '' : ' FOR UPDATE'
+        }`,
+        [id]
+      );
+      const row = existing.rows[0];
+      if (!row) return { kind: 'NOT_FOUND' as const };
+      if (row.redeemed_at) return { kind: 'ALREADY_REDEEMED' as const };
+      if (row.revoked_at) return { kind: 'ALREADY_REVOKED' as const };
+
+      await tx.query(
+        'UPDATE pos_activation_codes SET revoked_at = NOW(), revoked_by = $2 WHERE id = $1',
+        [id, req.user!.id]
+      );
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'ACTIVATION_CODE_REVOKED',
+          entityType: 'pos_activation_code',
+          entityId: id,
+          details: { label: row.label },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+      return { kind: 'REVOKED' as const, id };
+    });
+
+    if (result.kind === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Activation code not found.' });
+      return;
+    }
+    if (result.kind === 'ALREADY_REDEEMED') {
+      res.status(409).json({ error: 'Activation code has already been redeemed.' });
+      return;
+    }
+    if (result.kind === 'ALREADY_REVOKED') {
+      res.status(409).json({ error: 'Activation code is already revoked.' });
+      return;
+    }
+
+    res.json({ success: true, id: result.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const activateIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 20,
+  keyGenerator: (req) => `activate-ip:${req.ip || req.socket.remoteAddress || 'unknown'}`,
+  message: 'Too many activation attempts from this network. Please wait 15 minutes before retrying.',
+});
+
+const activateCodeLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 6,
+  keyGenerator: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const norm = normalizeActivationCode(String(req.body?.activationCode || ''));
+    return `activate-code:${norm ? hashActivationCode(norm) : `malformed:${ip}`}`;
+  },
+  message: 'Too many activation attempts for this code. Please wait 15 minutes or request a new code.',
+});
+
+const activateDeviceSchema = z.object({
+  activationCode: z.string().trim().min(8).max(64),
+  deviceId: z.string().uuid(),
+  activationRequestId: z.string().trim().min(16).max(128),
+  deviceName: z.string().trim().min(2).max(120).optional(),
+  terminalCode: z.string().trim().min(2).max(64).optional(),
+  offlineTtlDays: z.number().int().min(1).max(90).optional(),
+});
+
+syncRouter.post('/devices/activate', activateIpLimiter, activateCodeLimiter, async (req, res, next) => {
+  try {
+    const parsed = activateDeviceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid activation request payload.' });
+      return;
+    }
+
+    const normalized = normalizeActivationCode(parsed.data.activationCode);
+    if (!normalized) {
+      res.status(400).json({ error: 'Invalid or malformed activation code.' });
+      return;
+    }
+
+    const codeHash = hashActivationCode(normalized);
+    const { deviceId, activationRequestId } = parsed.data;
+    const ttlDays = Math.min(30, parsed.data.offlineTtlDays ?? 30);
+    const db = getDb();
+
+    const outcome = await db.transaction(async (tx) => {
+      const codeRes = await tx.query<{
+        id: string;
+        label: string;
+        preset_device_name: string | null;
+        preset_terminal_code: string | null;
+        created_by: string | null;
+        expires_at: string;
+        redeemed_at: string | null;
+        redeemed_device_id: string | null;
+        revoked_at: string | null;
+        activation_request_id: string | null;
+        recovery_token_ciphertext: string | null;
+        recovery_expires_at: string | null;
+      }>(
+        `SELECT id, label, preset_device_name, preset_terminal_code, created_by, expires_at,
+                redeemed_at, redeemed_device_id, revoked_at, activation_request_id,
+                recovery_token_ciphertext, recovery_expires_at
+         FROM pos_activation_codes
+         WHERE code_hash = $1${isSqliteDb(db) ? '' : ' FOR UPDATE'}`,
+        [codeHash]
+      );
+
+      const codeRow = codeRes.rows[0];
+      if (!codeRow) {
+        return { status: 400, body: { error: 'Invalid or expired activation code.', code: 'INVALID_ACTIVATION_CODE' } };
+      }
+      if (codeRow.revoked_at) {
+        return { status: 400, body: { error: 'This activation code has been revoked.', code: 'ACTIVATION_CODE_REVOKED' } };
+      }
+
+      const now = new Date();
+
+      if (codeRow.redeemed_at) {
+        const canRecover =
+          codeRow.redeemed_device_id === deviceId &&
+          codeRow.activation_request_id === activationRequestId &&
+          Boolean(codeRow.recovery_token_ciphertext) &&
+          (!codeRow.recovery_expires_at || new Date(codeRow.recovery_expires_at) > now);
+
+        if (!canRecover) {
+          return {
+            status: 409,
+            body: { error: 'This activation code has already been redeemed.', code: 'ACTIVATION_CODE_USED' },
+          };
+        }
+
+        const existingDevRes = await tx.query<{
+          id: string;
+          device_name: string;
+          terminal_code: string;
+          is_active: boolean;
+          revoked_at: string | null;
+        }>(
+          'SELECT id, device_name, terminal_code, is_active, revoked_at FROM pos_devices WHERE id = $1',
+          [deviceId]
+        );
+        const existingDev = existingDevRes.rows[0];
+        if (!existingDev || !existingDev.is_active || existingDev.revoked_at) {
+          return {
+            status: 403,
+            body: { error: 'This terminal has been revoked by an administrator.', code: 'DEVICE_REVOKED' },
+          };
+        }
+
+        const recoveredToken = decryptRecoveryToken(codeRow.recovery_token_ciphertext!, {
+          codeId: codeRow.id,
+          deviceId,
+          requestId: activationRequestId,
+        });
+
+        await recordAudit(
+          {
+            actorId: codeRow.created_by,
+            action: 'DEVICE_ACTIVATION_RECOVERED',
+            entityType: 'pos_device',
+            entityId: deviceId,
+            details: { codeId: codeRow.id, terminalCode: existingDev.terminal_code },
+            terminalId: existingDev.terminal_code,
+          },
+          tx
+        );
+
+        return {
+          status: 200,
+          body: {
+            deviceId: existingDev.id,
+            deviceToken: recoveredToken,
+            deviceName: existingDev.device_name,
+            terminalCode: existingDev.terminal_code,
+            recovered: true,
+          },
+        };
+      }
+
+      if (new Date(codeRow.expires_at) <= now) {
+        return { status: 400, body: { error: 'This activation code has expired.', code: 'ACTIVATION_CODE_EXPIRED' } };
+      }
+
+      const existingDeviceCheck = await tx.query<{ id: string }>(
+        `SELECT id FROM pos_devices WHERE id = $1${isSqliteDb(db) ? '' : ' FOR UPDATE'}`,
+        [deviceId]
+      );
+      if (existingDeviceCheck.rows.length > 0) {
+        return {
+          status: 409,
+          body: {
+            error: 'This device is already registered. Ask an administrator to manage the existing registration.',
+            code: 'DEVICE_ALREADY_REGISTERED',
+          },
+        };
+      }
+
+      const finalDeviceName = (codeRow.preset_device_name || parsed.data.deviceName || '').trim();
+      const finalTerminalCode = (codeRow.preset_terminal_code || parsed.data.terminalCode || '').trim();
+      if (finalDeviceName.length < 2 || finalTerminalCode.length < 2) {
+        return {
+          status: 400,
+          body: { error: 'Terminal name and terminal code are required.', code: 'MISSING_TERMINAL_DETAILS' },
+        };
+      }
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      const recoveryCiphertext = encryptRecoveryToken(rawToken, {
+        codeId: codeRow.id,
+        deviceId,
+        requestId: activationRequestId,
+      });
+      const recoveryExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+      await tx.query(
+        `INSERT INTO pos_devices (id, device_name, terminal_code, device_token_hash, enrolled_by, is_active, revoked_at, revoked_by, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, TRUE, NULL, NULL, NOW())`,
+        [deviceId, finalDeviceName, finalTerminalCode, tokenHash, codeRow.created_by]
+      );
+
+      const offlineExpiresAt = await provisionDeviceOfflineEnrollments(tx, deviceId, tokenHash, ttlDays);
+
+      await tx.query(
+        `UPDATE pos_activation_codes
+         SET redeemed_at = NOW(),
+             redeemed_device_id = $2,
+             activation_request_id = $3,
+             recovery_token_ciphertext = $4,
+             recovery_expires_at = $5
+         WHERE id = $1`,
+        [codeRow.id, deviceId, activationRequestId, recoveryCiphertext, recoveryExpiresAt]
+      );
+
+      await recordAudit(
+        {
+          actorId: codeRow.created_by,
+          action: 'DEVICE_ACTIVATED',
+          entityType: 'pos_device',
+          entityId: deviceId,
+          details: { codeId: codeRow.id, deviceName: finalDeviceName, terminalCode: finalTerminalCode, offlineTtlDays: ttlDays },
+          terminalId: finalTerminalCode,
+        },
+        tx
+      );
+
+      return {
+        status: 201,
+        body: {
+          deviceId,
+          deviceToken: rawToken,
+          deviceName: finalDeviceName,
+          terminalCode: finalTerminalCode,
+          expiresAt: offlineExpiresAt.toISOString(),
+          recovered: false,
+        },
+      };
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  } catch (err: any) {
+    if (String(err?.message || '').includes('ACTIVATION_RECOVERY_KEY')) {
+      res.status(503).json({
+        error: 'Activation service is not configured on the central server. Contact your administrator.',
+        code: 'ACTIVATION_KEY_UNCONFIGURED',
+      });
+      return;
+    }
     next(err);
   }
 });
@@ -895,12 +1450,19 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
         });
         return;
       }
-      const tokenHash = crypto.createHash('sha256').update(deviceToken).digest('hex');
-      if (!deviceToken || tokenHash !== dev.device_token_hash) {
+      if (!deviceToken || !safeTokenEqual(deviceToken, dev.device_token_hash)) {
         res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
         return;
       }
       await getDb().query('UPDATE pos_devices SET last_seen_at = NOW() WHERE id = $1', [deviceId]);
+      await getDb()
+        .query(
+          `UPDATE pos_activation_codes
+           SET recovery_token_ciphertext = NULL, recovery_expires_at = NULL
+           WHERE redeemed_device_id = $1 AND recovery_token_ciphertext IS NOT NULL`,
+          [deviceId]
+        )
+        .catch(() => {});
     }
 
     const db = getDb();
@@ -935,11 +1497,19 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
         ]);
       });
 
+    const canSeeWholesaleCost = req.user?.role === 'ADMIN' || req.user?.role === 'MANAGER';
+    const sanitizedProducts = canSeeWholesaleCost
+      ? products.rows
+      : products.rows.map((p: Record<string, any>) => {
+          const { last_purchase_cost: _omit, ...rest } = p;
+          return rest;
+        });
+
     res.json({
       snapshotAt: new Date().toISOString(),
       categories: categories.rows,
       flavours: flavours.rows,
-      products: products.rows,
+      products: sanitizedProducts,
       suppliers: suppliers.rows,
       ingredients: ingredients.rows,
       settings: settings.rows,
@@ -1093,8 +1663,7 @@ async function verifyOptionalSyncDevice(
     });
     return { ok: false, deviceId: null };
   }
-  const tokenHash = crypto.createHash('sha256').update(deviceTokenHeader).digest('hex');
-  if (!deviceTokenHeader || tokenHash !== dev.device_token_hash) {
+  if (!deviceTokenHeader || !safeTokenEqual(deviceTokenHeader, dev.device_token_hash)) {
     res.status(403).json({ error: 'Invalid POS device credentials.', code: 'DEVICE_UNAUTHORIZED' });
     return { ok: false, deviceId: null };
   }
@@ -1117,6 +1686,8 @@ const syncShiftEventSchema = z.object({
   actualClosingCash: z.number().min(0).optional(),
   closingNotes: z.string().trim().max(400).optional(),
   closedAt: z.string().optional(),
+  actorId: z.string().uuid().optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
 });
 
 syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
@@ -1131,10 +1702,28 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
     }
 
     const db = getDb();
-    const results: Array<{ clientEventId: string; status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR'; error?: string }> = [];
+    const results: Array<{
+      clientEventId: string;
+      status: 'SYNCED' | 'DEDUPLICATED' | 'REAUTH_REQUIRED' | 'ERROR';
+      error?: string;
+    }> = [];
 
     for (const ev of batch.data.shifts) {
       try {
+        const actorOutcome = await resolveSyncActor(req, {
+          staffOfflineAuthToken: ev.staffOfflineAuthToken,
+          claimedActorId: ev.actorId ?? ev.cashierId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientEventId: ev.clientEventId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
+        }
+        const effectiveActor = actorOutcome.user;
+
         const outcome = await db.transaction(async (tx) => {
           const dupAudit = await tx.query(
             `SELECT id FROM audit_logs WHERE action = 'OFFLINE_SHIFT_EVENT_SYNCED' AND entity_id = $1 LIMIT 1`,
@@ -1145,19 +1734,26 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
           if (ev.action === 'OPEN') {
             const exists = await tx.query('SELECT id FROM shifts WHERE id = $1', [ev.shiftId]);
             if (exists.rows.length > 0) return { status: 'DEDUPLICATED' as const };
+            const targetCashierId =
+              effectiveActor.role === 'ADMIN' || effectiveActor.role === 'MANAGER'
+                ? ev.cashierId || effectiveActor.id
+                : effectiveActor.id;
             await tx.query(
               `INSERT INTO shifts (id, cashier_id, terminal_id, status, opening_float, opened_at)
                VALUES ($1, $2, $3, 'OPEN', $4, $5)
                ON CONFLICT (id) DO NOTHING`,
               [
                 ev.shiftId,
-                ev.cashierId || req.user!.id,
-                ev.terminalId || 'HYBRID-POS',
+                targetCashierId,
+                ev.terminalId || req.terminalId || 'HYBRID-POS',
                 ev.openingFloat ?? 0,
                 ev.openedAt ? new Date(ev.openedAt) : new Date(),
               ]
             );
           } else if (ev.action === 'CASH_MOVEMENT') {
+            if (!ev.amount || ev.amount <= 0) {
+              throw new ServiceError(400, 'Cash movement amount must be positive');
+            }
             const movId = ev.movementId || ev.clientEventId;
             const exists = await tx.query('SELECT id FROM shift_cash_movements WHERE id = $1', [movId]);
             if (exists.rows.length > 0) return { status: 'DEDUPLICATED' as const };
@@ -1165,28 +1761,62 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
               `INSERT INTO shift_cash_movements (id, shift_id, type, amount, reason, actor_id)
                VALUES ($1, $2, $3, $4, $5, $6)
                ON CONFLICT (id) DO NOTHING`,
-              [movId, ev.shiftId, ev.type || 'PAYOUT', ev.amount ?? 0, ev.reason || 'Offline movement', req.user!.id]
+              [movId, ev.shiftId, ev.type || 'PAYOUT', ev.amount, ev.reason || 'Offline movement', effectiveActor.id]
             );
           } else if (ev.action === 'CLOSE') {
-            await tx.query(
-              `UPDATE shifts
-               SET status = 'CLOSED',
-                   actual_closing_cash = COALESCE($2, actual_closing_cash),
-                   closing_notes = COALESCE($3, closing_notes),
-                   closed_at = COALESCE(closed_at, $4)
-               WHERE id = $1 AND status = 'OPEN'`,
-              [
-                ev.shiftId,
-                ev.actualClosingCash ?? 0,
-                ev.closingNotes ?? null,
-                ev.closedAt ? new Date(ev.closedAt) : new Date(),
-              ]
+            const shiftRes = await tx.query<{ opening_float: string }>(
+              `SELECT opening_float FROM shifts WHERE id = $1 AND status = 'OPEN' FOR UPDATE`,
+              [ev.shiftId]
             );
+            const openShift = shiftRes.rows[0];
+            if (openShift) {
+              const [payRes, movRes] = await Promise.all([
+                tx.query<{ cash_total: string }>(
+                  `SELECT COALESCE(SUM(p.amount), 0) AS cash_total
+                   FROM payments p JOIN sales s ON s.id = p.sale_id
+                   WHERE s.shift_id = $1 AND p.method = 'CASH' AND s.status = 'COMPLETED'`,
+                  [ev.shiftId]
+                ),
+                tx.query<{ type: string; amount: string }>(
+                  `SELECT type, amount FROM shift_cash_movements WHERE shift_id = $1`,
+                  [ev.shiftId]
+                ),
+              ]);
+              const openingFloat = Number(openShift.opening_float || 0);
+              const cashSales = Number(payRes.rows[0]?.cash_total || 0);
+              let netMov = 0;
+              for (const m of movRes.rows) {
+                const amt = Number(m.amount || 0);
+                if (m.type === 'FLOAT_TOPUP') netMov += amt;
+                else netMov -= amt;
+              }
+              const expectedClosing = Number((openingFloat + cashSales + netMov).toFixed(2));
+              const actualClosing = Number((ev.actualClosingCash ?? 0).toFixed(2));
+              const variance = Number((actualClosing - expectedClosing).toFixed(2));
+              await tx.query(
+                `UPDATE shifts
+                 SET status = 'CLOSED',
+                     expected_closing_cash = $2,
+                     actual_closing_cash = $3,
+                     cash_variance = $4,
+                     closing_notes = COALESCE($5, closing_notes),
+                     closed_at = COALESCE(closed_at, $6)
+                 WHERE id = $1 AND status = 'OPEN'`,
+                [
+                  ev.shiftId,
+                  expectedClosing,
+                  actualClosing,
+                  variance,
+                  ev.closingNotes ?? null,
+                  ev.closedAt ? new Date(ev.closedAt) : new Date(),
+                ]
+              );
+            }
           }
 
           await recordAudit(
             {
-              actorId: req.user!.id,
+              actorId: effectiveActor.id,
               action: 'OFFLINE_SHIFT_EVENT_SYNCED',
               entityType: 'shift_sync',
               entityId: ev.clientEventId,
@@ -1199,7 +1829,11 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
         });
         results.push({ clientEventId: ev.clientEventId, ...outcome });
       } catch (err: any) {
-        results.push({ clientEventId: ev.clientEventId, status: 'ERROR', error: err?.message || 'Shift sync failed' });
+        results.push({
+          clientEventId: ev.clientEventId,
+          status: 'ERROR',
+          error: err instanceof ServiceError ? err.message : 'Shift sync failed',
+        });
       }
     }
     res.json({ results });
@@ -1218,12 +1852,19 @@ const syncSettlementSchema = z.object({
   settledMethod: z.enum(['CASH', 'MPESA']),
   transactionReference: z.string().trim().max(120).optional(),
   notes: z.string().trim().max(300).optional(),
+  actorId: z.string().uuid().optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
 });
 
 syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next) => {
   try {
     const devCheck = await verifyOptionalSyncDevice(req, res);
     if (!devCheck.ok) return;
+
+    if (req.user && req.user.role !== 'ADMIN' && req.user.role !== 'MANAGER') {
+      res.status(403).json({ error: 'Not authorized to sync in-house settlements' });
+      return;
+    }
 
     const batch = z.object({ settlements: z.array(syncSettlementSchema).max(200) }).safeParse(req.body);
     if (!batch.success) {
@@ -1232,10 +1873,36 @@ syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next)
     }
 
     const db = getDb();
-    const results: Array<{ clientSettlementId: string; status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR'; error?: string }> = [];
+    const results: Array<{
+      clientSettlementId: string;
+      status: 'SYNCED' | 'DEDUPLICATED' | 'REAUTH_REQUIRED' | 'ERROR';
+      error?: string;
+    }> = [];
 
     for (const st of batch.data.settlements) {
       try {
+        const actorOutcome = await resolveSyncActor(req, {
+          staffOfflineAuthToken: st.staffOfflineAuthToken,
+          claimedActorId: st.actorId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientSettlementId: st.clientSettlementId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
+        }
+        const effectiveActor = actorOutcome.user;
+        if (effectiveActor.role !== 'ADMIN' && effectiveActor.role !== 'MANAGER') {
+          results.push({
+            clientSettlementId: st.clientSettlementId,
+            status: 'ERROR',
+            error: 'Only Admin or Manager can settle in-house accounts',
+          });
+          continue;
+        }
+
         const outcome = await db.transaction(async (tx) => {
           const dup = await tx.query('SELECT id FROM in_house_settlements WHERE client_settlement_id = $1', [
             st.clientSettlementId,
@@ -1244,12 +1911,15 @@ syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next)
 
           let payRow: any = null;
           if (st.paymentId) {
-            const pRes = await tx.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [st.paymentId]);
+            const pRes = await tx.query(
+              `SELECT p.*, s.status AS sale_status FROM payments p JOIN sales s ON s.id = p.sale_id WHERE p.id = $1 FOR UPDATE OF p`,
+              [st.paymentId]
+            );
             payRow = pRes.rows[0];
           }
           if (!payRow && st.saleClientTxId) {
             const pRes = await tx.query(
-              `SELECT p.* FROM payments p JOIN sales s ON s.id = p.sale_id
+              `SELECT p.*, s.status AS sale_status FROM payments p JOIN sales s ON s.id = p.sale_id
                WHERE s.client_tx_id = $1 AND p.method = 'IN_HOUSE' LIMIT 1 FOR UPDATE OF p`,
               [st.saleClientTxId]
             );
@@ -1258,11 +1928,40 @@ syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next)
           if (!payRow) {
             throw new ServiceError(404, 'Matching central in-house payment not found yet');
           }
+          if (payRow.method !== 'IN_HOUSE') {
+            throw new ServiceError(400, 'Target payment is not an IN_HOUSE account');
+          }
+          if (payRow.sale_status === 'REFUNDED' || payRow.sale_status === 'VOIDED') {
+            throw new ServiceError(400, 'Cannot settle a refunded or voided sale');
+          }
+          if (payRow.in_house_status === 'PAID' || payRow.in_house_settled) {
+            throw new ServiceError(400, 'In-house account is already fully settled');
+          }
 
           const orig = Number(payRow.amount);
           const curPaid = Number(payRow.in_house_amount_paid || 0);
+          const remaining = Number((orig - curPaid).toFixed(2));
+          if (st.amount > remaining + 0.01) {
+            throw new ServiceError(400, `Settlement amount exceeds remaining balance (KSh ${remaining})`);
+          }
+
+          let normalizedRef: string | null = null;
+          if (st.settledMethod === 'MPESA') {
+            if (!st.transactionReference || !st.transactionReference.trim()) {
+              throw new ServiceError(400, 'M-Pesa reference code is required for M-Pesa settlement');
+            }
+            normalizedRef = normalizeAndValidateMpesaRef(st.transactionReference);
+            if (!normalizedRef) {
+              throw new ServiceError(400, 'Invalid M-Pesa transaction reference format');
+            }
+            await lockMpesaRef(tx, normalizedRef);
+            if (await isMpesaRefUsed(tx, normalizedRef, payRow.id)) {
+              throw new ServiceError(409, `M-Pesa reference ${normalizedRef} is already used`);
+            }
+          }
+
           const nextPaid = Number(Math.min(orig, curPaid + st.amount).toFixed(2));
-          const nextStatus = orig - nextPaid <= 0 ? 'PAID' : 'PARTIALLY_PAID';
+          const nextStatus = orig - nextPaid <= 0.01 ? 'PAID' : 'PARTIALLY_PAID';
 
           await tx.query(
             `INSERT INTO in_house_settlements (
@@ -1274,8 +1973,8 @@ syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next)
               st.clientSettlementId,
               st.amount,
               st.settledMethod,
-              st.transactionReference ?? null,
-              req.user!.id,
+              normalizedRef ?? st.transactionReference ?? null,
+              effectiveActor.id,
               st.notes ?? null,
             ]
           );
@@ -1295,15 +1994,15 @@ syncRouter.post('/in-house-settlements', syncRateLimiter, async (req, res, next)
               nextStatus,
               nextStatus === 'PAID',
               st.settledMethod,
-              req.user!.id,
-              st.transactionReference ?? null,
+              effectiveActor.id,
+              normalizedRef ?? st.transactionReference ?? null,
               payRow.id,
             ]
           );
 
           await recordAudit(
             {
-              actorId: req.user!.id,
+              actorId: effectiveActor.id,
               action: 'OFFLINE_IN_HOUSE_SETTLEMENT_SYNCED',
               entityType: 'payment',
               entityId: payRow.id,
@@ -1334,12 +2033,19 @@ const syncStockAdjustmentSchema = z.object({
   productId: z.string().uuid(),
   stockUnitsDelta: z.number().finite(),
   reason: z.string().trim().max(240).optional(),
+  actorId: z.string().uuid().optional(),
+  staffOfflineAuthToken: z.string().min(16).max(2048).optional(),
 });
 
-syncRouter.post('/stock-adjustments', syncRateLimiter, requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
+syncRouter.post('/stock-adjustments', syncRateLimiter, async (req, res, next) => {
   try {
     const devCheck = await verifyOptionalSyncDevice(req, res);
     if (!devCheck.ok) return;
+
+    if (req.user && req.user.role !== 'ADMIN' && req.user.role !== 'MANAGER') {
+      res.status(403).json({ error: 'Not authorized to sync stock adjustments' });
+      return;
+    }
 
     const batch = z.object({ adjustments: z.array(syncStockAdjustmentSchema).max(200) }).safeParse(req.body);
     if (!batch.success) {
@@ -1348,11 +2054,39 @@ syncRouter.post('/stock-adjustments', syncRateLimiter, requireRole('ADMIN', 'MAN
     }
 
     const db = getDb();
-    const results: Array<{ clientAdjustmentId: string; status: 'SYNCED' | 'DEDUPLICATED' | 'ERROR'; error?: string }> =
-      [];
+    const results: Array<{
+      clientAdjustmentId: string;
+      status: 'SYNCED' | 'DEDUPLICATED' | 'REAUTH_REQUIRED' | 'ERROR';
+      error?: string;
+    }> = [];
 
     for (const adj of batch.data.adjustments) {
       try {
+        const actorOutcome = await resolveSyncActor(req, {
+          staffOfflineAuthToken: adj.staffOfflineAuthToken,
+          claimedActorId: adj.actorId,
+        });
+        if (!actorOutcome.ok) {
+          results.push({
+            clientAdjustmentId: adj.clientAdjustmentId,
+            status: actorOutcome.status,
+            error: actorOutcome.error,
+          });
+          continue;
+        }
+        const effectiveActor = actorOutcome.user;
+        const canAdjust =
+          effectiveActor.role === 'ADMIN' ||
+          (effectiveActor.role === 'MANAGER' && effectiveActor.can_manage_inventory);
+        if (!canAdjust) {
+          results.push({
+            clientAdjustmentId: adj.clientAdjustmentId,
+            status: 'ERROR',
+            error: 'Not authorized to sync stock adjustments',
+          });
+          continue;
+        }
+
         const outcome = await db.transaction(async (tx) => {
           const dup = await tx.query(
             `SELECT id FROM audit_logs WHERE action = 'OFFLINE_STOCK_ADJUSTMENT_SYNCED' AND entity_id = $1 LIMIT 1`,
@@ -1385,7 +2119,7 @@ syncRouter.post('/stock-adjustments', syncRateLimiter, requireRole('ADMIN', 'MAN
               balAfter,
               adj.clientAdjustmentId,
               adj.reason || 'Offline stock adjustment sync',
-              req.user!.id,
+              effectiveActor.id,
             ]
           );
           if (prod.flavour_id) {
@@ -1397,7 +2131,7 @@ syncRouter.post('/stock-adjustments', syncRateLimiter, requireRole('ADMIN', 'MAN
 
           await recordAudit(
             {
-              actorId: req.user!.id,
+              actorId: effectiveActor.id,
               action: 'OFFLINE_STOCK_ADJUSTMENT_SYNCED',
               entityType: 'stock_adjustment',
               entityId: adj.clientAdjustmentId,

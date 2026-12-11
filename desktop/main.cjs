@@ -1,9 +1,11 @@
-const { app, BrowserWindow, Menu, ipcMain, shell, utilityProcess, session } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, safeStorage, shell, utilityProcess, session } = require('electron');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
 const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
+
+const DESKTOP_CAPABILITY_SECRET = crypto.randomBytes(32).toString('hex');
 
 let acceptanceProfile = null;
 try {
@@ -38,7 +40,7 @@ const HYBRID_CONFIG_PATH = path.join(app.getPath('userData'), 'hybrid-config.jso
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
-  app.quit();
+  app.exit(0);
 }
 
 function isProductionRemoteBlocked() {
@@ -97,8 +99,32 @@ function ensureHybridIdentity() {
   try {
     if (fs.existsSync(HYBRID_CONFIG_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(HYBRID_CONFIG_PATH, 'utf8'));
-      if (parsed && typeof parsed.deviceId === 'string' && typeof parsed.jwtSecret === 'string' && parsed.jwtSecret.length >= 64) {
-        return parsed;
+      if (parsed && typeof parsed.deviceId === 'string') {
+        if (typeof parsed.jwtSecretEncrypted === 'string' && safeStorage.isEncryptionAvailable()) {
+          try {
+            const decrypted = safeStorage.decryptString(Buffer.from(parsed.jwtSecretEncrypted, 'base64'));
+            if (decrypted && decrypted.length >= 64) {
+              return { deviceId: parsed.deviceId, jwtSecret: decrypted };
+            }
+          } catch {
+            // fall through if DPAPI decrypt fails
+          }
+        }
+        if (typeof parsed.jwtSecret === 'string' && parsed.jwtSecret.length >= 64) {
+          // Transparently migrate plaintext jwtSecret to DPAPI-encrypted storage
+          if (safeStorage.isEncryptionAvailable()) {
+            try {
+              const encrypted = safeStorage.encryptString(parsed.jwtSecret).toString('base64');
+              fs.writeFileSync(
+                HYBRID_CONFIG_PATH,
+                JSON.stringify({ deviceId: parsed.deviceId, jwtSecretEncrypted: encrypted }, null, 2)
+              );
+            } catch {
+              // preserve working identity if write fails
+            }
+          }
+          return { deviceId: parsed.deviceId, jwtSecret: parsed.jwtSecret };
+        }
       }
     }
   } catch {
@@ -109,7 +135,15 @@ function ensureHybridIdentity() {
     jwtSecret: crypto.randomBytes(48).toString('hex'),
   };
   fs.mkdirSync(path.dirname(HYBRID_CONFIG_PATH), { recursive: true });
-  fs.writeFileSync(HYBRID_CONFIG_PATH, JSON.stringify(identity, null, 2));
+  if (safeStorage.isEncryptionAvailable()) {
+    const encrypted = safeStorage.encryptString(identity.jwtSecret).toString('base64');
+    fs.writeFileSync(
+      HYBRID_CONFIG_PATH,
+      JSON.stringify({ deviceId: identity.deviceId, jwtSecretEncrypted: encrypted }, null, 2)
+    );
+  } else {
+    fs.writeFileSync(HYBRID_CONFIG_PATH, JSON.stringify(identity, null, 2));
+  }
   return identity;
 }
 
@@ -213,7 +247,12 @@ async function startLocalBackend() {
   const { serverUrl } = loadConfig();
 
   const childEnv = {
-    ...process.env,
+    PATH: process.env.PATH || '',
+    SystemRoot: process.env.SystemRoot || '',
+    COMSPEC: process.env.COMSPEC || '',
+    USERPROFILE: process.env.USERPROFILE || '',
+    APPDATA: process.env.APPDATA || '',
+    LOCALAPPDATA: process.env.LOCALAPPDATA || '',
     NODE_ENV: 'production',
     HYBRID_LOCAL_MODE: 'true',
     USE_EMBEDDED_SQLITE: 'true',
@@ -222,6 +261,7 @@ async function startLocalBackend() {
     PORT: '0',
     DEVICE_ID: identity.deviceId,
     JWT_SECRET: identity.jwtSecret,
+    KILIFI_DESKTOP_SECRET: DESKTOP_CAPABILITY_SECRET,
     SQLITE_DB_PATH: sqliteDbPath,
     PGLITE_DATA_DIR: pgliteDataDir,
     BACKUP_DIR: backupDir,
@@ -484,6 +524,46 @@ ipcMain.handle('get-hybrid-info', (event) => {
   };
 });
 
+ipcMain.handle('hybrid-enroll', async (event, payload) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: trustedOriginForIpc(),
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
+  if (!localOrigin) throw new Error('Local backend is not ready.');
+  const res = await fetch(`${localOrigin}/api/hybrid/enroll`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-kilifi-desktop-secret': DESKTOP_CAPABILITY_SECRET,
+    },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+});
+
+ipcMain.handle('hybrid-activate', async (event, payload) => {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: trustedOriginForIpc(),
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
+  if (!localOrigin) throw new Error('Local backend is not ready.');
+  const res = await fetch(`${localOrigin}/api/hybrid/activate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-kilifi-desktop-secret': DESKTOP_CAPABILITY_SECRET,
+    },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+});
+
 ipcMain.handle('retry-startup', async (event) => {
   assertTrustedIpcSender(event, {
     desktopDir: __dirname,
@@ -504,6 +584,29 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    const reqUrl = String(details.url || '');
+    const isHybridEnrollOrActivate =
+      Boolean(localOrigin) &&
+      (reqUrl === `${localOrigin}/api/hybrid/enroll` || reqUrl === `${localOrigin}/api/hybrid/activate`);
+    if (
+      isHybridEnrollOrActivate &&
+      mainWindow &&
+      details.webContentsId === mainWindow.webContents.id &&
+      details.frame &&
+      details.frame === mainWindow.webContents.mainFrame &&
+      (!details.initiator || details.initiator === localOrigin || details.initiator.startsWith('file://'))
+    ) {
+      callback({
+        requestHeaders: {
+          ...details.requestHeaders,
+          'x-kilifi-desktop-secret': DESKTOP_CAPABILITY_SECRET,
+        },
+      });
+      return;
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
   if (isProductionRemoteBlocked()) {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
       const url = String(details.url || '');

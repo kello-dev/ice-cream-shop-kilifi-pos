@@ -69,8 +69,13 @@ function assertTrustedIpcSender(event, options = {}) {
     throw new Error('Unauthorized IPC sender: missing sender frame.');
   }
 
-  if (mainWebContents && event.sender !== mainWebContents) {
-    throw new Error('Unauthorized IPC sender: unexpected webContents.');
+  if (mainWebContents) {
+    if (event.sender !== mainWebContents) {
+      throw new Error('Unauthorized IPC sender: unexpected webContents.');
+    }
+    if (mainWebContents.mainFrame && event.senderFrame !== mainWebContents.mainFrame) {
+      throw new Error('Unauthorized IPC sender: non-main frame rejected.');
+    }
   }
 
   const frameUrl = event.senderFrame.url;

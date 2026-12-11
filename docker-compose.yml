@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -17,13 +17,13 @@ services:
     depends_on:
       - postgres
     ports:
-      - '4000:4000'
+      - '127.0.0.1:4000:4000'
     environment:
       PORT: 4000
       NODE_ENV: production
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/kilifi_pos
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
-      CORS_ORIGIN: '*'
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set explicit CORS_ORIGIN}
       SEED_ADMIN_USERNAME: admin
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?Set SEED_ADMIN_PASSWORD}
       SEED_ADMIN_NAME: Kilifi Administrator

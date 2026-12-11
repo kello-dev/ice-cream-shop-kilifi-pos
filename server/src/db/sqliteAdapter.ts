@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,6 +79,8 @@ export class SqlitePoolAdapter implements DbPool {
   public readonly dialect = 'sqlite' as const;
   private savepointSeq = 0;
   private txDepth = 0;
+  private txMutex: Promise<void> = Promise.resolve();
+  private txContext = new AsyncLocalStorage<boolean>();
 
   constructor(private db: DatabaseSync) {}
 
@@ -111,6 +114,25 @@ export class SqlitePoolAdapter implements DbPool {
   }
 
   async transaction<T>(fn: (client: DbExecutor) => Promise<T>): Promise<T> {
+    if (this.txContext.getStore()) {
+      return this.runInTransaction(fn);
+    }
+
+    let release!: () => void;
+    const prev = this.txMutex;
+    this.txMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+
+    try {
+      return await this.txContext.run(true, () => this.runInTransaction(fn));
+    } finally {
+      release();
+    }
+  }
+
+  private async runInTransaction<T>(fn: (client: DbExecutor) => Promise<T>): Promise<T> {
     const isOuter = this.txDepth === 0;
     const spName = `sp_${++this.savepointSeq}`;
 

@@ -21,7 +21,7 @@ export function resolveWindowsInstallerState(rawUrl?: string | null): WindowsIns
   let validUrl: string | null = null;
 
   if (trimmed) {
-    if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
       validUrl = trimmed;
     } else {
       try {

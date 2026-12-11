@@ -130,7 +130,7 @@ export async function createVerifiedBackup(category: ClearCategory, actorId: str
     createdBy: actorId,
     category,
     tables: {
-      users: users.rows,
+      users: users.rows.map(({ password_hash: _ph, ...u }: any) => u),
       terminals: terminals.rows,
       categories: categories.rows,
       flavours: flavours.rows,
@@ -159,11 +159,18 @@ export async function createVerifiedBackup(category: ClearCategory, actorId: str
       daily_expenditures: dailyExpenditures.rows,
       opening_stock_snapshots: openingStockSnapshots.rows,
       settings: settings.rows,
-      pos_devices: posDevices.rows,
-      device_offline_enrollments: deviceOfflineEnrollments.rows,
+      pos_devices: posDevices.rows.map(({ device_token_hash: _dt, ...d }: any) => d),
+      device_offline_enrollments: deviceOfflineEnrollments.rows.map(
+        ({ offline_verifier_hash: _ov, ...e }: any) => e
+      ),
       stock_discrepancies: stockDiscrepancies.rows,
       sync_outbox: syncOutbox.rows,
-      sync_state: syncState.rows,
+      sync_state: syncState.rows.filter(
+        (s: any) =>
+          s.key !== 'device_config' &&
+          s.key !== 'staff_offline_tokens_v1' &&
+          s.key !== 'pending_activation_request'
+      ),
       audit_logs: auditLogs.rows,
       products_stock_snapshot: products.rows.map((p: any) => ({
         id: p.id,
@@ -233,7 +240,7 @@ dataManagementRouter.get('/summary', async (_req, res, next) => {
 
 const clearSchema = z.object({
   category: z.enum(CLEAR_CATEGORIES),
-  password: z.string().min(1, 'Administrator password is required'),
+  password: z.string().min(1, 'Administrator password is required').max(256),
   confirmed: z.literal(true),
 });
 
@@ -461,7 +468,12 @@ dataManagementRouter.get('/backups', dataMgmtRateLimiter, (_req, res) => {
 
 dataManagementRouter.post('/backups/:filename/verify', dataMgmtRateLimiter, (req, res, next) => {
   try {
-    const filename = path.basename(String(req.params.filename));
+    const rawName = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9._-]+\.json$/.test(rawName)) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    const filename = path.basename(rawName);
     const filePath = path.join(getBackupDir(), filename);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Backup file not found' });
@@ -543,7 +555,7 @@ const RESTORE_TABLE_SPECS: readonly RestoreTableSpec[] = [
 const RESTORE_ALLOWED_TABLES = RESTORE_TABLE_SPECS.map((s) => s.table);
 
 const restoreSchema = z.object({
-  password: z.string().min(1, 'Administrator password is required'),
+  password: z.string().min(1, 'Administrator password is required').max(256),
   confirmed: z.literal(true),
 });
 
@@ -591,7 +603,16 @@ async function restoreTableRows(
     if (!row || typeof row !== 'object' || Array.isArray(row)) {
       throw Object.assign(new Error(`Invalid row structure in backup table ${tableName}`), { statusCode: 400 });
     }
-    const cols = Object.keys(row);
+    const effectiveRow =
+      tableName === 'users' && !Object.prototype.hasOwnProperty.call(row, 'password_hash')
+        ? { ...row, password_hash: '!REDACTED_LOCKED!', is_active: false }
+        : tableName === 'pos_devices' && !Object.prototype.hasOwnProperty.call(row, 'device_token_hash')
+        ? { ...row, device_token_hash: '!REDACTED_REVOKED!', is_active: false }
+        : tableName === 'device_offline_enrollments' &&
+          !Object.prototype.hasOwnProperty.call(row, 'offline_verifier_hash')
+        ? { ...row, offline_verifier_hash: '!REDACTED_REVOKED!' }
+        : row;
+    const cols = Object.keys(effectiveRow);
     if (cols.length === 0) continue;
     for (const col of cols) {
       if (!allowedCols.has(col)) {
@@ -605,9 +626,9 @@ async function restoreTableRows(
       if (tableName === 'open_orders' && col === 'discount_authorization_jti') {
         return null;
       }
-      return jsonColumns.includes(col) && row[col] !== null && typeof row[col] === 'object'
-        ? JSON.stringify(row[col])
-        : row[col];
+      return jsonColumns.includes(col) && effectiveRow[col] !== null && typeof effectiveRow[col] === 'object'
+        ? JSON.stringify(effectiveRow[col])
+        : effectiveRow[col];
     });
     await tx.query(
       `INSERT INTO ${tableName} (${cols.join(',')}) VALUES (${placeholders}) ON CONFLICT (${conflictKey}) DO NOTHING`,
@@ -777,7 +798,12 @@ dataManagementRouter.post('/backups/:filename/restore', dataMgmtRateLimiter, asy
       return;
     }
 
-    const filename = path.basename(String(req.params.filename));
+    const rawName = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9._-]+\.json$/.test(rawName)) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    const filename = path.basename(rawName);
     const filePath = path.join(getBackupDir(), filename);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: 'Backup file not found' });

@@ -14,8 +14,14 @@ import { hashPassword, verifyPassword } from '../utils/password.js';
 import { recordAudit } from '../utils/audit.js';
 import { DISCOUNT_AUTH_TTL_SECONDS, signDiscountAuthToken } from '../utils/discountAuth.js';
 import { escapeHtml } from '../utils/validation.js';
-import { getHybridDeviceConfig, isHybridLocalEnabled } from '../services/hybridSyncService.js';
+import {
+  getHybridDeviceConfig,
+  isHybridLocalEnabled,
+  saveStaffOfflineAuthToken,
+} from '../services/hybridSyncService.js';
 import { assertAcceptanceNetworkAllowed, createAcceptanceGuardedFetch } from '../security/acceptanceNetworkPolicy.js';
+import { createSsrfGuardedFetch, validateRemoteCentralUrl } from '../security/remoteUrlPolicy.js';
+import { signOfflineStaffAuthToken } from '../utils/offlineStaffAuth.js';
 
 export const authRouter = Router();
 
@@ -39,7 +45,7 @@ const authRateLimiter = createRateLimiter({
 
 const loginSchema = z.object({
   username: z.string().trim().min(1).max(64),
-  password: z.string().min(1),
+  password: z.string().min(1).max(256),
   terminalId: z.string().trim().max(64).optional(),
   terminalName: z.string().trim().max(100).optional(),
 });
@@ -68,23 +74,28 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
       if (configuredRemoteUrl) {
         let baseUrl: string;
         try {
-          baseUrl = await assertAcceptanceNetworkAllowed(configuredRemoteUrl);
+          baseUrl = validateRemoteCentralUrl(await assertAcceptanceNetworkAllowed(configuredRemoteUrl));
         } catch (policyErr: any) {
           res.status(403).json({
-            error: policyErr?.message || 'Blocked by acceptance network policy.',
+            error: policyErr?.message || 'Blocked by network security policy.',
             code: 'ACCEPTANCE_NETWORK_BLOCKED',
           });
           return;
         }
 
-        const guardedFetch = createAcceptanceGuardedFetch(fetch);
+        const guardedFetch = createAcceptanceGuardedFetch(createSsrfGuardedFetch(fetch));
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5000);
         let centralRes: Response | null = null;
         try {
+          const forwardHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (cfg?.deviceId && cfg?.deviceToken && !cfg.revoked) {
+            forwardHeaders['x-device-id'] = cfg.deviceId;
+            forwardHeaders['x-device-token'] = cfg.deviceToken;
+          }
           centralRes = await guardedFetch(`${baseUrl}/api/auth/login`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: forwardHeaders,
             body: JSON.stringify({ username, password, terminalId, terminalName }),
             signal: controller.signal,
           });
@@ -220,6 +231,9 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
           }
 
           const token = signAuthToken({ id: cu.id, role: cu.role, token_version: localTv });
+          if (typeof centralBody?.offlineStaffAuthToken === 'string' && centralBody.offlineStaffAuthToken) {
+            await saveStaffOfflineAuthToken(cu.id, centralBody.offlineStaffAuthToken);
+          }
           await recordAudit({
             actorId: cu.id,
             action: 'USER_LOGIN',
@@ -286,8 +300,14 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
     }
 
     if (process.env.HYBRID_LOCAL_MODE === 'true' || env.hybridLocalMode) {
-      const enrollRes = await getDb().query<{ expires_at: string; revoked_at: string | null }>(
-        `SELECT expires_at, revoked_at FROM device_offline_enrollments
+      const cfg = await getHybridDeviceConfig();
+      const enrollRes = await getDb().query<{
+        device_id: string;
+        offline_verifier_hash: string;
+        expires_at: string;
+        revoked_at: string | null;
+      }>(
+        `SELECT device_id, offline_verifier_hash, expires_at, revoked_at FROM device_offline_enrollments
          WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
         [user.id]
       );
@@ -298,6 +318,35 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
         });
         return;
       }
+      if (cfg?.deviceId && cfg?.deviceToken) {
+        let parsedVerifier: { alg?: string; hash?: string; binding?: string } | null = null;
+        try {
+          parsedVerifier = JSON.parse(enrollment.offline_verifier_hash);
+        } catch {
+          parsedVerifier = null;
+        }
+        const tokenHash = crypto.createHash('sha256').update(cfg.deviceToken).digest('hex');
+        const expectedBinding =
+          parsedVerifier?.hash
+            ? crypto
+                .createHmac('sha256', tokenHash)
+                .update(`${cfg.deviceId}:${user.id}:${parsedVerifier.hash}`)
+                .digest('hex')
+            : '';
+        const bindingValid =
+          Boolean(parsedVerifier?.binding) &&
+          expectedBinding.length === String(parsedVerifier?.binding || '').length &&
+          crypto.timingSafeEqual(
+            Buffer.from(expectedBinding, 'utf8'),
+            Buffer.from(String(parsedVerifier?.binding || ''), 'utf8')
+          );
+        if (!parsedVerifier || parsedVerifier.alg !== 'pghash+hmac-v1' || !bindingValid) {
+          res.status(401).json({
+            error: 'Offline credential binding is invalid for this device. Please connect to the central server.',
+          });
+          return;
+        }
+      }
     }
 
     if (terminalId) {
@@ -307,6 +356,42 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
          ON CONFLICT (terminal_code) DO UPDATE SET last_seen_at = NOW()`,
         [terminalId, terminalName || `Terminal ${terminalId}`]
       );
+    }
+
+    let offlineStaffAuthToken: string | undefined;
+    if (!isHybridLocalEnabled()) {
+      const devId = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
+      const devTok = typeof req.headers['x-device-token'] === 'string' ? req.headers['x-device-token'].trim() : '';
+      if (devId && devTok && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(devId)) {
+        const devRes = await getDb().query<{ id: string; device_token_hash: string; is_active: boolean; revoked_at: string | null }>(
+          'SELECT id, device_token_hash, is_active, revoked_at FROM pos_devices WHERE id = $1',
+          [devId]
+        );
+        const dev = devRes.rows[0];
+        const tokHash = crypto.createHash('sha256').update(devTok).digest('hex');
+        if (
+          dev &&
+          dev.is_active &&
+          !dev.revoked_at &&
+          tokHash.length === dev.device_token_hash.length &&
+          crypto.timingSafeEqual(Buffer.from(tokHash, 'utf8'), Buffer.from(dev.device_token_hash, 'utf8'))
+        ) {
+          const newExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+          await getDb().query(
+            `UPDATE device_offline_enrollments
+             SET expires_at = $3, revoked_at = NULL, updated_at = NOW()
+             WHERE device_id = $1 AND user_id = $2`,
+            [dev.id, user.id, newExpiry]
+          );
+          offlineStaffAuthToken = signOfflineStaffAuthToken({
+            userId: user.id,
+            deviceId: dev.id,
+            role: user.role,
+            tokenVersion: Number(user.token_version ?? 1),
+            expiresAt: newExpiry,
+          });
+        }
+      }
     }
 
     const token = signAuthToken({ id: user.id, role: user.role, token_version: user.token_version });
@@ -320,7 +405,7 @@ authRouter.post('/login', authIpRateLimiter, authRateLimiter, async (req, res, n
     });
 
     const { password_hash: _, token_version: _tv, ...safeUser } = user;
-    res.json({ token, user: safeUser });
+    res.json({ token, user: safeUser, ...(offlineStaffAuthToken ? { offlineStaffAuthToken } : {}) });
   } catch (err) {
     next(err);
   }
@@ -350,8 +435,8 @@ authRouter.post('/logout', requireAuth, async (req, res, next) => {
 });
 
 const authorizeDiscountSchema = z.object({
-  username: z.string().trim().min(1),
-  password: z.string().min(1),
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(1).max(256),
   targetType: z.enum(['SALE', 'ORDER']),
   clientTxId: z.string().uuid().optional(),
   orderId: z.string().uuid().optional(),

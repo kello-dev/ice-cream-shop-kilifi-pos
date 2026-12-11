@@ -166,6 +166,7 @@ expendituresRouter.post('/', async (req, res, next) => {
           receiptReference: d.receiptReference ?? undefined,
           notes: d.notes ?? undefined,
           expenseDate: new Date().toISOString(),
+          actorId: req.user!.id,
         });
       }
 

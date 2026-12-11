@@ -89,8 +89,10 @@ export function buildPgSslConfig(
   }
 
   const sslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase();
-  if (sslMode === 'disable') {
-    throw new Error('Insecure PostgreSQL TLS configuration: sslmode=disable is not permitted in production.');
+  if (sslMode === 'disable' || sslMode === 'no-verify' || sslMode === 'allow' || sslMode === 'prefer') {
+    throw new Error(
+      `Insecure PostgreSQL TLS configuration: sslmode=${sslMode} is not permitted in production.`
+    );
   }
 
   if (rawCa !== undefined) {

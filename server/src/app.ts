@@ -55,6 +55,16 @@ export function createApp() {
       },
     })
   );
+  if (env.nodeEnv === 'production' && !env.hybridLocalMode && process.env.HYBRID_LOCAL_MODE !== 'true') {
+    app.use((req, res, next) => {
+      const forwardedProto = req.headers['x-forwarded-proto'];
+      if (forwardedProto === 'http' && req.headers.host) {
+        res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+        return;
+      }
+      next();
+    });
+  }
   app.use(
     cors(
       env.corsOrigin === '*'

@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('kilifiDesktop', {
   retryConnect: () => ipcRenderer.invoke('retry-connect'),
   openSetup: () => ipcRenderer.invoke('open-setup'),
   getHybridInfo: () => ipcRenderer.invoke('get-hybrid-info'),
+  hybridEnroll: (payload) => ipcRenderer.invoke('hybrid-enroll', payload),
+  hybridActivate: (payload) => ipcRenderer.invoke('hybrid-activate', payload),
   retryStartup: () => ipcRenderer.invoke('retry-startup'),
   onStartupError: (cb) => {
     if (typeof cb !== 'function') return;

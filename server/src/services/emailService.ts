@@ -33,6 +33,7 @@ export function hashEmailToken(rawToken: string): string {
 }
 
 export function isEmailDeliveryConfigured(): boolean {
+  if (env.email.provider === 'disabled') return false;
   return Boolean(env.email.resendApiKey);
 }
 
@@ -46,7 +47,7 @@ export async function sendTransactionalEmail(mail: OutboundEmail): Promise<{ del
     return { delivered: false };
   }
 
-  if (env.email.resendApiKey) {
+  if (env.email.provider !== 'disabled' && env.email.resendApiKey) {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
@@ -60,6 +61,7 @@ export async function sendTransactionalEmail(mail: OutboundEmail): Promise<{ del
         text: mail.text,
         html: mail.html,
       }),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       console.error(`Email delivery failed with status ${res.status}`);

@@ -14,8 +14,13 @@ server/data/
 server/backups/
 /backups/
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
 *.db
+*.exe
+*.blockmap
+desktop/.stage-*
 *.dump
 *.sql.gz
 *.bak

@@ -56,7 +56,10 @@ describe('Offline-First Sync, Split Bills, M-Pesa Offline Resume & Purchase Expo
       .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
     product = catRes.body.products.find((p: any) => p.requires_flavour) || catRes.body.products[0];
-    flavour = catRes.body.flavours[0];
+    flavour =
+      (product.flavour_id
+        ? catRes.body.flavours.find((f: any) => f.id === product.flavour_id)
+        : null) || catRes.body.flavours[0];
 
     const supRes = await request(app)
       .post('/api/purchases/suppliers')

@@ -338,6 +338,7 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
           actualClosingCash: parsed.data.actualClosingCash,
           closingNotes: parsed.data.closingNotes ?? undefined,
           closedAt: updated.rows[0].closed_at || new Date().toISOString(),
+          actorId: req.user!.id,
         });
       }
 

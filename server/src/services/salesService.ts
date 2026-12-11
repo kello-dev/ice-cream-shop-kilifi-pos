@@ -73,6 +73,7 @@ export interface CreateSaleInput {
   inHouseStatus?: 'PAID' | 'UNPAID';
   inHousePaidMethod?: 'CASH' | 'MPESA';
   createdOffline?: boolean;
+  isTrustedDeviceOfflineSync?: boolean;
   deviceId?: string | null;
   soldAt?: string;
 }
@@ -518,6 +519,7 @@ export async function processSale(
       shortageAmount: number;
     }> = [];
 
+    let requiresPriceReductionAuthAmount = 0;
     const orderedItems = [...input.items].sort((a, b) => a.productId.localeCompare(b.productId));
 
     for (const item of orderedItems) {
@@ -566,24 +568,50 @@ export async function processSale(
 
       let unitPrice = catalogUnitPrice;
       if (input.createdOffline && item.unitPrice !== undefined && Number(item.unitPrice) !== catalogUnitPrice) {
-        unitPrice = Number(item.unitPrice);
+        const suppliedPrice = Number(item.unitPrice);
+        if (!Number.isFinite(suppliedPrice) || suppliedPrice < 0) {
+          throw new ServiceError(400, `Invalid unit price for ${prod.name}`);
+        }
+        const isPrivilegedActor = actor.role === 'ADMIN' || actor.can_authorize_discounts;
+        if (!input.isTrustedDeviceOfflineSync) {
+          if (suppliedPrice === 0 && catalogUnitPrice > 0 && !isPrivilegedActor) {
+            if (!input.discountAuthToken) {
+              throw new ServiceError(403, `Unauthorized zero-price override for ${prod.name}`);
+            }
+            requiresPriceReductionAuthAmount = Number(
+              (requiresPriceReductionAuthAmount + catalogUnitPrice * item.quantity).toFixed(2)
+            );
+          }
+        } else {
+          if (suppliedPrice === 0 && catalogUnitPrice > 0 && !isPrivilegedActor) {
+            if (!input.discountAuthToken) {
+              throw new ServiceError(
+                403,
+                `Zero-price item (${prod.name}) requires discount authorization`,
+                'NEEDS_DISCOUNT_APPROVAL'
+              );
+            }
+            requiresPriceReductionAuthAmount = Number(
+              (requiresPriceReductionAuthAmount + catalogUnitPrice * item.quantity).toFixed(2)
+            );
+          }
+        }
+        unitPrice = suppliedPrice;
         syncNotes.push(
           `Price drift on ${prod.name}: offline KSh ${unitPrice} vs catalog KSh ${catalogUnitPrice}`
         );
       }
 
-      let flavourId = item.flavourId ?? prod.flavour_id ?? null;
+      const flavourId = prod.flavour_id ?? item.flavourId ?? null;
       let flavourName = prod.flavour_name ?? null;
-
-      if (item.flavourId && item.flavourId !== prod.flavour_id) {
+      if (flavourId && !prod.flavour_id) {
         const flavRes = await tx.query<{ id: string; name: string }>(
           'SELECT id, name FROM flavours WHERE id = $1 FOR UPDATE',
-          [item.flavourId]
+          [flavourId]
         );
         if (!flavRes.rows[0]) {
-          throw new ServiceError(400, `Flavour not found: ${item.flavourId}`);
+          throw new ServiceError(400, `Flavour not found: ${flavourId}`);
         }
-        flavourId = flavRes.rows[0].id;
         flavourName = flavRes.rows[0].name;
       }
 
@@ -657,6 +685,58 @@ export async function processSale(
       }
     }
 
+    if (requiresPriceReductionAuthAmount > 0) {
+      const effectiveReduction = Number((discountAmount + requiresPriceReductionAuthAmount).toFixed(2));
+      const claims = input.discountAuthToken ? verifyDiscountAuthToken(input.discountAuthToken) : null;
+      if (
+        !claims ||
+        claims.targetType !== 'SALE' ||
+        claims.clientTxId !== clientTxId ||
+        claims.cashierId !== actor.id ||
+        effectiveReduction > claims.maxDiscountAmount
+      ) {
+        throw new ServiceError(
+          403,
+          'Price reduction exceeds or lacks valid discount authorization',
+          input.isTrustedDeviceOfflineSync ? 'NEEDS_DISCOUNT_APPROVAL' : undefined
+        );
+      }
+      if (!consumedDiscountJti) {
+        if (!(await isAuthorizerActiveAndPrivileged(tx, claims.authorizerId))) {
+          throw new ServiceError(
+            403,
+            'Discount authorizer account is inactive or lacks permission',
+            input.isTrustedDeviceOfflineSync ? 'NEEDS_DISCOUNT_APPROVAL' : undefined
+          );
+        }
+        const consumeRes = await tx.query<{ jti: string }>(
+          `UPDATE discount_authorizations
+           SET consumed_at = NOW()
+           WHERE jti = $1
+             AND target_type = 'SALE'
+             AND bound_client_tx_id = $2
+             AND bound_order_id IS NULL
+             AND cashier_id = $3
+             AND authorizer_id = $4
+             AND max_discount_amount >= $5
+             AND expires_at > NOW()
+             AND consumed_at IS NULL
+             AND revoked_at IS NULL
+           RETURNING jti`,
+          [claims.jti, clientTxId, actor.id, claims.authorizerId, effectiveReduction]
+        );
+        if ((consumeRes.rowCount ?? 0) === 0) {
+          throw new ServiceError(
+            403,
+            'Discount authorization is expired, revoked, or already used',
+            input.isTrustedDeviceOfflineSync ? 'NEEDS_DISCOUNT_APPROVAL' : undefined
+          );
+        }
+        discountAuthorizerId = claims.authorizerId;
+        consumedDiscountJti = claims.jti;
+      }
+    }
+
     if (discountAmount > subtotal) {
       throw new ServiceError(400, 'Discount cannot exceed subtotal');
     }
@@ -722,7 +802,7 @@ export async function processSale(
         .reduce((s, p) => s + Number(p.amount), 0)
         .toFixed(2)
     );
-    const saleStatus = settledImmediate >= totalAmount ? 'COMPLETED' : 'PENDING_PAYMENT';
+    const saleStatus = settledImmediate >= totalAmount - 0.01 ? 'COMPLETED' : 'PENDING_PAYMENT';
     const syncStatus = syncNotes.length > 0 ? 'CONFLICT' : 'SYNCED';
 
     for (const leg of paymentLegs) {

@@ -23,11 +23,14 @@ function safeTokenEqual(a: string, b: string): boolean {
 
 function verifyWebhookToken(req: Request): boolean {
   if (!env.daraja.webhookToken) {
-    if (env.nodeEnv === 'production') {
-      console.error('Security rejection: DARAJA_WEBHOOK_TOKEN is not configured in production.');
-      return false;
+    if (
+      env.nodeEnv === 'test' ||
+      process.env.DARAJA_ALLOW_UNAUTHENTICATED_WEBHOOKS_FOR_TEST === 'true'
+    ) {
+      return true;
     }
-    return true;
+    console.error('Security rejection: DARAJA_WEBHOOK_TOKEN is not configured.');
+    return false;
   }
   const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
   const headerToken = typeof req.headers['x-daraja-token'] === 'string' ? req.headers['x-daraja-token'] : '';
@@ -906,6 +909,7 @@ paymentsRouter.post('/:id/settle-in-house', requireRole('ADMIN', 'MANAGER'), asy
           transactionReference: normalizedSettlementRef ?? undefined,
           notes: parsed.data.notes ?? undefined,
           settledAt: new Date().toISOString(),
+          actorId: req.user!.id,
         });
       }
 

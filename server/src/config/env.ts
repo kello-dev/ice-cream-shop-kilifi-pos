@@ -21,6 +21,13 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
         'Production configuration error: SEED_ADMIN_PASSWORD must be set and at least 16 characters long.'
       );
     }
+    if (!hybridLocalMode && source.CORS_ORIGIN?.trim() === '*') {
+      throw new Error('Production configuration error: wildcard CORS_ORIGIN=* is not permitted.');
+    }
+    const rawRecoveryKey = source.ACTIVATION_RECOVERY_KEY?.trim() || '';
+    if (rawRecoveryKey && !/^[0-9a-fA-F]{64}$/.test(rawRecoveryKey) && Buffer.from(rawRecoveryKey, 'base64').length !== 32) {
+      throw new Error('Production configuration error: ACTIVATION_RECOVERY_KEY must be a 32-byte key.');
+    }
   }
 
   return {
@@ -30,6 +37,7 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
     hybridLocalMode,
     deviceId: source.DEVICE_ID?.trim() || '',
     remoteServerUrl: source.REMOTE_SERVER_URL?.trim() || '',
+    activationRecoveryKey: source.ACTIVATION_RECOVERY_KEY?.trim() || '',
     appVersion: source.APP_VERSION?.trim() || '1.0.0',
     pgliteDataDir: source.PGLITE_DATA_DIR?.trim() || './.pglite-data',
     sqliteDbPath: source.SQLITE_DB_PATH?.trim() || './.sqlite-data/kilifi-pos.sqlite',

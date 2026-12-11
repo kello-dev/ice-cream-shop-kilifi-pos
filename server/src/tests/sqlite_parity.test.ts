@@ -64,14 +64,14 @@ describe('SQLite Embedded Engine Parity', () => {
     expect(out).not.toContain('::uuid[]');
   });
 
-  it('reports dbEngine=sqlite and has all 21 schema_migrations recorded', async () => {
+  it('reports dbEngine=sqlite and has all 22 schema_migrations recorded', async () => {
     const statusRes = await request(app).get('/api/hybrid/status');
     expect(statusRes.status).toBe(200);
     expect(statusRes.body.dbEngine).toBe('sqlite');
     expect(statusRes.body.hasLocalUsers).toBe(true);
 
     const migRes = await db.query<{ count: number }>('SELECT COUNT(*) AS count FROM schema_migrations');
-    expect(Number(migRes.rows[0]?.count)).toBe(21);
+    expect(Number(migRes.rows[0]?.count)).toBe(22);
   });
 
   it('supports shift, sale, purchase, expenditure, stock adjustment, in-house settlement, reports, and backup', async () => {
