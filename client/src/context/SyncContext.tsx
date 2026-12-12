@@ -483,12 +483,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshHybridStatus();
-    if (!user) return;
+  }, [user, refreshHybridStatus]);
+
+  useEffect(() => {
+    if (!user || !hybridStatus?.hybridMode) return;
     const hybridTimer = window.setInterval(() => {
       refreshHybridStatus();
     }, 20000);
     return () => window.clearInterval(hybridTimer);
-  }, [user, refreshHybridStatus]);
+  }, [user, hybridStatus?.hybridMode, refreshHybridStatus]);
 
   useEffect(() => {
     const handleOnline = () => {

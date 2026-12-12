@@ -95,6 +95,10 @@ export function PosPage() {
   const [activeOrderRef, setActiveOrderRef] = useState<string | null>(null);
   const [customerLabel, setCustomerLabel] = useState('');
   const [orderSaving, setOrderSaving] = useState(false);
+  const [cancelTargetOrder, setCancelTargetOrder] = useState<OpenOrder | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelError, setCancelError] = useState('');
+  const [cancellingOrder, setCancellingOrder] = useState(false);
 
   // Discount state (Admin or authorized Manager only)
   const [draftClientTxId, setDraftClientTxId] = useState<string>(() => uuidv4());
@@ -467,22 +471,42 @@ export function PosPage() {
     setCheckoutError('');
   };
 
-  const handleCancelOpenOrder = async (ord: OpenOrder) => {
-    const reason = window.prompt(`Reason for cancelling ${ord.order_reference}:`);
-    if (!reason || reason.trim().length < 3) return;
+  const handleCancelOpenOrder = (ord: OpenOrder) => {
+    setCancelError('');
+    setCancelReason('');
+    setCancelTargetOrder(ord);
+  };
+
+  const handleConfirmCancelOrder = async () => {
+    if (!cancelTargetOrder || cancellingOrder) return;
+    const trimmedReason = cancelReason.trim();
+    if (trimmedReason.length < 3) {
+      setCancelError('Please enter a cancellation reason (at least 3 characters).');
+      return;
+    }
+    if (!cancelTargetOrder.id.startsWith('local-') && !navigator.onLine) {
+      setCancelError('Server open orders can only be cancelled while online.');
+      return;
+    }
+    setCancellingOrder(true);
+    setCancelError('');
     try {
-      if (ord.id.startsWith('local-') || !navigator.onLine) {
-        await removeLocalOpenOrder(ord.id);
+      if (cancelTargetOrder.id.startsWith('local-')) {
+        await removeLocalOpenOrder(cancelTargetOrder.id);
       } else {
-        await apiRequest(`/orders/${ord.id}/cancel`, {
+        await apiRequest(`/orders/${cancelTargetOrder.id}/cancel`, {
           method: 'POST',
-          body: JSON.stringify({ reason: reason.trim() }),
+          body: JSON.stringify({ reason: trimmedReason }),
         });
       }
-      if (activeOrderId === ord.id) resetActiveCart();
+      if (activeOrderId === cancelTargetOrder.id) resetActiveCart();
+      setCancelTargetOrder(null);
+      setCancelReason('');
       await loadOpenOrders();
     } catch (err: any) {
-      setCheckoutError(err?.message || 'Unable to cancel order');
+      setCancelError(err?.message || 'Unable to cancel order');
+    } finally {
+      setCancellingOrder(false);
     }
   };
 
@@ -991,9 +1015,23 @@ export function PosPage() {
             Open Orders ({openOrders.length})
           </button>
           {activeOrderRef && (
-            <span className="rounded-full bg-kilifi-pink-light px-3 py-1 text-xs font-semibold text-kilifi-pink">
-              Editing: {activeOrderRef} {customerLabel ? `(${customerLabel})` : ''}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-kilifi-pink-light px-3 py-1 text-xs font-semibold text-kilifi-pink">
+                Editing: {activeOrderRef} {customerLabel ? `(${customerLabel})` : ''}
+              </span>
+              {activeOrderId && (user?.role === 'ADMIN' || user?.role === 'MANAGER') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const found = openOrders.find((o) => o.id === activeOrderId);
+                    if (found) handleCancelOpenOrder(found);
+                  }}
+                  className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
+                >
+                  Cancel Order
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -1288,14 +1326,6 @@ export function PosPage() {
                   - KSh {discountAmount.toLocaleString()}
                 </span>
               </div>
-              {taxAmount > 0 && (
-                <div className="flex justify-between text-xs text-kilifi-chocolate-soft">
-                  <span>
-                    {settings.tax_config.label} ({taxRate}%{settings.tax_config.inclusive ? ' incl.' : ''})
-                  </span>
-                  <span>KSh {taxAmount.toLocaleString()}</span>
-                </div>
-              )}
               <div className="flex justify-between text-lg font-bold text-kilifi-chocolate pt-2 border-t border-kilifi-cream-border">
                 <span>Total</span>
                 <span>KSh {totalAmount.toLocaleString()}</span>
@@ -1880,6 +1910,70 @@ export function PosPage() {
                 className="rounded-xl bg-kilifi-pink px-4 py-2 text-sm font-semibold text-white hover:bg-kilifi-pink-dark"
               >
                 Apply Discount
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cancelTargetOrder && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => !cancellingOrder && setCancelTargetOrder(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-kilifi-cream-border bg-white p-5 shadow-xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-base text-kilifi-chocolate">Cancel Open Order</h3>
+                <p className="text-xs text-kilifi-chocolate-soft mt-0.5">
+                  {cancelTargetOrder.order_reference} • {cancelTargetOrder.status}
+                </p>
+              </div>
+              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                KSh {cancelTargetOrder.total_amount.toLocaleString()}
+              </span>
+            </div>
+            <p className="text-xs text-kilifi-chocolate-soft">
+              Cancel this uncompleted order ({cancelTargetOrder.items.reduce((s, i) => s + i.quantity, 0)} item(s))? This action is audited and does not delete historical records or create refunds.
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-kilifi-chocolate mb-1">
+                Cancellation Reason (required)
+              </label>
+              <input
+                type="text"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="e.g. Customer changed mind"
+                maxLength={240}
+                className="w-full rounded-xl border border-kilifi-cream-border bg-kilifi-cream px-3 py-2 text-sm focus:border-red-400 focus:outline-none"
+                disabled={cancellingOrder}
+              />
+            </div>
+            {cancelError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                {cancelError}
+              </div>
+            )}
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setCancelTargetOrder(null)}
+                disabled={cancellingOrder}
+                className="w-full sm:w-auto rounded-xl border border-kilifi-cream-border px-4 py-2 text-sm font-medium text-kilifi-chocolate-soft hover:bg-kilifi-cream-warm disabled:opacity-50"
+              >
+                Keep Order
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCancelOrder}
+                disabled={cancellingOrder || cancelReason.trim().length < 3}
+                className="w-full sm:w-auto rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {cancellingOrder ? 'Cancelling...' : 'Confirm Cancel Order'}
               </button>
             </div>
           </div>

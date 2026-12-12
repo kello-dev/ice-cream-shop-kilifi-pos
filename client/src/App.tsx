@@ -4,10 +4,12 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
-import { TerminalActivationPage } from './pages/TerminalActivationPage';
-import { PosPage } from './pages/PosPage';
 import { UserRole } from './types';
 
+const TerminalActivationPage = lazy(() =>
+  import('./pages/TerminalActivationPage').then((m) => ({ default: m.TerminalActivationPage }))
+);
+const PosPage = lazy(() => import('./pages/PosPage').then((m) => ({ default: m.PosPage })));
 const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })));
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })));
 const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })));

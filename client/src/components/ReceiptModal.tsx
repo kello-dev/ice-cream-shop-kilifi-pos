@@ -245,12 +245,6 @@ export function ReceiptModal({
                 <span>- KSh {receipt.discountAmount.toLocaleString()}</span>
               </div>
             )}
-            {receipt.taxAmount > 0 && (
-              <div className="flex justify-between">
-                <span>Tax ({receipt.taxRate}%):</span>
-                <span>KSh {receipt.taxAmount.toLocaleString()}</span>
-              </div>
-            )}
             <div className="flex justify-between text-base font-bold border-t border-dashed border-kilifi-chocolate/30 pt-2 mt-2">
               <span>TOTAL:</span>
               <span>KSh {receipt.totalAmount.toLocaleString()}</span>
