@@ -100,7 +100,7 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
     expect(enroll2.status).toBe(201);
     otherDeviceId = enroll2.body.deviceId;
     otherDeviceToken = enroll2.body.deviceToken;
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await centralDb?.close().catch(() => {});
@@ -907,6 +907,38 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
       setDb(centralDb);
     }
   });
+
+  it('POST-INSTALL-01: runHybridSync handles "undefined" / empty snapshot bodies safely and preserves outbox', async () => {
+    const sqPath = path.join(tmpDir, 'bad-json.sqlite');
+    const sqPool = await createEmbeddedSqlitePool(sqPath);
+    setDb(sqPool);
+    await runMigrations();
+    await saveHybridDeviceConfig({
+      deviceId,
+      deviceName: 'COUNTER-1',
+      terminalCode: 'COUNTER-1',
+      deviceToken,
+      remoteServerUrl: 'http://127.0.0.1:4999',
+      enrolledAt: new Date().toISOString(),
+      revoked: false,
+    });
+
+    const origAllowLocal = process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+    process.env.ALLOW_LOCAL_HTTP_CENTRAL = 'true';
+    try {
+      const badFetch = (async () =>
+        new Response('undefined', { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+      const res = await runHybridSync(badFetch);
+      expect(res.status).toBe('ERROR');
+      expect(res.error).toMatch(/Empty or undefined response body from Central snapshot/);
+    } finally {
+      if (origAllowLocal === undefined) delete process.env.ALLOW_LOCAL_HTTP_CENTRAL;
+      else process.env.ALLOW_LOCAL_HTTP_CENTRAL = origAllowLocal;
+      await sqPool.close();
+      setDb(centralDb);
+    }
+  });
+
   it('IMG-SYNC-01: snapshot includes image_url and description and applySnapshotToLocalDb persists static and data:image URLs in SQLite without clobbering pending outbox stock', async () => {
     const customImg =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -974,6 +1006,239 @@ describe('Phase 0 Security Remediation: Sync Auth, Offline Staff Credentials & P
       );
       expect(afterNull.rows[0]?.image_url).toBeNull();
       expect(afterNull.rows[0]?.description).toBeNull();
+    } finally {
+      await sqPool.close();
+      setDb(centralDb);
+    }
+  });
+
+  it('PURCHASE-SYNC-01: snapshot exposes productPurchases only to ADMIN/MANAGER and omits them for CASHIER and device-only sync', async () => {
+    const centralPurchaseId = crypto.randomUUID();
+    const centralClientPurchaseId = crypto.randomUUID();
+    await centralDb.query(
+      `INSERT INTO product_purchases (
+         id, product_id, client_purchase_id, packets_purchased, scoops_per_packet_snapshot,
+         total_scoops_received, subtotal, vat_rate, vat_amount, vat_treatment,
+         total_cost, cost_per_scoop, purchase_date, notes, actor_id, status
+       ) VALUES ($1, $2, $3, 3, 23, 69, 900, 0, 0, 'EXEMPT', 900, 13.0435, NOW(), 'Central test purchase', $4, 'ACTIVE')`,
+      [centralPurchaseId, productId, centralClientPurchaseId, adminId]
+    );
+
+    const adminSnap = await request(app)
+      .get('/api/sync/snapshot')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(adminSnap.status).toBe(200);
+    expect(Array.isArray(adminSnap.body.productPurchases)).toBe(true);
+    expect(adminSnap.body.productPurchases.some((p: any) => p.id === centralPurchaseId)).toBe(true);
+
+    const freshMgrId = crypto.randomUUID();
+    await centralDb.query(
+      `INSERT INTO users (id, username, full_name, password_hash, role, is_active, can_manage_suppliers_purchases, token_version)
+       VALUES ($1, $2, 'Fresh Manager', 'salt:hash', 'MANAGER', TRUE, TRUE, 1)`,
+      [freshMgrId, `mgr_${freshMgrId.slice(0, 8)}`]
+    );
+    const freshMgrToken = signAuthToken({ id: freshMgrId, role: 'MANAGER', token_version: 1 });
+
+    const mgrSnap = await request(app)
+      .get('/api/sync/snapshot')
+      .set('Authorization', `Bearer ${freshMgrToken}`)
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(mgrSnap.status).toBe(200);
+    expect(Array.isArray(mgrSnap.body.productPurchases)).toBe(true);
+    expect(mgrSnap.body.productPurchases.some((p: any) => p.id === centralPurchaseId)).toBe(true);
+
+    const cashierSnap = await request(app)
+      .get('/api/sync/snapshot')
+      .set('Authorization', `Bearer ${cashierToken}`)
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(cashierSnap.status).toBe(200);
+    expect(cashierSnap.body.productPurchases).toBeUndefined();
+
+    const devOnlySnap = await request(app)
+      .get('/api/sync/snapshot')
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(devOnlySnap.status).toBe(200);
+    expect(devOnlySnap.body.productPurchases).toBeUndefined();
+  });
+
+  it('PURCHASE-SYNC-02: applySnapshotToLocalDb mirrors purchases idempotently without changing stock_units, handles FK fallbacks & VOIDED state, and protects pending outbox', async () => {
+    const adminSnap = await request(app)
+      .get('/api/sync/snapshot')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-device-id', deviceId)
+      .set('x-device-token', deviceToken);
+    expect(adminSnap.status).toBe(200);
+    expect(adminSnap.body.productPurchases.length).toBeGreaterThan(0);
+
+    const missingActorPurchaseId = crypto.randomUUID();
+    const voidedPurchaseId = crypto.randomUUID();
+    const pendingClientId = crypto.randomUUID();
+    const pendingCentralPurchaseId = crypto.randomUUID();
+
+    const customSnap = {
+      ...adminSnap.body,
+      productStockMovements: [],
+      productPurchases: [
+        ...adminSnap.body.productPurchases,
+        {
+          id: missingActorPurchaseId,
+          product_id: productId,
+          supplier_id: null,
+          packets_purchased: 2,
+          scoops_per_packet_snapshot: 23,
+          total_scoops_received: 46,
+          total_cost: 600,
+          cost_per_scoop: 13.0435,
+          purchase_date: new Date().toISOString(),
+          notes: 'Historical missing actor',
+          actor_id: crypto.randomUUID(), // not in local SQLite users
+          client_purchase_id: crypto.randomUUID(),
+          purchase_unit: 'Packet',
+          subtotal: 600,
+          vat_rate: 0,
+          vat_amount: 0,
+          vat_treatment: 'EXEMPT',
+          edited_by: null,
+          edited_at: null,
+          edit_reason: null,
+          status: 'ACTIVE',
+          deleted_at: null,
+          deleted_by: null,
+          delete_reason: null,
+          created_at: new Date().toISOString(),
+        },
+        {
+          id: voidedPurchaseId,
+          product_id: productId,
+          supplier_id: null,
+          packets_purchased: 1,
+          scoops_per_packet_snapshot: 23,
+          total_scoops_received: 23,
+          total_cost: 300,
+          cost_per_scoop: 13.0435,
+          purchase_date: new Date().toISOString(),
+          notes: 'Voided on central',
+          actor_id: adminId,
+          client_purchase_id: crypto.randomUUID(),
+          purchase_unit: 'Packet',
+          subtotal: 300,
+          vat_rate: 0,
+          vat_amount: 0,
+          vat_treatment: 'EXEMPT',
+          edited_by: null,
+          edited_at: null,
+          edit_reason: null,
+          status: 'VOIDED',
+          deleted_at: new Date().toISOString(),
+          deleted_by: adminId,
+          delete_reason: 'Mistaken entry',
+          created_at: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const sqPath = path.join(tmpDir, 'purchase-sync.sqlite');
+    const sqPool = await createEmbeddedSqlitePool(sqPath);
+    setDb(sqPool);
+    await runMigrations();
+    try {
+      await applySnapshotToLocalDb(customSnap);
+
+      const stockAfterFirst = await sqPool.query<{ stock_units: number }>(
+        'SELECT stock_units FROM products WHERE id = $1',
+        [productId]
+      );
+      const movsAfterFirst = await sqPool.query<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM product_stock_movements'
+      );
+      expect(Number(movsAfterFirst.rows[0]?.c ?? 0)).toBe(0);
+
+      const count1 = await sqPool.query<{ c: number }>('SELECT COUNT(*) AS c FROM product_purchases');
+      expect(Number(count1.rows[0]?.c ?? 0)).toBe(customSnap.productPurchases.length);
+
+      // Re-apply identical snapshot -> no duplicates, no stock_units change, no stock movements
+      await applySnapshotToLocalDb(customSnap);
+      const count2 = await sqPool.query<{ c: number }>('SELECT COUNT(*) AS c FROM product_purchases');
+      const stockAfterSecond = await sqPool.query<{ stock_units: number }>(
+        'SELECT stock_units FROM products WHERE id = $1',
+        [productId]
+      );
+      const movsAfterSecond = await sqPool.query<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM product_stock_movements'
+      );
+      expect(Number(count2.rows[0]?.c ?? 0)).toBe(Number(count1.rows[0]?.c ?? 0));
+      expect(Number(stockAfterSecond.rows[0]?.stock_units)).toBe(Number(stockAfterFirst.rows[0]?.stock_units));
+      expect(Number(movsAfterSecond.rows[0]?.c ?? 0)).toBe(0);
+
+      // Missing actor fell back safely to null; VOIDED status preserved
+      const histRow = await sqPool.query<{ actor_id: string | null }>(
+        'SELECT actor_id FROM product_purchases WHERE id = $1',
+        [missingActorPurchaseId]
+      );
+      expect(histRow.rows[0]?.actor_id).toBeNull();
+      const voidRow = await sqPool.query<{ status: string }>(
+        'SELECT status FROM product_purchases WHERE id = $1',
+        [voidedPurchaseId]
+      );
+      expect(voidRow.rows[0]?.status).toBe('VOIDED');
+
+      // Pending local outbox purchase is not overwritten by Central snapshot
+      await sqPool.query(
+        `INSERT INTO product_purchases (
+           id, product_id, client_purchase_id, packets_purchased, scoops_per_packet_snapshot,
+           total_scoops_received, total_cost, cost_per_scoop, notes, status
+         ) VALUES ($1, $2, $3, 4, 23, 92, 1200, 13.0435, 'Local pending edit', 'ACTIVE')`,
+        [crypto.randomUUID(), productId, pendingClientId]
+      );
+      await sqPool.query(
+        `INSERT INTO sync_outbox (id, entity_type, client_tx_id, payload_json, payload_hash, status)
+         VALUES ($1, 'PURCHASE', $2, '{}', 'hash', 'PENDING')`,
+        [crypto.randomUUID(), pendingClientId]
+      );
+      const pendingSnap = {
+        ...customSnap,
+        productPurchases: [
+          ...customSnap.productPurchases,
+          {
+            id: pendingCentralPurchaseId,
+            product_id: productId,
+            supplier_id: null,
+            packets_purchased: 9,
+            scoops_per_packet_snapshot: 23,
+            total_scoops_received: 207,
+            total_cost: 2700,
+            cost_per_scoop: 13.0435,
+            purchase_date: new Date().toISOString(),
+            notes: 'Central overwrite attempt',
+            actor_id: adminId,
+            client_purchase_id: pendingClientId,
+            purchase_unit: 'Packet',
+            subtotal: 2700,
+            vat_rate: 0,
+            vat_amount: 0,
+            vat_treatment: 'EXEMPT',
+            edited_by: null,
+            edited_at: null,
+            edit_reason: null,
+            status: 'ACTIVE',
+            deleted_at: null,
+            deleted_by: null,
+            delete_reason: null,
+            created_at: new Date().toISOString(),
+          },
+        ],
+      };
+      await applySnapshotToLocalDb(pendingSnap);
+      const localPendingRow = await sqPool.query<{ notes: string }>(
+        'SELECT notes FROM product_purchases WHERE client_purchase_id = $1',
+        [pendingClientId]
+      );
+      expect(localPendingRow.rows[0]?.notes).toBe('Local pending edit');
     } finally {
       await sqPool.close();
       setDb(centralDb);

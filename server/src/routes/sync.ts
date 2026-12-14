@@ -1453,68 +1453,296 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
         .catch(() => {});
     }
 
+    const canSeeWholesaleCost = req.user?.role === 'ADMIN' || req.user?.role === 'MANAGER';
+    const rawSince = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+    const parsedSince = rawSince ? new Date(rawSince) : null;
+    const effectiveSince =
+      parsedSince && !Number.isNaN(parsedSince.getTime())
+        ? new Date(parsedSince.getTime() - 5 * 60_000)
+        : null;
+
+    const rawTxLimit = typeof req.query.txLimit === 'string' ? Number(req.query.txLimit) : null;
+    const txLimit =
+      rawTxLimit !== null && Number.isFinite(rawTxLimit) && rawTxLimit > 0
+        ? Math.min(2000, Math.max(50, Math.floor(rawTxLimit)))
+        : null;
+    const rawTxOffset = typeof req.query.txOffset === 'string' ? Number(req.query.txOffset) : 0;
+    const txOffset = Number.isFinite(rawTxOffset) && rawTxOffset > 0 ? Math.floor(rawTxOffset) : 0;
+    const isFirstPage = txOffset === 0;
+
     const db = getDb();
-    const [categories, flavours, products, suppliers, ingredients, settings, enrollments, deactivatedUsers] =
-      await db.transaction(async (tx) => {
-        if (!isSqliteDb(db)) {
-          await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-        }
-        return Promise.all([
-          tx.query('SELECT id, name, description, has_toppings_option, requires_flavour, sort_order FROM categories ORDER BY sort_order, name'),
-          tx.query('SELECT id, name, stock_units, is_active FROM flavours ORDER BY name'),
-          tx.query(
+    const snapshotResult = await db.transaction(async (tx) => {
+      if (!isSqliteDb(db)) {
+        await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      }
+
+      const categories = isFirstPage
+        ? await tx.query('SELECT id, name, description, has_toppings_option, requires_flavour, sort_order FROM categories ORDER BY sort_order, name')
+        : { rows: [] };
+      const flavours = isFirstPage
+        ? await tx.query('SELECT id, name, stock_units, is_active FROM flavours ORDER BY name')
+        : { rows: [] };
+      const products = isFirstPage
+        ? await tx.query(
             `SELECT id, category_id, flavour_id, name, description, image_url, base_price, toppings_price,
                     stock_units, low_stock_threshold, is_active, purchase_unit,
                     consumption_unit, scoops_per_packet, last_purchase_cost
              FROM products ORDER BY name`
-          ),
-          tx.query('SELECT id, name, contact_person, phone, email, is_active FROM suppliers ORDER BY name'),
-          tx.query(
+          )
+        : { rows: [] };
+      const suppliers = isFirstPage
+        ? await tx.query('SELECT id, name, contact_person, phone, email, is_active FROM suppliers ORDER BY name')
+        : { rows: [] };
+      const ingredients = isFirstPage
+        ? await tx.query(
             `SELECT id, sku, name, description, category, supplier_id, purchase_unit, consumption_unit,
                     pack_size, conversion_factor, purchase_cost, current_stock, reorder_level, expiry_date, is_active
              FROM ingredients ORDER BY name`
-          ),
-          tx.query(
+          )
+        : { rows: [] };
+      const settings = isFirstPage
+        ? await tx.query(
             `SELECT key, value FROM settings
              WHERE key IN ('tax_config', 'receipt_footer', 'shop_profile', 'opening_stock_snapshot')`
-          ),
-          deviceId
-            ? tx.query(
-                `SELECT u.id, u.username, u.full_name, u.email, u.email_verified, u.role, u.is_active,
-                        u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
-                        u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts,
-                        COALESCE(u.token_version, 1) AS token_version,
-                        doe.expires_at, doe.revoked_at
-                 FROM device_offline_enrollments doe
-                 JOIN users u ON u.id = doe.user_id
-                 WHERE doe.device_id = $1 AND doe.revoked_at IS NULL AND doe.expires_at > NOW() AND u.is_active = TRUE`,
-                [deviceId]
-              )
-            : Promise.resolve({ rows: [] }),
-          deviceId
-            ? tx.query<{ id: string }>('SELECT id FROM users WHERE is_active = FALSE')
-            : Promise.resolve({ rows: [] }),
-        ]);
-      });
+          )
+        : { rows: [] };
+      const enrollments =
+        isFirstPage && deviceId
+          ? await tx.query(
+              `SELECT u.id, u.username, u.full_name, u.email, u.email_verified, u.role, u.is_active,
+                      u.can_manage_products, u.can_manage_inventory, u.can_authorize_discounts,
+                      u.can_manage_recipes, u.can_manage_suppliers_purchases, u.can_manage_shifts,
+                      COALESCE(u.token_version, 1) AS token_version,
+                      doe.expires_at, doe.revoked_at
+               FROM device_offline_enrollments doe
+               JOIN users u ON u.id = doe.user_id
+               WHERE doe.device_id = $1 AND doe.revoked_at IS NULL AND doe.expires_at > NOW() AND u.is_active = TRUE`,
+              [deviceId]
+            )
+          : { rows: [] };
+      const deactivatedUsers =
+        isFirstPage && deviceId
+          ? await tx.query<{ id: string }>('SELECT id FROM users WHERE is_active = FALSE')
+          : { rows: [] };
+      const userProfiles = isFirstPage
+        ? await tx.query(
+            `SELECT id, username, full_name, role, is_active
+             FROM users
+             ORDER BY username`
+          )
+        : { rows: [] };
+      const productPurchases =
+        isFirstPage && canSeeWholesaleCost
+          ? await tx.query(
+              effectiveSince
+                ? `SELECT id, product_id, supplier_id, packets_purchased, scoops_per_packet_snapshot,
+                          total_scoops_received, total_cost, cost_per_scoop, purchase_date, notes,
+                          actor_id, client_purchase_id, purchase_unit, subtotal, vat_rate,
+                          vat_amount, vat_treatment, edited_by, edited_at, edit_reason,
+                          status, deleted_at, deleted_by, delete_reason, created_at
+                   FROM product_purchases
+                   WHERE created_at >= $1 OR edited_at >= $1 OR deleted_at >= $1
+                   ORDER BY purchase_date DESC, created_at DESC`
+                : `SELECT id, product_id, supplier_id, packets_purchased, scoops_per_packet_snapshot,
+                          total_scoops_received, total_cost, cost_per_scoop, purchase_date, notes,
+                          actor_id, client_purchase_id, purchase_unit, subtotal, vat_rate,
+                          vat_amount, vat_treatment, edited_by, edited_at, edit_reason,
+                          status, deleted_at, deleted_by, delete_reason, created_at
+                   FROM product_purchases
+                   ORDER BY purchase_date DESC, created_at DESC`,
+              effectiveSince ? [effectiveSince] : []
+            )
+          : { rows: [] };
 
-    const canSeeWholesaleCost = req.user?.role === 'ADMIN' || req.user?.role === 'MANAGER';
+      const shifts = isFirstPage
+        ? await tx.query(
+            effectiveSince
+              ? `SELECT id, cashier_id, terminal_id, status, opening_float, opened_at, closed_at,
+                        actual_closing_cash, expected_closing_cash, cash_variance, closing_notes,
+                        reconciled_by, reconciled_at, reconciliation_notes,
+                        approval_status, approved_by, approved_at, approval_notes,
+                        rejected_by, rejected_at, rejection_reason,
+                        cash_sales_total, cash_refunds_total, cash_movements_net
+                 FROM shifts
+                 WHERE opened_at >= $1 OR closed_at >= $1 OR reconciled_at >= $1 OR approved_at >= $1 OR rejected_at >= $1
+                 ORDER BY opened_at ASC, id ASC`
+              : `SELECT id, cashier_id, terminal_id, status, opening_float, opened_at, closed_at,
+                        actual_closing_cash, expected_closing_cash, cash_variance, closing_notes,
+                        reconciled_by, reconciled_at, reconciliation_notes,
+                        approval_status, approved_by, approved_at, approval_notes,
+                        rejected_by, rejected_at, rejection_reason,
+                        cash_sales_total, cash_refunds_total, cash_movements_net
+                 FROM shifts
+                 ORDER BY opened_at ASC, id ASC`,
+            effectiveSince ? [effectiveSince] : []
+          )
+        : { rows: [] };
+
+      const shiftCashMovements = isFirstPage
+        ? await tx.query(
+            effectiveSince
+              ? `SELECT id, shift_id, type, amount, reason, actor_id, created_at
+                 FROM shift_cash_movements
+                 WHERE created_at >= $1
+                 ORDER BY created_at ASC, id ASC`
+              : `SELECT id, shift_id, type, amount, reason, actor_id, created_at
+                 FROM shift_cash_movements
+                 ORDER BY created_at ASC, id ASC`,
+            effectiveSince ? [effectiveSince] : []
+          )
+        : { rows: [] };
+
+      const salesWhere = effectiveSince
+        ? `WHERE sold_at >= $1 OR synced_at >= $1 OR refunded_at >= $1`
+        : '';
+      const salesParams: any[] = effectiveSince ? [effectiveSince] : [];
+      let salesLimitClause = '';
+      if (txLimit !== null) {
+        salesParams.push(txLimit);
+        const limIdx = salesParams.length;
+        salesParams.push(txOffset);
+        const offIdx = salesParams.length;
+        salesLimitClause = ` LIMIT $${limIdx} OFFSET $${offIdx}`;
+      }
+      const sales = await tx.query(
+        `SELECT id, client_tx_id, receipt_number, terminal_id, cashier_id, shift_id,
+                subtotal, discount_amount, discount_reason, discount_authorized_by,
+                tax_rate, tax_amount, total_amount, status, sync_status, sync_notes,
+                created_offline, sold_at, synced_at, refunded_by, refund_reason, refunded_at, payload_hash
+         FROM sales
+         ${salesWhere}
+         ORDER BY sold_at ASC, id ASC${salesLimitClause}`,
+        salesParams
+      );
+
+      const saleIds = sales.rows.map((s: any) => s.id);
+      const saleItems =
+        saleIds.length > 0
+          ? await tx.query(
+              `SELECT id, sale_id, product_id, product_name_snapshot, category_name_snapshot,
+                      flavour_id, flavour_name_snapshot, has_toppings, quantity, unit_price,
+                      line_total, recipe_version_id, recipe_cost_per_serving_snapshot
+               FROM sale_items
+               WHERE sale_id = ANY($1::uuid[])
+               ORDER BY id ASC`,
+              [saleIds]
+            )
+          : { rows: [] };
+      const payments =
+        saleIds.length > 0
+          ? await tx.query(
+              `SELECT id, sale_id, method, amount, status, transaction_reference,
+                      amount_tendered, change_given, verified_by, verified_at,
+                      mpesa_mode, account_reference, checkout_request_id, merchant_request_id,
+                      mpesa_receipt_number, payer_phone, mpesa_trans_time, result_code, result_desc,
+                      in_house_person, in_house_settled, in_house_settled_at, in_house_settled_method,
+                      in_house_settled_by, in_house_status, in_house_amount_paid,
+                      verification_status, client_payment_id, created_at
+               FROM payments
+               WHERE sale_id = ANY($1::uuid[])
+               ORDER BY created_at ASC, id ASC`,
+              [saleIds]
+            )
+          : { rows: [] };
+      const inHouseSettlements =
+        saleIds.length > 0
+          ? await tx.query(
+              `SELECT id, payment_id, sale_id, client_settlement_id, amount,
+                      settled_method, transaction_reference, received_by, notes, settled_at
+               FROM in_house_settlements
+               WHERE sale_id = ANY($1::uuid[])
+               ORDER BY settled_at ASC, id ASC`,
+              [saleIds]
+            )
+          : { rows: [] };
+
+      const dailyExpenditures = isFirstPage
+        ? await tx.query(
+            effectiveSince
+              ? `SELECT id, client_expense_id, purchased_by_name, description, category,
+                        quantity, unit_of_measure, unit_cost, total_cost, receipt_reference,
+                        notes, status, submitted_by, submitted_at, reviewed_by, reviewed_at, review_note
+                 FROM daily_expenditures
+                 WHERE submitted_at >= $1 OR reviewed_at >= $1
+                 ORDER BY submitted_at ASC, id ASC`
+              : `SELECT id, client_expense_id, purchased_by_name, description, category,
+                        quantity, unit_of_measure, unit_cost, total_cost, receipt_reference,
+                        notes, status, submitted_by, submitted_at, reviewed_by, reviewed_at, review_note
+                 FROM daily_expenditures
+                 ORDER BY submitted_at ASC, id ASC`,
+            effectiveSince ? [effectiveSince] : []
+          )
+        : { rows: [] };
+
+      const productStockMovements = isFirstPage
+        ? await tx.query(
+            effectiveSince
+              ? `SELECT id, product_id, flavour_id, movement_type, quantity_delta, balance_after,
+                        reference_type, reference_id, idempotency_key, reason, actor_id, created_at
+                 FROM product_stock_movements
+                 WHERE created_at >= $1
+                 ORDER BY created_at ASC, id ASC`
+              : `SELECT id, product_id, flavour_id, movement_type, quantity_delta, balance_after,
+                        reference_type, reference_id, idempotency_key, reason, actor_id, created_at
+                 FROM product_stock_movements
+                 ORDER BY created_at ASC, id ASC`,
+            effectiveSince ? [effectiveSince] : []
+          )
+        : { rows: [] };
+
+      return {
+        categories: categories.rows,
+        flavours: flavours.rows,
+        products: products.rows,
+        suppliers: suppliers.rows,
+        ingredients: ingredients.rows,
+        settings: settings.rows,
+        enrollments: enrollments.rows,
+        deactivatedUsers: deactivatedUsers.rows,
+        userProfiles: userProfiles.rows,
+        productPurchases: productPurchases.rows,
+        shifts: shifts.rows,
+        shiftCashMovements: shiftCashMovements.rows,
+        sales: sales.rows,
+        saleItems: saleItems.rows,
+        payments: payments.rows,
+        inHouseSettlements: inHouseSettlements.rows,
+        dailyExpenditures: dailyExpenditures.rows,
+        productStockMovements: productStockMovements.rows,
+      };
+    });
+
     const sanitizedProducts = canSeeWholesaleCost
-      ? products.rows
-      : products.rows.map((p: Record<string, any>) => {
+      ? snapshotResult.products
+      : snapshotResult.products.map((p: Record<string, any>) => {
           const { last_purchase_cost: _omit, ...rest } = p;
           return rest;
         });
 
+    const hasMore = txLimit !== null && snapshotResult.sales.length === txLimit;
+
     res.json({
       snapshotAt: new Date().toISOString(),
-      categories: categories.rows,
-      flavours: flavours.rows,
+      hasMore,
+      nextOffset: hasMore ? txOffset + snapshotResult.sales.length : null,
+      categories: snapshotResult.categories,
+      flavours: snapshotResult.flavours,
       products: sanitizedProducts,
-      suppliers: suppliers.rows,
-      ingredients: ingredients.rows,
-      settings: settings.rows,
-      enrolledUsers: enrollments.rows,
-      deactivatedUserIds: deactivatedUsers.rows.map((r: { id: string }) => r.id),
+      suppliers: snapshotResult.suppliers,
+      ingredients: snapshotResult.ingredients,
+      settings: snapshotResult.settings,
+      enrolledUsers: snapshotResult.enrollments,
+      deactivatedUserIds: snapshotResult.deactivatedUsers.map((r: { id: string }) => r.id),
+      userProfiles: snapshotResult.userProfiles,
+      shifts: snapshotResult.shifts,
+      shiftCashMovements: snapshotResult.shiftCashMovements,
+      sales: snapshotResult.sales,
+      saleItems: snapshotResult.saleItems,
+      payments: snapshotResult.payments,
+      inHouseSettlements: snapshotResult.inHouseSettlements,
+      dailyExpenditures: snapshotResult.dailyExpenditures,
+      productStockMovements: snapshotResult.productStockMovements,
+      ...(canSeeWholesaleCost ? { productPurchases: snapshotResult.productPurchases } : {}),
     });
   } catch (err) {
     next(err);
