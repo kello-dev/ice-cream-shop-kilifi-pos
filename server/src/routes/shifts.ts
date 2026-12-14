@@ -15,31 +15,46 @@ function canManageShifts(user: Express.Request['user']) {
 }
 
 async function computeShiftTotals(shiftId: string, openingFloat: number, db: DbExecutor) {
-  const [payRes, movRes] = await Promise.all([
-    db.query<{ method: string; total: string }>(
-      `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
-       FROM payments p
-       JOIN sales s ON s.id = p.sale_id
-       WHERE s.shift_id = $1 AND p.status = 'PAID' AND s.status != 'REFUNDED'
-       GROUP BY p.method`,
-      [shiftId]
-    ),
-    db.query<{ type: string; total: string }>(
-      `SELECT type, COALESCE(SUM(amount), 0) AS total
-       FROM shift_cash_movements
-       WHERE shift_id = $1
-       GROUP BY type`,
-      [shiftId]
-    ),
-  ]);
+  const payRes = await db.query<{
+    method: string;
+    payment_status: string;
+    sale_status: string;
+    total: string;
+  }>(
+    `SELECT p.method, p.status AS payment_status, s.status AS sale_status, COALESCE(SUM(p.amount), 0) AS total
+     FROM payments p
+     JOIN sales s ON s.id = p.sale_id
+     WHERE s.shift_id = $1
+     GROUP BY p.method, p.status, s.status`,
+    [shiftId]
+  );
 
-  let cashSales = 0;
+  const movRes = await db.query<{ type: string; total: string }>(
+    `SELECT type, COALESCE(SUM(amount), 0) AS total
+     FROM shift_cash_movements
+     WHERE shift_id = $1
+     GROUP BY type`,
+    [shiftId]
+  );
+
+  let grossCashSales = 0;
+  let cashRefunds = 0;
   let mpesaSales = 0;
   let cardSales = 0;
   for (const row of payRes.rows) {
-    if (row.method === 'CASH') cashSales = Number(row.total);
-    if (row.method === 'MPESA') mpesaSales = Number(row.total);
-    if (row.method === 'CARD') cardSales = Number(row.total);
+    const amt = Number(row.total || 0);
+    if (row.method === 'CASH') {
+      if (row.payment_status === 'PAID' || row.payment_status === 'REFUNDED') {
+        grossCashSales += amt;
+      }
+      if (row.payment_status === 'REFUNDED' || row.sale_status === 'REFUNDED') {
+        cashRefunds += amt;
+      }
+    } else if (row.method === 'MPESA' && row.payment_status === 'PAID' && row.sale_status !== 'REFUNDED') {
+      mpesaSales += amt;
+    } else if (row.method === 'CARD' && row.payment_status === 'PAID' && row.sale_status !== 'REFUNDED') {
+      cardSales += amt;
+    }
   }
 
   let payouts = 0;
@@ -51,18 +66,22 @@ async function computeShiftTotals(shiftId: string, openingFloat: number, db: DbE
     if (row.type === 'FLOAT_TOPUP') floatTopups = Number(row.total);
   }
 
+  const cashMovementsNet = Number((floatTopups - payouts - withdrawals).toFixed(2));
   const expectedClosingCash = Number(
-    (openingFloat + cashSales + floatTopups - payouts - withdrawals).toFixed(2)
+    (openingFloat + grossCashSales - cashRefunds + cashMovementsNet).toFixed(2)
   );
 
   return {
-    cash_sales: cashSales,
-    mpesa_sales: mpesaSales,
-    card_sales: cardSales,
+    cash_sales: Number(grossCashSales.toFixed(2)),
+    cash_refunds: Number(cashRefunds.toFixed(2)),
+    net_cash_sales: Number((grossCashSales - cashRefunds).toFixed(2)),
+    mpesa_sales: Number(mpesaSales.toFixed(2)),
+    card_sales: Number(cardSales.toFixed(2)),
     other_payments_total: Number((mpesaSales + cardSales).toFixed(2)),
-    payouts,
-    withdrawals,
-    float_topups: floatTopups,
+    payouts: Number(payouts.toFixed(2)),
+    withdrawals: Number(withdrawals.toFixed(2)),
+    float_topups: Number(floatTopups.toFixed(2)),
+    cash_movements_net: cashMovementsNet,
     expected_closing_cash: expectedClosingCash,
   };
 }
@@ -297,18 +316,25 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
 
       const updated = await tx.query(
         `UPDATE shifts SET
-          status = 'CLOSED',
+          status = 'PENDING_ADMIN_APPROVAL',
+          approval_status = 'PENDING_ADMIN_APPROVAL',
           closed_at = NOW(),
           actual_closing_cash = $1,
           expected_closing_cash = $2,
           cash_variance = $3,
-          closing_notes = $4
-         WHERE id = $5 RETURNING *`,
+          closing_notes = $4,
+          cash_sales_total = $5,
+          cash_refunds_total = $6,
+          cash_movements_net = $7
+         WHERE id = $8 RETURNING *`,
         [
           parsed.data.actualClosingCash,
           totals.expected_closing_cash,
           variance,
           parsed.data.closingNotes ?? null,
+          totals.cash_sales,
+          totals.cash_refunds,
+          totals.cash_movements_net,
           shiftId,
         ]
       );
@@ -320,9 +346,13 @@ shiftsRouter.post('/:id/close', async (req, res, next) => {
           entityType: 'shift',
           entityId: shiftId,
           details: {
+            status: 'PENDING_ADMIN_APPROVAL',
             expected_closing_cash: totals.expected_closing_cash,
             actual_closing_cash: parsed.data.actualClosingCash,
             cash_variance: variance,
+            cash_sales: totals.cash_sales,
+            cash_refunds: totals.cash_refunds,
+            cash_movements_net: totals.cash_movements_net,
           },
           terminalId: req.terminalId,
         },
@@ -369,39 +399,236 @@ shiftsRouter.get('/', async (req, res, next) => {
   try {
     const db = getDb();
     const ownOnly = !canManageShifts(req.user);
-    const where = ownOnly ? 'WHERE sh.cashier_id = $1' : '';
-    const params = ownOnly ? [req.user!.id] : [];
+    const statusFilter =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? req.query.status.trim().toUpperCase()
+        : null;
+
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (ownOnly) {
+      params.push(req.user!.id);
+      clauses.push(`sh.cashier_id = $${params.length}`);
+    }
+    if (statusFilter) {
+      params.push(statusFilter);
+      clauses.push(`sh.status = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
 
     const shiftsRes = await db.query(
       `SELECT sh.*, u.full_name AS cashier_name, u.username AS cashier_username,
-              ru.full_name AS reconciled_by_name
+              ru.full_name AS reconciled_by_name,
+              au.full_name AS approved_by_name,
+              rju.full_name AS rejected_by_name
        FROM shifts sh
        JOIN users u ON u.id = sh.cashier_id
        LEFT JOIN users ru ON ru.id = sh.reconciled_by
+       LEFT JOIN users au ON au.id = sh.approved_by
+       LEFT JOIN users rju ON rju.id = sh.rejected_by
        ${where}
        ORDER BY sh.opened_at DESC
        LIMIT 100`,
       params
     );
 
-    const enriched = await Promise.all(
-      shiftsRes.rows.map(async (sh) => {
-        const totals = await computeShiftTotals(sh.id, Number(sh.opening_float), db);
-        return {
-          ...totals,
-          ...sh,
-          opening_float: Number(sh.opening_float),
-          actual_closing_cash: sh.actual_closing_cash !== null ? Number(sh.actual_closing_cash) : null,
-          expected_closing_cash:
-            sh.expected_closing_cash !== null
-              ? Number(sh.expected_closing_cash)
-              : totals.expected_closing_cash,
-          cash_variance: sh.cash_variance !== null ? Number(sh.cash_variance) : null,
-        };
-      })
-    );
+    const enriched: any[] = [];
+    for (const sh of shiftsRes.rows) {
+      const totals = await computeShiftTotals(sh.id, Number(sh.opening_float), db);
+      enriched.push({
+        ...totals,
+        ...sh,
+        opening_float: Number(sh.opening_float),
+        actual_closing_cash: sh.actual_closing_cash !== null ? Number(sh.actual_closing_cash) : null,
+        expected_closing_cash:
+          sh.expected_closing_cash !== null
+            ? Number(sh.expected_closing_cash)
+            : totals.expected_closing_cash,
+        cash_variance: sh.cash_variance !== null ? Number(sh.cash_variance) : null,
+        approval_status: sh.approval_status ?? (sh.status === 'RECONCILED' ? 'APPROVED' : sh.status),
+      });
+    }
 
     res.json({ shifts: enriched });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const approveShiftSchema = z.object({
+  explanation: z.string().trim().max(500).optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
+shiftsRouter.post('/:id/approve', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid shift ID' });
+      return;
+    }
+    const parsed = approveShiftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid approval payload' });
+      return;
+    }
+
+    const shiftId = idCheck.data;
+    const explanation = (parsed.data.explanation ?? parsed.data.notes ?? '').trim();
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const shiftRes = await tx.query('SELECT * FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+      const shift = shiftRes.rows[0];
+      if (!shift) {
+        return { status: 404 as const, error: 'Shift not found' };
+      }
+      if (shift.status === 'RECONCILED' || shift.approval_status === 'APPROVED') {
+        return { status: 409 as const, error: 'Shift is already approved' };
+      }
+      if (shift.status === 'REJECTED' || shift.approval_status === 'REJECTED') {
+        return { status: 409 as const, error: 'Shift has already been rejected' };
+      }
+      if (shift.status !== 'PENDING_ADMIN_APPROVAL' && shift.status !== 'CLOSED') {
+        return { status: 400 as const, error: 'Only closed shifts pending approval can be approved' };
+      }
+
+      const variance = Number(shift.cash_variance ?? 0);
+      if (Math.abs(variance) > 0.009 && explanation.length < 3) {
+        return {
+          status: 400 as const,
+          error: 'An explanation (at least 3 characters) is required when approving a shift with a cash shortage or overage',
+        };
+      }
+
+      const updated = await tx.query(
+        `UPDATE shifts SET
+          status = 'RECONCILED',
+          approval_status = 'APPROVED',
+          approved_by = $1,
+          approved_at = NOW(),
+          approval_notes = $2,
+          reconciled_by = $1,
+          reconciled_at = NOW(),
+          reconciliation_notes = $3
+         WHERE id = $4 RETURNING *`,
+        [req.user!.id, explanation || null, explanation || 'Approved by Admin', shiftId]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_APPROVED',
+          entityType: 'shift',
+          entityId: shiftId,
+          details: {
+            expected_closing_cash: Number(shift.expected_closing_cash ?? 0),
+            actual_closing_cash: Number(shift.actual_closing_cash ?? 0),
+            cash_variance: variance,
+            explanation: explanation || null,
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200 as const, shift: updated.rows[0] };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      message: 'Shift approved successfully',
+      shift: outcome.shift,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const rejectShiftSchema = z.object({
+  reason: z.string().trim().max(500).optional(),
+  explanation: z.string().trim().max(500).optional(),
+});
+
+shiftsRouter.post('/:id/reject', requireRole('ADMIN'), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'Invalid shift ID' });
+      return;
+    }
+    const parsed = rejectShiftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid rejection payload' });
+      return;
+    }
+
+    const shiftId = idCheck.data;
+    const reasonText = (parsed.data.reason ?? parsed.data.explanation ?? '').trim();
+    if (reasonText.length < 3) {
+      res.status(400).json({ error: 'A rejection explanation (at least 3 characters) is required' });
+      return;
+    }
+
+    const outcome = await getDb().transaction(async (tx) => {
+      const shiftRes = await tx.query('SELECT * FROM shifts WHERE id = $1 FOR UPDATE', [shiftId]);
+      const shift = shiftRes.rows[0];
+      if (!shift) {
+        return { status: 404 as const, error: 'Shift not found' };
+      }
+      if (shift.status === 'RECONCILED' || shift.approval_status === 'APPROVED') {
+        return { status: 409 as const, error: 'Approved shifts cannot be rejected' };
+      }
+      if (shift.status === 'REJECTED' || shift.approval_status === 'REJECTED') {
+        return { status: 409 as const, error: 'Shift is already rejected' };
+      }
+      if (shift.status !== 'PENDING_ADMIN_APPROVAL' && shift.status !== 'CLOSED') {
+        return { status: 400 as const, error: 'Only closed shifts pending approval can be rejected' };
+      }
+
+      const updated = await tx.query(
+        `UPDATE shifts SET
+          status = 'REJECTED',
+          approval_status = 'REJECTED',
+          rejected_by = $1,
+          rejected_at = NOW(),
+          rejection_reason = $2
+         WHERE id = $3 RETURNING *`,
+        [req.user!.id, reasonText, shiftId]
+      );
+
+      await recordAudit(
+        {
+          actorId: req.user!.id,
+          action: 'SHIFT_REJECTED',
+          entityType: 'shift',
+          entityId: shiftId,
+          details: {
+            reason: reasonText,
+            expected_closing_cash: Number(shift.expected_closing_cash ?? 0),
+            actual_closing_cash: Number(shift.actual_closing_cash ?? 0),
+            cash_variance: Number(shift.cash_variance ?? 0),
+          },
+          terminalId: req.terminalId,
+        },
+        tx
+      );
+
+      return { status: 200 as const, shift: updated.rows[0] };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      message: 'Shift rejected and returned for review',
+      shift: outcome.shift,
+    });
   } catch (err) {
     next(err);
   }
@@ -430,12 +657,20 @@ shiftsRouter.post('/:id/reconcile', requireRole('ADMIN', 'MANAGER'), async (req,
       if (shift.status === 'RECONCILED') {
         return { status: 409 as const, error: 'Shift is already reconciled' };
       }
-      if (shift.status !== 'CLOSED') {
-        return { status: 400 as const, error: 'Only CLOSED shifts can be reconciled' };
+      if (shift.status !== 'CLOSED' && shift.status !== 'PENDING_ADMIN_APPROVAL') {
+        return { status: 400 as const, error: 'Only CLOSED or PENDING_ADMIN_APPROVAL shifts can be reconciled' };
       }
 
       await tx.query(
-        `UPDATE shifts SET status = 'RECONCILED', reconciled_by = $1, reconciled_at = NOW(), reconciliation_notes = $2
+        `UPDATE shifts SET
+          status = 'RECONCILED',
+          approval_status = 'APPROVED',
+          approved_by = COALESCE(approved_by, $1),
+          approved_at = COALESCE(approved_at, NOW()),
+          approval_notes = COALESCE(approval_notes, $2),
+          reconciled_by = $1,
+          reconciled_at = NOW(),
+          reconciliation_notes = $2
          WHERE id = $3`,
         [req.user!.id, notes, shiftId]
       );

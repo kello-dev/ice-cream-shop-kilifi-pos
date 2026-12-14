@@ -1764,49 +1764,72 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
               [movId, ev.shiftId, ev.type || 'PAYOUT', ev.amount, ev.reason || 'Offline movement', effectiveActor.id]
             );
           } else if (ev.action === 'CLOSE') {
-            const shiftRes = await tx.query<{ opening_float: string }>(
-              `SELECT opening_float FROM shifts WHERE id = $1 AND status = 'OPEN' FOR UPDATE`,
+            const shiftRes = await tx.query<{ opening_float: string; status: string }>(
+              `SELECT opening_float, status FROM shifts WHERE id = $1 FOR UPDATE`,
               [ev.shiftId]
             );
-            const openShift = shiftRes.rows[0];
-            if (openShift) {
-              const [payRes, movRes] = await Promise.all([
-                tx.query<{ cash_total: string }>(
-                  `SELECT COALESCE(SUM(p.amount), 0) AS cash_total
-                   FROM payments p JOIN sales s ON s.id = p.sale_id
-                   WHERE s.shift_id = $1 AND p.method = 'CASH' AND s.status = 'COMPLETED'`,
-                  [ev.shiftId]
-                ),
-                tx.query<{ type: string; amount: string }>(
-                  `SELECT type, amount FROM shift_cash_movements WHERE shift_id = $1`,
-                  [ev.shiftId]
-                ),
-              ]);
-              const openingFloat = Number(openShift.opening_float || 0);
-              const cashSales = Number(payRes.rows[0]?.cash_total || 0);
+            const targetShift = shiftRes.rows[0];
+            if (targetShift && targetShift.status !== 'OPEN') {
+              return { status: 'DEDUPLICATED' as const };
+            }
+            if (targetShift) {
+              const payRes = await tx.query<{
+                payment_status: string;
+                sale_status: string;
+                total: string;
+              }>(
+                `SELECT p.status AS payment_status, s.status AS sale_status, COALESCE(SUM(p.amount), 0) AS total
+                 FROM payments p JOIN sales s ON s.id = p.sale_id
+                 WHERE s.shift_id = $1 AND p.method = 'CASH'
+                 GROUP BY p.status, s.status`,
+                [ev.shiftId]
+              );
+              const movRes = await tx.query<{ type: string; amount: string }>(
+                `SELECT type, amount FROM shift_cash_movements WHERE shift_id = $1`,
+                [ev.shiftId]
+              );
+              const openingFloat = Number(targetShift.opening_float || 0);
+              let grossCashSales = 0;
+              let cashRefunds = 0;
+              for (const row of payRes.rows) {
+                const amt = Number(row.total || 0);
+                if (row.payment_status === 'PAID' || row.payment_status === 'REFUNDED') {
+                  grossCashSales += amt;
+                }
+                if (row.payment_status === 'REFUNDED' || row.sale_status === 'REFUNDED') {
+                  cashRefunds += amt;
+                }
+              }
               let netMov = 0;
               for (const m of movRes.rows) {
                 const amt = Number(m.amount || 0);
                 if (m.type === 'FLOAT_TOPUP') netMov += amt;
                 else netMov -= amt;
               }
-              const expectedClosing = Number((openingFloat + cashSales + netMov).toFixed(2));
+              const expectedClosing = Number((openingFloat + grossCashSales - cashRefunds + netMov).toFixed(2));
               const actualClosing = Number((ev.actualClosingCash ?? 0).toFixed(2));
               const variance = Number((actualClosing - expectedClosing).toFixed(2));
               await tx.query(
                 `UPDATE shifts
-                 SET status = 'CLOSED',
+                 SET status = 'PENDING_ADMIN_APPROVAL',
+                     approval_status = 'PENDING_ADMIN_APPROVAL',
                      expected_closing_cash = $2,
                      actual_closing_cash = $3,
                      cash_variance = $4,
-                     closing_notes = COALESCE($5, closing_notes),
-                     closed_at = COALESCE(closed_at, $6)
+                     cash_sales_total = $5,
+                     cash_refunds_total = $6,
+                     cash_movements_net = $7,
+                     closing_notes = COALESCE($8, closing_notes),
+                     closed_at = COALESCE(closed_at, $9)
                  WHERE id = $1 AND status = 'OPEN'`,
                 [
                   ev.shiftId,
                   expectedClosing,
                   actualClosing,
                   variance,
+                  Number(grossCashSales.toFixed(2)),
+                  Number(cashRefunds.toFixed(2)),
+                  Number(netMov.toFixed(2)),
                   ev.closingNotes ?? null,
                   ev.closedAt ? new Date(ev.closedAt) : new Date(),
                 ]

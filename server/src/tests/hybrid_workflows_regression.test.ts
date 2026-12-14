@@ -247,7 +247,7 @@ describe('Complete Hybrid Business Workflow Regression', () => {
       .get('/api/shifts')
       .set('Authorization', `Bearer ${centralAdminToken}`);
     expect(shiftsRep.status).toBe(200);
-    expect(shiftsRep.body.shifts.some((s: any) => s.id === shiftRes.body.shift.id && s.status === 'CLOSED')).toBe(true);
+    expect(shiftsRep.body.shifts.some((s: any) => s.id === shiftRes.body.shift.id && s.status === 'PENDING_ADMIN_APPROVAL')).toBe(true);
 
     const stockBal = await request(centralApp)
       .get('/api/reports/stock-balance')

@@ -28,6 +28,7 @@ const APPLIED_MIGRATION_FILENAMES = [
   '020_security_and_performance_hardening.sql',
   '021_hybrid_devices_and_discrepancies.sql',
   '022_device_activation_codes.sql',
+  '023_shift_admin_verification.sql',
 ] as const;
 
 const SQLITE_DDL_STATEMENTS: string[] = [
@@ -207,7 +208,7 @@ const SQLITE_DDL_STATEMENTS: string[] = [
     id TEXT PRIMARY KEY DEFAULT ${UUID_DEFAULT},
     cashier_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     terminal_id TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED', 'RECONCILED')),
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'PENDING_ADMIN_APPROVAL', 'CLOSED', 'RECONCILED', 'REJECTED')),
     opening_float REAL NOT NULL DEFAULT 0 CHECK (opening_float >= 0),
     opened_at TEXT NOT NULL DEFAULT ${NOW_DEFAULT},
     closed_at TEXT,
@@ -217,10 +218,22 @@ const SQLITE_DDL_STATEMENTS: string[] = [
     closing_notes TEXT,
     reconciled_by TEXT REFERENCES users(id) ON DELETE SET NULL,
     reconciled_at TEXT,
-    reconciliation_notes TEXT
+    reconciliation_notes TEXT,
+    approval_status TEXT,
+    approved_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    approved_at TEXT,
+    approval_notes TEXT,
+    rejected_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    rejected_at TEXT,
+    rejection_reason TEXT,
+    cash_sales_total REAL,
+    cash_refunds_total REAL,
+    cash_movements_net REAL
   )`,
 
   `CREATE INDEX IF NOT EXISTS idx_shifts_cashier_status ON shifts(cashier_id, status)`,
+
+  `CREATE INDEX IF NOT EXISTS idx_shifts_status_opened ON shifts(status, opened_at DESC)`,
 
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_shifts_one_open_per_cashier
     ON shifts(cashier_id)
@@ -774,6 +787,70 @@ export async function migrateProductsRemoveNonNegativeStockCheck(db: DbPool): Pr
   return true;
 }
 
+async function migrateShiftsAdminVerification(db: DbPool): Promise<boolean> {
+  const tableRes = await db.query<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shifts'`
+  );
+  const existingSql = tableRes.rows[0]?.sql || '';
+  if (!existingSql || existingSql.includes('PENDING_ADMIN_APPROVAL')) {
+    return false;
+  }
+
+  const colRes = await db.query<{ name: string }>(`PRAGMA table_info(shifts)`);
+  const existingCols = colRes.rows.map((r) => r.name);
+  const colList = existingCols.map((c) => `"${c}"`).join(', ');
+
+  await db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    await db.transaction(async (tx) => {
+      await tx.query(`CREATE TABLE shifts_migration_new (
+        id TEXT PRIMARY KEY DEFAULT ${UUID_DEFAULT},
+        cashier_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        terminal_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'PENDING_ADMIN_APPROVAL', 'CLOSED', 'RECONCILED', 'REJECTED')),
+        opening_float REAL NOT NULL DEFAULT 0 CHECK (opening_float >= 0),
+        opened_at TEXT NOT NULL DEFAULT ${NOW_DEFAULT},
+        closed_at TEXT,
+        actual_closing_cash REAL,
+        expected_closing_cash REAL,
+        cash_variance REAL,
+        closing_notes TEXT,
+        reconciled_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reconciled_at TEXT,
+        reconciliation_notes TEXT,
+        approval_status TEXT,
+        approved_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        approved_at TEXT,
+        approval_notes TEXT,
+        rejected_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        rejected_at TEXT,
+        rejection_reason TEXT,
+        cash_sales_total REAL,
+        cash_refunds_total REAL,
+        cash_movements_net REAL
+      )`);
+      await tx.query(`INSERT INTO shifts_migration_new (${colList}) SELECT ${colList} FROM shifts`);
+      await tx.query('DROP TABLE shifts');
+      await tx.query('ALTER TABLE shifts_migration_new RENAME TO shifts');
+      await tx.query('CREATE INDEX IF NOT EXISTS idx_shifts_cashier_status ON shifts(cashier_id, status)');
+      await tx.query('CREATE INDEX IF NOT EXISTS idx_shifts_status_opened ON shifts(status, opened_at DESC)');
+      await tx.query(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_shifts_one_open_per_cashier ON shifts(cashier_id) WHERE status = 'OPEN'`
+      );
+    });
+  } finally {
+    await db.exec('PRAGMA foreign_keys = ON');
+  }
+
+  const fkCheck = await db.query<{ table: string; rowid: number; parent: string; fkid: number }>(
+    'PRAGMA foreign_key_check'
+  );
+  if (fkCheck.rows.length > 0) {
+    throw new Error(`SQLite foreign_key_check failed after shifts migration: ${JSON.stringify(fkCheck.rows)}`);
+  }
+  return true;
+}
+
 export async function runSqliteMigrations(db: DbPool): Promise<void> {
   await db.transaction(async (tx) => {
     for (const ddl of SQLITE_DDL_STATEMENTS) {
@@ -789,4 +866,5 @@ export async function runSqliteMigrations(db: DbPool): Promise<void> {
   });
 
   await migrateProductsRemoveNonNegativeStockCheck(db);
+  await migrateShiftsAdminVerification(db);
 }
