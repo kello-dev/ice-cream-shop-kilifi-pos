@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
 const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
 const { createDesktopUpdater } = require('./updater.cjs');
+const { resolveDesktopUserDataDir } = require('./profileResolver.cjs');
 
 const DESKTOP_CAPABILITY_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -18,17 +19,27 @@ try {
   acceptanceProfile = null;
 }
 
-if (process.env.KILIFI_USER_DATA_DIR && process.env.KILIFI_USER_DATA_DIR.trim()) {
-  app.setPath('userData', path.resolve(process.env.KILIFI_USER_DATA_DIR.trim()));
-} else if (acceptanceProfile && acceptanceProfile.userDataDirName) {
-  const localAppData = process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local');
-  const isolatedUserData = path.join(localAppData, acceptanceProfile.userDataDirName);
-  fs.mkdirSync(isolatedUserData, { recursive: true });
-  app.setPath('userData', isolatedUserData);
-  const isolatedTemp = path.join(isolatedUserData, acceptanceProfile.tempDirName || 'tmp');
-  fs.mkdirSync(isolatedTemp, { recursive: true });
-  app.setPath('temp', isolatedTemp);
+const resolvedProfile = resolveDesktopUserDataDir({
+  env: process.env,
+  argv: process.argv,
+  defaultUserDataDir: app.getPath('userData'),
+  acceptanceProfile,
+  localAppDataDir: process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local'),
+});
+
+if (resolvedProfile.userDataDir && resolvedProfile.userDataDir !== app.getPath('userData')) {
+  if (resolvedProfile.source === 'acceptance-profile') {
+    fs.mkdirSync(resolvedProfile.userDataDir, { recursive: true });
+    const isolatedTemp = path.join(resolvedProfile.userDataDir, acceptanceProfile.tempDirName || 'tmp');
+    fs.mkdirSync(isolatedTemp, { recursive: true });
+    app.setPath('temp', isolatedTemp);
+  }
+  app.setPath('userData', resolvedProfile.userDataDir);
 }
+if (resolvedProfile.pointerStatus === 'malformed' || resolvedProfile.pointerStatus === 'missing-target') {
+  console.warn(`[desktop] Ignored ${resolvedProfile.pointerStatus} active-profile.json pointer; using ${app.getPath('userData')}`);
+}
+console.log(`[desktop] Resolved userData (${resolvedProfile.source}): ${app.getPath('userData')}`);
 
 try {
   app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));

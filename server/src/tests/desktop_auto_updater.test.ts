@@ -18,6 +18,9 @@ const {
   createDesktopUpdater,
   evaluateUpdateSafetyGate,
 } = require(path.join(ROOT_DIR, 'desktop', 'updater.cjs'));
+const {
+  resolveDesktopUserDataDir,
+} = require(path.join(ROOT_DIR, 'desktop', 'profileResolver.cjs'));
 
 class MockAutoUpdater extends EventEmitter {
   autoDownload = true;
@@ -309,5 +312,112 @@ describe('Local Backend /api/hybrid/update-safety & Preload Security', () => {
     expect(preloadSrc).not.toContain('quitAndInstall');
     expect(preloadSrc).toContain('getUpdateState');
     expect(preloadSrc).toContain('installUpdate');
+  });
+
+  it('resolves userData consistently across CLI shortcut, updater restart, and env override without migrating', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kilifi-profile-resolve-'));
+    const defaultDir = path.join(tmpRoot, 'default-appdata');
+    const customDir = path.join(tmpRoot, 'KilifiPOS-Custom');
+    const emptyDir = path.join(tmpRoot, 'Empty-New-Dir');
+    await fs.mkdir(defaultDir, { recursive: true });
+    await fs.mkdir(customDir, { recursive: true });
+    await fs.mkdir(emptyDir, { recursive: true });
+    await fs.writeFile(path.join(customDir, 'kilifi-pos.sqlite'), 'sqlite-placeholder');
+
+    try {
+      // 1. Passing --user-data-dir pointing to an existing SQLite profile persists active-profile.json
+      const cliRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe', `--user-data-dir=${customDir}`],
+        defaultUserDataDir: defaultDir,
+      });
+      expect(cliRes).toEqual({ userDataDir: customDir, source: 'cli' });
+
+      // 2. Subsequent launch without CLI args (e.g. Start Menu or quitAndInstall restart) resolves to customDir
+      const restartRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe'],
+        defaultUserDataDir: defaultDir,
+      });
+      expect(restartRes).toEqual({
+        userDataDir: customDir,
+        source: 'profile-pointer',
+        pointerStatus: 'valid',
+      });
+
+      // 3. Explicit KILIFI_USER_DATA_DIR overrides pointer
+      const envRes = resolveDesktopUserDataDir({
+        env: { KILIFI_USER_DATA_DIR: emptyDir },
+        argv: ['app.exe'],
+        defaultUserDataDir: defaultDir,
+      });
+      expect(envRes).toEqual({ userDataDir: emptyDir, source: 'env' });
+
+      // 4. Passing --user-data-dir for a dir without kilifi-pos.sqlite does not overwrite pointer
+      const freshDefault = path.join(tmpRoot, 'fresh-default');
+      const noDbRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe', `--user-data-dir=${emptyDir}`],
+        defaultUserDataDir: freshDefault,
+      });
+      expect(noDbRes).toEqual({ userDataDir: emptyDir, source: 'cli' });
+      const fallbackRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe'],
+        defaultUserDataDir: freshDefault,
+      });
+      expect(fallbackRes).toEqual({
+        userDataDir: freshDefault,
+        source: 'default',
+        pointerStatus: 'none',
+      });
+
+      // 5. Malformed and stale pointers are safely ignored with explicit pointerStatus
+      const malformedDefault = path.join(tmpRoot, 'malformed-default');
+      await fs.mkdir(malformedDefault, { recursive: true });
+      await fs.writeFile(path.join(malformedDefault, 'active-profile.json'), '{bad-json');
+      const malformedRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe'],
+        defaultUserDataDir: malformedDefault,
+      });
+      expect(malformedRes).toEqual({
+        userDataDir: malformedDefault,
+        source: 'default',
+        pointerStatus: 'malformed',
+      });
+
+      await fs.writeFile(
+        path.join(malformedDefault, 'active-profile.json'),
+        JSON.stringify({ userDataDir: path.join(tmpRoot, 'Deleted-Dir') })
+      );
+      const staleRes = resolveDesktopUserDataDir({
+        env: {},
+        argv: ['app.exe'],
+        defaultUserDataDir: malformedDefault,
+      });
+      expect(staleRes).toEqual({
+        userDataDir: malformedDefault,
+        source: 'default',
+        pointerStatus: 'missing-target',
+      });
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('configures NSIS installer.nsh shortcut preservation in desktop/package.json', async () => {
+    const pkg = JSON.parse(
+      await fs.readFile(path.join(ROOT_DIR, 'desktop', 'package.json'), 'utf8')
+    );
+    const nsh = await fs.readFile(
+      path.join(ROOT_DIR, 'desktop', 'build', 'installer.nsh'),
+      'utf8'
+    );
+    expect(pkg.build.nsis.include).toBe('build/installer.nsh');
+    expect(pkg.build.files).toContain('profileResolver.cjs');
+    expect(nsh).toContain('!macro customInit');
+    expect(nsh).toContain('!macro customInstall');
+    expect(nsh).toContain('--user-data-dir');
   });
 });

@@ -21,6 +21,7 @@
     "files": [
       "main.cjs",
       "updater.cjs",
+      "profileResolver.cjs",
       "ipcSecurity.cjs",
       "networkPolicy.cjs",
       "preload.cjs",
@@ -71,7 +72,8 @@
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false,
       "shortcutName": "Ice Cream Shop Kilifi POS",
-      "uninstallDisplayName": "Ice Cream Shop Kilifi POS"
+      "uninstallDisplayName": "Ice Cream Shop Kilifi POS",
+      "include": "build/installer.nsh"
     }
   },
   "devDependencies": {
