@@ -225,6 +225,7 @@ export interface ReceiptData {
   cashierName: string;
   items: Array<{
     productName: string;
+    categoryName?: string | null;
     flavourName?: string | null;
     hasToppings?: boolean;
     quantity: number;

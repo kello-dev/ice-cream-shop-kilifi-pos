@@ -3,7 +3,10 @@ import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
 
-if ('serviceWorker' in navigator) {
+const isElectronRenderer =
+  typeof navigator !== 'undefined' && navigator.userAgent.includes('Electron');
+
+if ('serviceWorker' in navigator && !isElectronRenderer) {
   window.addEventListener('load', () => {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;

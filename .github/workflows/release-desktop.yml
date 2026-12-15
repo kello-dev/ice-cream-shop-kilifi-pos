@@ -46,3 +46,4 @@ jobs:
           files: |
             desktop/dist/*.exe
             desktop/dist/*.blockmap
+            desktop/dist/latest.yml

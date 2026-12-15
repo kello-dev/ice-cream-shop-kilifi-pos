@@ -38,7 +38,7 @@ export function buildEnv(source: NodeJS.ProcessEnv = process.env) {
     deviceId: source.DEVICE_ID?.trim() || '',
     remoteServerUrl: source.REMOTE_SERVER_URL?.trim() || '',
     activationRecoveryKey: source.ACTIVATION_RECOVERY_KEY?.trim() || '',
-    appVersion: source.APP_VERSION?.trim() || '1.0.0',
+    appVersion: source.APP_VERSION?.trim() || '1.0.1',
     pgliteDataDir: source.PGLITE_DATA_DIR?.trim() || './.pglite-data',
     sqliteDbPath: source.SQLITE_DB_PATH?.trim() || './.sqlite-data/kilifi-pos.sqlite',
     useEmbeddedSqlite:

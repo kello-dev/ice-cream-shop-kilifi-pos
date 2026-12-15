@@ -4,6 +4,7 @@ import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { Product } from '../types';
+import { getSellingOptionLabels } from '../utils/sellingOptions';
 
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
 const MAX_IMAGE_BYTES = 1400 * 1024; // ~1.4MB raw -> safely under 2MB JSON/base64 limit
@@ -41,6 +42,10 @@ export function CatalogPage() {
 
   const isAdmin = user?.role === 'ADMIN';
   const canEditPrices = isAdmin || Boolean(user?.can_manage_products);
+  const editOptionLabels = getSellingOptionLabels(editing?.category_name);
+  const createOptionLabels = getSellingOptionLabels(
+    categories.find((c) => c.id === categoryId)?.name
+  );
 
   const handleDeleteProduct = async () => {
     if (!deleteTarget || deleting) return;
@@ -483,7 +488,7 @@ export function CatalogPage() {
                             onChange={(e) => setPlainEnabled(e.target.checked)}
                             className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
                           />
-                          Plain (KSh)
+                          {editOptionLabels.option1} (KSh)
                         </label>
                         <input
                           type="number"
@@ -502,7 +507,7 @@ export function CatalogPage() {
                             onChange={(e) => setToppingsEnabled(e.target.checked)}
                             className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
                           />
-                          With Toppings (KSh)
+                          {editOptionLabels.option2} (KSh)
                         </label>
                         <input
                           type="number"
@@ -664,7 +669,7 @@ export function CatalogPage() {
                         onChange={(e) => setPlainEnabled(e.target.checked)}
                         className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
                       />
-                      Plain (KSh)
+                      {createOptionLabels.option1} (KSh)
                     </label>
                     <input
                       type="number"
@@ -683,7 +688,7 @@ export function CatalogPage() {
                         onChange={(e) => setToppingsEnabled(e.target.checked)}
                         className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
                       />
-                      With Toppings (KSh)
+                      {createOptionLabels.option2} (KSh)
                     </label>
                     <input
                       type="number"

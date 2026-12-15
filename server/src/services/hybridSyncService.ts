@@ -1006,7 +1006,31 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
   });
 }
 
+let hybridSyncActiveCount = 0;
+
+export function isHybridSyncInProgress(): boolean {
+  return hybridSyncActiveCount > 0;
+}
+
 export async function runHybridSync(
+  fetchFn: typeof fetch = fetch,
+  bearerToken?: string
+): Promise<{
+  status: 'OK' | 'SKIPPED' | 'REVOKED' | 'ERROR';
+  pushedCount: number;
+  conflictCount: number;
+  pulled: boolean;
+  error?: string;
+}> {
+  hybridSyncActiveCount += 1;
+  try {
+    return await runHybridSyncInternal(fetchFn, bearerToken);
+  } finally {
+    hybridSyncActiveCount = Math.max(0, hybridSyncActiveCount - 1);
+  }
+}
+
+async function runHybridSyncInternal(
   fetchFn: typeof fetch = fetch,
   bearerToken?: string
 ): Promise<{

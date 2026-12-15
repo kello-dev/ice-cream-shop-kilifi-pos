@@ -20,14 +20,71 @@ import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { BrandLogo } from './BrandLogo';
 import { SyncCentreModal } from './SyncCentreModal';
-import { getTerminalId } from '../api/client';
+import { apiRequest, getTerminalId } from '../api/client';
+import {
+  buildRendererSafetyState,
+  DesktopUpdateState,
+  getDesktopUpdaterBridge,
+} from '../utils/desktopUpdater';
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, authMode, logout } = useAuth();
-  const { isOnline, syncState, totalPendingCount, failedCount, lastSuccessfulSyncAt, hybridStatus } =
+  const { isOnline, syncState, totalPendingCount, failedCount, lastSuccessfulSyncAt, hybridStatus, syncing } =
     useSync();
   const [showSyncCentre, setShowSyncCentre] = useState(false);
+  const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
   const navigate = useNavigate();
+
+  React.useEffect(() => {
+    const bridge = getDesktopUpdaterBridge();
+    if (!bridge) return;
+    let mounted = true;
+    bridge.getUpdateState().then((st) => {
+      if (mounted) setUpdateState(st);
+    }).catch(() => {});
+    const unsub = bridge.onUpdateStatus((next) => {
+      if (mounted) setUpdateState(next);
+    });
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
+
+  const showUpdateBanner = Boolean(
+    updateState?.supported &&
+      (updateState.status === 'available' ||
+        updateState.status === 'downloading' ||
+        updateState.status === 'downloaded' ||
+        (updateState.safetyBlockers && updateState.safetyBlockers.length > 0)) &&
+      (!updateState.availableVersion || updateState.postponedVersion !== updateState.availableVersion)
+  );
+
+  const handleBannerInstall = async () => {
+    const bridge = getDesktopUpdaterBridge();
+    if (!bridge || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      let hasActiveShift = false;
+      try {
+        const shiftRes = await apiRequest<{ shift: any | null }>('/shifts/current');
+        hasActiveShift = Boolean(shiftRes?.shift);
+      } catch {
+        // main.cjs enforces shift & outbox safety directly as well
+      }
+      const res = await bridge.installUpdate(
+        buildRendererSafetyState({
+          hasActiveShift,
+          indexedDbPendingCount: totalPendingCount,
+          isSyncing: syncing,
+        })
+      );
+      setUpdateState(res.state);
+    } finally {
+      setUpdateBusy(false);
+    }
+  };
 
   const handleLogout = () => {
     if (totalPendingCount > 0) {
@@ -177,6 +234,68 @@ export function Layout({ children }: { children: React.ReactNode }) {
           className="no-print border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900"
         >
           Offline Cached Session — Server authorization cannot currently be verified. Privileged actions and queued sync items will be verified by the server when reconnected.
+        </div>
+      )}
+
+      {showUpdateBanner && updateState && (
+        <div
+          role="status"
+          className="no-print border-b border-kilifi-pink/30 bg-kilifi-pink-light/40 px-4 py-2 text-xs text-kilifi-chocolate"
+        >
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+            <div className="font-medium">
+              {updateState.status === 'available' && (
+                <span>
+                  POS update <strong>v{updateState.availableVersion}</strong> is available.
+                  {updateState.releaseNotes ? ` ${updateState.releaseNotes}` : ''}
+                </span>
+              )}
+              {updateState.status === 'downloading' && (
+                <span>
+                  Downloading POS update <strong>v{updateState.availableVersion}</strong> ({Math.round(updateState.progress?.percent ?? 0)}%)...
+                </span>
+              )}
+              {updateState.status === 'downloaded' && (
+                <span>
+                  POS update <strong>v{updateState.availableVersion}</strong> is ready to install.
+                  {updateState.safetyBlockers?.length > 0
+                    ? ` Blocked: ${updateState.safetyBlockers[0]}`
+                    : ''}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {updateState.status === 'available' && (
+                <button
+                  type="button"
+                  disabled={updateBusy}
+                  onClick={() => getDesktopUpdaterBridge()?.downloadUpdate()}
+                  className="rounded-lg bg-kilifi-pink px-3 py-1 font-semibold text-white hover:bg-kilifi-pink-dark"
+                >
+                  Download &amp; Install
+                </button>
+              )}
+              {updateState.status === 'downloaded' && (
+                <button
+                  type="button"
+                  disabled={updateBusy}
+                  onClick={handleBannerInstall}
+                  className="rounded-lg bg-emerald-700 px-3 py-1 font-semibold text-white hover:bg-emerald-800"
+                >
+                  Restart &amp; Install
+                </button>
+              )}
+              {updateState.status !== 'downloading' && (
+                <button
+                  type="button"
+                  onClick={() => getDesktopUpdaterBridge()?.postponeUpdate()}
+                  className="rounded-lg border border-kilifi-cream-border bg-white px-3 py-1 font-semibold text-kilifi-chocolate hover:bg-kilifi-cream"
+                >
+                  Remind Me Later
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

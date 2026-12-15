@@ -134,8 +134,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           JSON.stringify({ cachedAt: new Date().toISOString(), offlineExpiresAt: expIso })
         );
       })
-      .catch(() => {
-        if (navigator.onLine) {
+      .catch((err) => {
+        const isAuthRejected =
+          err instanceof ApiError && (err.status === 401 || err.status === 403);
+        if (isAuthRejected) {
           setAuthToken(null);
           clearClientSessionStorage();
           setUser(null);
@@ -146,6 +148,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setAuthToken(null);
             clearClientSessionStorage();
             setUser(null);
+            setOfflineExpiresAt(null);
           } else {
             setAuthMode('OFFLINE_CACHED');
           }

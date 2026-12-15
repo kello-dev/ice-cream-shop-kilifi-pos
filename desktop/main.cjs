@@ -4,6 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
 const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
+const { createDesktopUpdater } = require('./updater.cjs');
 
 const DESKTOP_CAPABILITY_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -387,11 +388,16 @@ function createMenu() {
 
 async function loadConfiguredApp() {
   if (!mainWindow) return;
+  const startedAt = Date.now();
   try {
+    const backendPromise = startLocalBackend();
     await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
-    const origin = await startLocalBackend();
+    const origin = await backendPromise;
+    console.log(`[desktop] Local POS backend ready in ${Date.now() - startedAt}ms`);
     await mainWindow.loadURL(origin);
+    console.log(`[desktop] POS renderer loaded in ${Date.now() - startedAt}ms`);
   } catch (err) {
+    console.error('[desktop] Startup failure:', err?.message || err);
     if (mainWindow && !mainWindow.isDestroyed()) {
       await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
       mainWindow.webContents.send('startup-error', err?.message || 'Local POS startup failed');
@@ -450,10 +456,29 @@ function createWindow() {
     event.preventDefault();
   });
 
-  mainWindow.webContents.on('did-fail-load', (_event, errorCode) => {
-    if (errorCode !== -3) {
-      mainWindow.loadFile(path.join(__dirname, 'offline.html'));
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (errorCode === -3) return;
+    if (!isMainFrame) {
+      console.warn(`[desktop] Subresource load failed (${errorCode}: ${errorDescription}) for ${validatedURL}`);
+      return;
     }
+    console.error(`[desktop] Main frame load failed (${errorCode}: ${errorDescription}) for ${validatedURL}`);
+    mainWindow.loadFile(path.join(__dirname, 'offline.html'));
+  });
+
+  mainWindow.webContents.on('render-process-gone', async (_event, details) => {
+    console.error('[desktop] Renderer process gone:', details?.reason, details?.exitCode);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
+      mainWindow.webContents.send(
+        'startup-error',
+        `POS window stopped unexpectedly (${details?.reason || 'unknown'}). Click Retry Local Engine to recover.`
+      );
+    }
+  });
+
+  mainWindow.on('unresponsive', () => {
+    console.warn('[desktop] Main window became unresponsive');
   });
 
   loadConfiguredApp();
@@ -575,6 +600,68 @@ ipcMain.handle('retry-startup', async (event) => {
   await loadConfiguredApp();
 });
 
+const desktopUpdater = createDesktopUpdater({
+  currentVersion: app.getVersion(),
+  isPackaged: app.isPackaged,
+  getBackendSafety: async () => {
+    if (!localOrigin) {
+      return { unreachable: true };
+    }
+    const res = await fetch(`${localOrigin}/api/hybrid/update-safety`, {
+      headers: {
+        'x-kilifi-desktop-secret': DESKTOP_CAPABILITY_SECRET,
+      },
+    });
+    if (!res.ok) {
+      return { unreachable: true };
+    }
+    return await res.json();
+  },
+  onStatusChange: (nextState) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop-update-status', nextState);
+    }
+  },
+  onBeforeInstall: async () => {
+    isQuitting = true;
+    await stopLocalBackend();
+  },
+});
+
+function assertUpdaterIpcSender(event) {
+  assertTrustedIpcSender(event, {
+    desktopDir: __dirname,
+    configuredServerUrl: trustedOriginForIpc(),
+    allowConfiguredOrigin: true,
+    mainWebContents: mainWindow?.webContents ?? null,
+  });
+}
+
+ipcMain.handle('get-update-state', (event) => {
+  assertUpdaterIpcSender(event);
+  return desktopUpdater.getState();
+});
+
+ipcMain.handle('check-for-updates', async (event, opts) => {
+  assertUpdaterIpcSender(event);
+  return desktopUpdater.checkForUpdates({ manual: Boolean(opts?.manual) });
+});
+
+ipcMain.handle('download-update', async (event) => {
+  assertUpdaterIpcSender(event);
+  return desktopUpdater.downloadUpdate();
+});
+
+ipcMain.handle('postpone-update', (event) => {
+  assertUpdaterIpcSender(event);
+  return desktopUpdater.postponeUpdate();
+});
+
+ipcMain.handle('install-update', async (event, rendererSafety) => {
+  assertUpdaterIpcSender(event);
+  return desktopUpdater.installUpdate(rendererSafety || {});
+});
+
 app.on('second-instance', () => {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
@@ -600,12 +687,14 @@ app.whenReady().then(() => {
   }
   createMenu();
   createWindow();
+  desktopUpdater.startSchedules();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
 app.on('before-quit', (event) => {
+  desktopUpdater.stopSchedules();
   if (isQuitting) return;
   if (serverChild) {
     event.preventDefault();

@@ -880,6 +880,29 @@ async function migrateProductSellingOptions(db: DbPool): Promise<void> {
   }
 }
 
+export async function isSqliteSchemaAndSeedReady(db: DbPool): Promise<boolean> {
+  try {
+    const migrationsTable = await db.query<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    );
+    if (migrationsTable.rows.length === 0) return false;
+
+    const existing = await db.query<{ filename: string }>(
+      'SELECT filename FROM schema_migrations'
+    );
+    const existingSet = new Set(existing.rows.map((r) => r.filename));
+    for (const filename of APPLIED_MIGRATION_FILENAMES) {
+      if (!existingSet.has(filename)) return false;
+    }
+
+    const productsCount = await db.query<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM products');
+    const categoriesCount = await db.query<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM categories');
+    return Number(productsCount.rows[0]?.cnt ?? 0) > 0 && Number(categoriesCount.rows[0]?.cnt ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function runSqliteMigrations(db: DbPool): Promise<void> {
   await db.transaction(async (tx) => {
     for (const ddl of SQLITE_DDL_STATEMENTS) {

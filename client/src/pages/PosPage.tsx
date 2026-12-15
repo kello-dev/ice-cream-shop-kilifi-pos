@@ -19,6 +19,12 @@ import {
 } from 'lucide-react';
 import { apiRequest, getAuthToken, getTerminalId } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { setActiveCartItemCount } from '../utils/desktopUpdater';
+import {
+  formatSellingOptionButtonLabel,
+  getSellingOptionLabel,
+  isMilkshakeCategory,
+} from '../utils/sellingOptions';
 import { useSync } from '../context/SyncContext';
 import {
   enqueueOfflineSale,
@@ -279,6 +285,10 @@ export function PosPage() {
       window.clearInterval(interval);
     };
   }, [isOnline, refreshCatalog]);
+
+  useEffect(() => {
+    setActiveCartItemCount(cart.length);
+  }, [cart.length]);
 
   const addToCart = (product: Product, hasToppings: boolean) => {
     const available = Number(product.stock_units ?? 0);
@@ -846,6 +856,10 @@ export function PosPage() {
           cashierName: user!.full_name,
           items: res.items.map((it) => ({
             productName: it.product_name_snapshot,
+            categoryName:
+              cart.find((c) => c.productId === it.product_id)?.categoryName ??
+              products.find((p) => p.id === it.product_id)?.category_name ??
+              null,
             flavourName: it.flavour_name_snapshot,
             hasToppings: it.has_toppings,
             quantity: it.quantity,
@@ -1220,7 +1234,11 @@ export function PosPage() {
                               onClick={() => handleProductClick(product, false)}
                               className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition disabled:opacity-40 disabled:cursor-not-allowed"
                             >
-                              Plain — KSh {product.base_price.toLocaleString()}
+                              {formatSellingOptionButtonLabel(
+                                product.category_name,
+                                false,
+                                product.base_price
+                              )}
                             </button>
                             <button
                               disabled={!isInStock}
@@ -1228,7 +1246,11 @@ export function PosPage() {
                               className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <Sparkles className="h-3.5 w-3.5" />
-                              With Toppings — KSh {Number(product.toppings_price).toLocaleString()}
+                              {formatSellingOptionButtonLabel(
+                                product.category_name,
+                                true,
+                                Number(product.toppings_price)
+                              )}
                             </button>
                           </>
                         );
@@ -1243,7 +1265,11 @@ export function PosPage() {
                           >
                             <Sparkles className="h-3.5 w-3.5" />
                             {isInStock
-                              ? `With Toppings — KSh ${Number(product.toppings_price).toLocaleString()}`
+                              ? formatSellingOptionButtonLabel(
+                                  product.category_name,
+                                  true,
+                                  Number(product.toppings_price)
+                                )
                               : 'Unavailable'}
                           </button>
                         );
@@ -1256,7 +1282,11 @@ export function PosPage() {
                           className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           {isInStock
-                            ? `Plain — KSh ${product.base_price.toLocaleString()}`
+                            ? formatSellingOptionButtonLabel(
+                                product.category_name,
+                                false,
+                                product.base_price
+                              )
                             : 'Unavailable'}
                         </button>
                       );
@@ -1306,7 +1336,11 @@ export function PosPage() {
                       </div>
                       <div className="text-xs text-kilifi-chocolate-soft">
                         KSh {item.unitPrice.toLocaleString()}
-                        {item.hasToppings ? ' • With Toppings' : ''}
+                        {item.hasToppings
+                          ? ` • ${getSellingOptionLabel(item.categoryName, true)}`
+                          : isMilkshakeCategory(item.categoryName)
+                          ? ' • Small'
+                          : ''}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">

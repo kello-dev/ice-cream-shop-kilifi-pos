@@ -1,7 +1,8 @@
 import type { Server } from 'node:http';
 import { createApp } from './app.js';
 import { env } from './config/env.js';
-import { getDb, setDb } from './db/pool.js';
+import { getDb, isSqliteDb, setDb } from './db/pool.js';
+import { isSqliteSchemaAndSeedReady } from './db/sqliteSchema.js';
 import { seedDatabase } from './db/seed.js';
 import {
   isHybridLocalEnabled,
@@ -59,8 +60,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     console.log(`Using embedded local PostgreSQL (PGlite) at ${pgliteDataDir}`);
   }
 
-  await seedDatabase();
-  console.log('Database migrated & seeded successfully.');
+  const db = getDb();
+  const isHybridLocal = process.env.HYBRID_LOCAL_MODE === 'true' || env.hybridLocalMode;
+  if (isHybridLocal && isSqliteDb(db) && (await isSqliteSchemaAndSeedReady(db))) {
+    console.log('SQLite schema and catalog already initialized; skipping redundant startup seed.');
+  } else {
+    await seedDatabase();
+    console.log('Database migrated & seeded successfully.');
+  }
 
   const app = createApp();
   const server = await new Promise<Server>((resolve, reject) => {

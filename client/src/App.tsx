@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './pages/LoginPage';
 import { UserRole } from './types';
 
@@ -52,14 +53,15 @@ export function App() {
     <AuthProvider>
       <SyncProvider>
         <BrowserRouter>
-          <Suspense
-            fallback={
-              <div className="min-h-screen flex items-center justify-center text-sm text-kilifi-chocolate-soft">
-                Loading Ice Cream Shop Kilifi POS...
-              </div>
-            }
-          >
-            <Routes>
+          <ErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="min-h-screen flex items-center justify-center text-sm text-kilifi-chocolate-soft">
+                  Loading Ice Cream Shop Kilifi POS...
+                </div>
+              }
+            >
+              <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/activate" element={<TerminalActivationPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
@@ -154,8 +156,9 @@ export function App() {
               }
             />
             <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Suspense>
+              </Routes>
+            </Suspense>
+          </ErrorBoundary>
         </BrowserRouter>
       </SyncProvider>
     </AuthProvider>

@@ -1,6 +1,6 @@
 {
   "name": "kilifi-pos-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Ice Cream Shop Kilifi POS – Windows Desktop Client",
   "main": "main.cjs",
   "private": true,
@@ -20,6 +20,7 @@
     },
     "files": [
       "main.cjs",
+      "updater.cjs",
       "ipcSecurity.cjs",
       "networkPolicy.cjs",
       "preload.cjs",
@@ -27,6 +28,13 @@
       "offline.html",
       "loading.html",
       "build/icon.ico"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "kello-dev",
+        "repo": "ice-cream-shop-kilifi-pos"
+      }
     ],
     "extraResources": [
       {
@@ -69,5 +77,8 @@
   "devDependencies": {
     "electron": "^45.5.0",
     "electron-builder": "^26.0.12"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

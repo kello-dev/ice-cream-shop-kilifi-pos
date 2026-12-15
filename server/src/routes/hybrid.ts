@@ -9,6 +9,7 @@ import {
   applySnapshotToLocalDb,
   getHybridDeviceConfig,
   isHybridLocalEnabled,
+  isHybridSyncInProgress,
   runHybridSync,
   saveHybridDeviceConfig,
   saveStaffOfflineAuthToken,
@@ -109,6 +110,35 @@ hybridRouter.get('/status', async (_req, res, next) => {
       appVersion: process.env.APP_VERSION?.trim() || env.appVersion,
       dbEngine: isSqliteDb(db) ? 'sqlite' : process.env.USE_EMBEDDED_PG === 'true' ? 'pglite' : 'postgres',
       windowsInstallerUrl: process.env.VITE_WINDOWS_INSTALLER_URL?.trim() || null,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+hybridRouter.get('/update-safety', async (req, res, next) => {
+  try {
+    if (!checkDesktopCapability(req, res)) return;
+    const db = getDb();
+    const shiftRes = await db
+      .query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM shifts WHERE status = 'OPEN'`
+      )
+      .catch(() => ({ rows: [{ count: 0 }] }));
+    const outboxRes = await db
+      .query<{ pending: number; failed: number }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE status IN ('PENDING', 'SYNCING'))::int AS pending,
+           COUNT(*) FILTER (WHERE status IN ('FAILED', 'CONFLICT', 'NEEDS_DISCOUNT_APPROVAL', 'REAUTH_REQUIRED'))::int AS failed
+         FROM sync_outbox`
+      )
+      .catch(() => ({ rows: [{ pending: 0, failed: 0 }] }));
+
+    res.json({
+      activeShiftCount: Number(shiftRes.rows[0]?.count ?? 0),
+      pendingOutboxCount: Number(outboxRes.rows[0]?.pending ?? 0),
+      failedOutboxCount: Number(outboxRes.rows[0]?.failed ?? 0),
+      syncInProgress: isHybridSyncInProgress(),
     });
   } catch (err) {
     next(err);

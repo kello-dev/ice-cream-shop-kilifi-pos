@@ -13,4 +13,15 @@ contextBridge.exposeInMainWorld('kilifiDesktop', {
     if (typeof cb !== 'function') return;
     ipcRenderer.on('startup-error', (_event, msg) => cb(msg));
   },
+  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
+  checkForUpdates: (opts) => ipcRenderer.invoke('check-for-updates', opts),
+  downloadUpdate: () => ipcRenderer.invoke('download-update'),
+  postponeUpdate: () => ipcRenderer.invoke('postpone-update'),
+  installUpdate: (safetyState) => ipcRenderer.invoke('install-update', safetyState),
+  onUpdateStatus: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_event, state) => cb(state);
+    ipcRenderer.on('desktop-update-status', listener);
+    return () => ipcRenderer.removeListener('desktop-update-status', listener);
+  },
 });

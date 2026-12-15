@@ -482,10 +482,6 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [user, refreshHybridStatus, refreshCatalog]);
 
   useEffect(() => {
-    refreshHybridStatus();
-  }, [user, refreshHybridStatus]);
-
-  useEffect(() => {
     if (!user || !hybridStatus?.hybridMode) return;
     const hybridTimer = window.setInterval(() => {
       refreshHybridStatus();
@@ -522,10 +518,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, [user, syncNow]);
 
   useEffect(() => {
+    refreshHybridStatus();
     if (user) {
       refreshCatalog();
       refreshPending();
-      refreshHybridStatus();
     }
   }, [user, refreshCatalog, refreshPending, refreshHybridStatus]);
 

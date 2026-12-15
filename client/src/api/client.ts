@@ -51,13 +51,31 @@ export async function apiRequest<T = any>(
   }
   headers.set('X-Terminal-Id', getTerminalId());
 
+  const controller = new AbortController();
+  const timeoutMs = 15000;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort();
+    } else {
+      options.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+  }
+
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        0,
+        'The POS server took too long to respond. Please check your connection and try again.'
+      );
+    }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new ApiError(
         0,
@@ -68,6 +86,8 @@ export async function apiRequest<T = any>(
       0,
       'Unable to reach the POS server. Check that the backend is running and network/CORS settings allow access.'
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   if (!res.ok) {

@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import { DesktopUpdateCard } from '../components/DesktopUpdateCard';
 import { HybridSettingsPanel } from '../components/HybridSettingsPanel';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
@@ -627,6 +628,8 @@ export function SettingsPage() {
           </div>
         </div>
       </div>
+
+      <DesktopUpdateCard />
 
       <HybridSettingsPanel />
 

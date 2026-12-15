@@ -11,7 +11,7 @@ import { exportSalesReportWorkbook } from '../utils/excelExport';
 
 export function TransactionsPage() {
   const { user } = useAuth();
-  const { isOnline, pendingSales, syncNow, syncing, lastSyncedAt } = useSync();
+  const { isOnline, pendingSales, syncNow, syncing, lastSyncedAt, products } = useSync();
   const [sales, setSales] = useState<any[]>([]);
   const [unmatched, setUnmatched] = useState<any[]>([]);
   const [allocTarget, setAllocTarget] = useState<any | null>(null);
@@ -668,6 +668,8 @@ export function TransactionsPage() {
                           cashierName: s.cashier_name,
                           items: s.items.map((it: any) => ({
                             productName: it.product_name_snapshot,
+                            categoryName:
+                              products.find((p) => p.id === it.product_id)?.category_name ?? null,
                             flavourName: it.flavour_name_snapshot,
                             hasToppings: it.has_toppings,
                             quantity: it.quantity,

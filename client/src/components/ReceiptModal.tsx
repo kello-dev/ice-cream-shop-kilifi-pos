@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { MessageCircle, Printer, X } from 'lucide-react';
 import { ReceiptData } from '../types';
+import { getSellingOptionLabel } from '../utils/sellingOptions';
 
 function normalizeKenyanWhatsAppPhone(raw: string): string {
   const cleaned = raw.replace(/[\s\-()]/g, '');
@@ -26,7 +27,7 @@ function formatWhatsAppReceiptText(receipt: ReceiptData): string {
   for (const item of receipt.items) {
     const flavourPart =
       item.flavourName && item.flavourName !== item.productName ? ` (${item.flavourName})` : '';
-    const toppingsPart = item.hasToppings ? ' [With Toppings]' : ' [Plain]';
+    const toppingsPart = ` [${getSellingOptionLabel(item.categoryName, Boolean(item.hasToppings))}]`;
     lines.push(
       `${item.quantity}x ${item.productName}${flavourPart}${toppingsPart} @ KSh ${item.unitPrice.toLocaleString()} = KSh ${item.lineTotal.toLocaleString()}`
     );
@@ -228,7 +229,7 @@ export function ReceiptModal({
                 </div>
                 <div className="text-[11px] text-kilifi-chocolate-soft pl-4">
                   @ KSh {item.unitPrice.toLocaleString()}
-                  {item.hasToppings ? ' • With Toppings' : ' • Plain'}
+                  {` • ${getSellingOptionLabel(item.categoryName, Boolean(item.hasToppings))}`}
                 </div>
               </div>
             ))}
