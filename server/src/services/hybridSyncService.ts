@@ -183,11 +183,17 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
     }
 
     for (const p of snapshot.products || []) {
+      const plainEnabled = p.plain_enabled !== undefined ? Boolean(p.plain_enabled) : true;
+      const toppingsEnabled =
+        p.toppings_enabled !== undefined
+          ? Boolean(p.toppings_enabled)
+          : p.toppings_price !== null && p.toppings_price !== undefined;
       await tx.query(
         `INSERT INTO products (
           id, category_id, flavour_id, name, description, image_url, base_price, toppings_price,
+          plain_enabled, toppings_enabled,
           stock_units, low_stock_threshold, is_active, purchase_unit, consumption_unit, scoops_per_packet, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
         ON CONFLICT (id) DO UPDATE SET
           category_id = EXCLUDED.category_id,
           flavour_id = EXCLUDED.flavour_id,
@@ -196,6 +202,8 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
           image_url = EXCLUDED.image_url,
           base_price = EXCLUDED.base_price,
           toppings_price = EXCLUDED.toppings_price,
+          plain_enabled = EXCLUDED.plain_enabled,
+          toppings_enabled = EXCLUDED.toppings_enabled,
           stock_units = ${hasPendingOutbox ? 'products.stock_units' : 'EXCLUDED.stock_units'},
           low_stock_threshold = EXCLUDED.low_stock_threshold,
           is_active = EXCLUDED.is_active,
@@ -212,6 +220,8 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
           p.image_url ?? null,
           Number(p.base_price),
           p.toppings_price !== null && p.toppings_price !== undefined ? Number(p.toppings_price) : null,
+          plainEnabled,
+          toppingsEnabled,
           Number(p.stock_units ?? 0),
           Number(p.low_stock_threshold ?? 5),
           p.is_active !== false,

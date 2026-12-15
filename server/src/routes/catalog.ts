@@ -44,6 +44,11 @@ catalogRouter.get('/', async (req, res, next) => {
         ...p,
         base_price: Number(p.base_price),
         toppings_price: p.toppings_price !== null ? Number(p.toppings_price) : null,
+        plain_enabled: p.plain_enabled !== undefined ? Boolean(p.plain_enabled) : true,
+        toppings_enabled:
+          p.toppings_enabled !== undefined
+            ? Boolean(p.toppings_enabled)
+            : Boolean(p.has_toppings_option && p.toppings_price !== null),
         scoops_per_packet: Number(p.scoops_per_packet || 1),
         last_purchase_cost: isCashier ? undefined : (p.last_purchase_cost !== null ? Number(p.last_purchase_cost) : 0),
         in_stock: Number(p.stock_units) > 0,
@@ -87,6 +92,8 @@ const createProductSchema = z.object({
   image_url: imageUrlSchema,
   base_price: z.number().min(0),
   toppings_price: z.number().min(0).nullable().optional(),
+  plain_enabled: z.boolean().optional(),
+  toppings_enabled: z.boolean().optional(),
   stock_units: z.number().int().min(0).optional(),
   low_stock_threshold: z.number().int().min(0).optional(),
   is_active: z.boolean().optional(),
@@ -100,9 +107,22 @@ catalogRouter.post('/products', requirePermission('can_manage_products'), async 
       return;
     }
     const d = parsed.data;
+    const plainEnabled = d.plain_enabled ?? true;
+    const toppingsPrice = d.toppings_price ?? null;
+    const toppingsEnabled = d.toppings_enabled ?? (toppingsPrice !== null);
+
+    if (!plainEnabled && !toppingsEnabled) {
+      res.status(400).json({ error: 'At least one selling option (Plain or With Toppings) must be enabled' });
+      return;
+    }
+    if (toppingsEnabled && toppingsPrice === null) {
+      res.status(400).json({ error: 'With Toppings price is required when With Toppings is enabled' });
+      return;
+    }
+
     const result = await getDb().query(
-      `INSERT INTO products (category_id, flavour_id, name, description, image_url, base_price, toppings_price, stock_units, low_stock_threshold, is_active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `INSERT INTO products (category_id, flavour_id, name, description, image_url, base_price, toppings_price, plain_enabled, toppings_enabled, stock_units, low_stock_threshold, is_active)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        RETURNING *`,
       [
         d.category_id,
@@ -111,7 +131,9 @@ catalogRouter.post('/products', requirePermission('can_manage_products'), async 
         d.description ?? null,
         d.image_url ?? null,
         d.base_price,
-        d.toppings_price ?? null,
+        toppingsPrice,
+        plainEnabled,
+        toppingsEnabled,
         d.stock_units ?? 100,
         d.low_stock_threshold ?? 10,
         d.is_active ?? true,
@@ -133,6 +155,8 @@ catalogRouter.post('/products', requirePermission('can_manage_products'), async 
         ...product,
         base_price: Number(product.base_price),
         toppings_price: product.toppings_price !== null ? Number(product.toppings_price) : null,
+        plain_enabled: Boolean(product.plain_enabled ?? true),
+        toppings_enabled: Boolean(product.toppings_enabled ?? false),
       },
     });
   } catch (err: any) {
@@ -150,6 +174,8 @@ const updateProductSchema = z.object({
   image_url: imageUrlSchema,
   base_price: z.number().min(0).optional(),
   toppings_price: z.number().min(0).nullable().optional(),
+  plain_enabled: z.boolean().optional(),
+  toppings_enabled: z.boolean().optional(),
   stock_units: z.number().int().min(0).optional(),
   low_stock_threshold: z.number().int().min(0).optional(),
   purchase_unit: z.string().trim().min(1).max(32).optional(),
@@ -173,6 +199,8 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
       d.image_url !== undefined ||
       d.base_price !== undefined ||
       d.toppings_price !== undefined ||
+      d.plain_enabled !== undefined ||
+      d.toppings_enabled !== undefined ||
       d.purchase_unit !== undefined ||
       d.consumption_unit !== undefined ||
       d.scoops_per_packet !== undefined ||
@@ -201,6 +229,22 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
         return null;
       }
 
+      const nextToppingsPrice = d.toppings_price === undefined ? existing.toppings_price : d.toppings_price;
+      const nextPlainEnabled = d.plain_enabled !== undefined ? d.plain_enabled : Boolean(existing.plain_enabled ?? true);
+      const nextToppingsEnabled =
+        d.toppings_enabled !== undefined
+          ? d.toppings_enabled
+          : d.toppings_price !== undefined
+          ? nextToppingsPrice !== null
+          : Boolean(existing.toppings_enabled ?? false);
+
+      if (!nextPlainEnabled && !nextToppingsEnabled) {
+        return { errorStatus: 400 as const, errorMessage: 'At least one selling option (Plain or With Toppings) must be enabled' };
+      }
+      if (nextToppingsEnabled && (nextToppingsPrice === null || nextToppingsPrice === undefined)) {
+        return { errorStatus: 400 as const, errorMessage: 'With Toppings price is required when With Toppings is enabled' };
+      }
+
       const updatedRes = await tx.query(
         `UPDATE products SET
           name = $1,
@@ -208,21 +252,25 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
           image_url = $3,
           base_price = $4,
           toppings_price = $5,
-          stock_units = $6,
-          low_stock_threshold = $7,
-          purchase_unit = $8,
-          consumption_unit = $9,
-          scoops_per_packet = $10,
-          is_active = $11,
+          plain_enabled = $6,
+          toppings_enabled = $7,
+          stock_units = $8,
+          low_stock_threshold = $9,
+          purchase_unit = $10,
+          consumption_unit = $11,
+          scoops_per_packet = $12,
+          is_active = $13,
           updated_at = NOW()
-         WHERE id = $12
+         WHERE id = $14
          RETURNING *`,
         [
           d.name ?? existing.name,
           d.description === undefined ? existing.description : d.description,
           d.image_url === undefined ? existing.image_url : d.image_url,
           d.base_price ?? existing.base_price,
-          d.toppings_price === undefined ? existing.toppings_price : d.toppings_price,
+          nextToppingsPrice,
+          nextPlainEnabled,
+          nextToppingsEnabled,
           d.stock_units ?? existing.stock_units,
           d.low_stock_threshold ?? existing.low_stock_threshold,
           d.purchase_unit ?? existing.purchase_unit,
@@ -280,12 +328,18 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
       res.status(404).json({ error: 'Product not found' });
       return;
     }
+    if ('errorStatus' in updated && updated.errorStatus) {
+      res.status(updated.errorStatus).json({ error: updated.errorMessage });
+      return;
+    }
 
     res.json({
       product: {
         ...updated,
         base_price: Number(updated.base_price),
         toppings_price: updated.toppings_price !== null ? Number(updated.toppings_price) : null,
+        plain_enabled: Boolean(updated.plain_enabled ?? true),
+        toppings_enabled: Boolean(updated.toppings_enabled ?? false),
       },
     });
   } catch (err) {

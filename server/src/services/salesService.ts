@@ -527,6 +527,8 @@ export async function processSale(
         name: string;
         base_price: string;
         toppings_price: string | null;
+        plain_enabled?: boolean;
+        toppings_enabled?: boolean;
         category_name: string;
         has_toppings_option: boolean;
         requires_flavour: boolean;
@@ -535,7 +537,8 @@ export async function processSale(
         stock_units: number;
         is_active: boolean;
       }>(
-        `SELECT p.id, p.name, p.base_price, p.toppings_price, p.flavour_id, p.stock_units, p.is_active,
+        `SELECT p.id, p.name, p.base_price, p.toppings_price, p.plain_enabled, p.toppings_enabled,
+                p.flavour_id, p.stock_units, p.is_active,
                 c.name AS category_name, c.has_toppings_option, c.requires_flavour,
                 f.name AS flavour_name
          FROM products p
@@ -562,7 +565,15 @@ export async function processSale(
         );
       }
 
-      const hasToppings = Boolean(item.hasToppings && prod.has_toppings_option && prod.toppings_price !== null);
+      const plainEnabled = prod.plain_enabled !== undefined ? Boolean(prod.plain_enabled) : true;
+      const toppingsEnabled =
+        prod.toppings_enabled !== undefined
+          ? Boolean(prod.toppings_enabled)
+          : Boolean(prod.has_toppings_option && prod.toppings_price !== null);
+      const hasToppings =
+        !plainEnabled && toppingsEnabled && prod.toppings_price !== null
+          ? true
+          : Boolean(item.hasToppings && toppingsEnabled && prod.toppings_price !== null);
       const catalogUnitPrice = hasToppings ? Number(prod.toppings_price) : Number(prod.base_price);
 
       let unitPrice = catalogUnitPrice;

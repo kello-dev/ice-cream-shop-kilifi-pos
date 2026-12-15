@@ -1205,33 +1205,62 @@ export function PosPage() {
                   </div>
 
                   <div className="mt-4 flex flex-wrap gap-2">
-                    {product.has_toppings_option && product.toppings_price !== null ? (
-                      <>
+                    {(() => {
+                      const plainEnabled = product.plain_enabled ?? true;
+                      const toppingsEnabled =
+                        (product.toppings_enabled ??
+                          Boolean(product.has_toppings_option && product.toppings_price !== null)) &&
+                        product.toppings_price !== null;
+
+                      if (plainEnabled && toppingsEnabled) {
+                        return (
+                          <>
+                            <button
+                              disabled={!isInStock}
+                              onClick={() => handleProductClick(product, false)}
+                              className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              Plain — KSh {product.base_price.toLocaleString()}
+                            </button>
+                            <button
+                              disabled={!isInStock}
+                              onClick={() => handleProductClick(product, true)}
+                              className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              With Toppings — KSh {Number(product.toppings_price).toLocaleString()}
+                            </button>
+                          </>
+                        );
+                      }
+
+                      if (toppingsEnabled) {
+                        return (
+                          <button
+                            disabled={!isInStock}
+                            onClick={() => handleProductClick(product, true)}
+                            className="w-full inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {isInStock
+                              ? `With Toppings — KSh ${Number(product.toppings_price).toLocaleString()}`
+                              : 'Unavailable'}
+                          </button>
+                        );
+                      }
+
+                      return (
                         <button
                           disabled={!isInStock}
                           onClick={() => handleProductClick(product, false)}
-                          className="flex-1 rounded-xl border border-kilifi-cream-border bg-kilifi-cream-warm px-3 py-2 text-xs font-semibold text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white hover:border-kilifi-pink transition disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition disabled:opacity-40 disabled:cursor-not-allowed"
                         >
-                          Plain • KSh {product.base_price}
+                          {isInStock
+                            ? `Plain — KSh ${product.base_price.toLocaleString()}`
+                            : 'Unavailable'}
                         </button>
-                        <button
-                          disabled={!isInStock}
-                          onClick={() => handleProductClick(product, true)}
-                          className="flex-1 inline-flex items-center justify-center gap-1 rounded-xl bg-kilifi-pink-light px-3 py-2 text-xs font-semibold text-kilifi-pink hover:bg-kilifi-pink hover:text-white transition disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          <Sparkles className="h-3.5 w-3.5" />
-                          Toppings • KSh {product.toppings_price}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        disabled={!isInStock}
-                        onClick={() => handleProductClick(product, false)}
-                        className="w-full rounded-xl bg-kilifi-pink px-3 py-2 text-xs font-semibold text-white hover:bg-kilifi-pink-dark transition disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        {isInStock ? `Add • KSh ${product.base_price.toLocaleString()}` : 'Unavailable'}
-                      </button>
-                    )}
+                      );
+                    })()}
                   </div>
                 </div>
               );

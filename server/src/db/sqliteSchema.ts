@@ -29,6 +29,7 @@ const APPLIED_MIGRATION_FILENAMES = [
   '021_hybrid_devices_and_discrepancies.sql',
   '022_device_activation_codes.sql',
   '023_shift_admin_verification.sql',
+  '024_product_selling_options.sql',
 ] as const;
 
 const SQLITE_DDL_STATEMENTS: string[] = [
@@ -118,6 +119,8 @@ const SQLITE_DDL_STATEMENTS: string[] = [
     image_url TEXT,
     base_price REAL NOT NULL CHECK (base_price >= 0),
     toppings_price REAL CHECK (toppings_price IS NULL OR toppings_price >= 0),
+    plain_enabled INTEGER NOT NULL DEFAULT 1,
+    toppings_enabled INTEGER NOT NULL DEFAULT 0,
     stock_units INTEGER NOT NULL DEFAULT 0,
     low_stock_threshold INTEGER NOT NULL DEFAULT 10 CHECK (low_stock_threshold >= 0),
     purchase_unit TEXT NOT NULL DEFAULT 'Packet',
@@ -729,6 +732,8 @@ const PRODUCTS_TABLE_DDL_NO_STOCK_CHECK = `(
     image_url TEXT,
     base_price REAL NOT NULL CHECK (base_price >= 0),
     toppings_price REAL CHECK (toppings_price IS NULL OR toppings_price >= 0),
+    plain_enabled INTEGER NOT NULL DEFAULT 1,
+    toppings_enabled INTEGER NOT NULL DEFAULT 0,
     stock_units INTEGER NOT NULL DEFAULT 0,
     low_stock_threshold INTEGER NOT NULL DEFAULT 10 CHECK (low_stock_threshold >= 0),
     purchase_unit TEXT NOT NULL DEFAULT 'Packet',
@@ -851,6 +856,30 @@ async function migrateShiftsAdminVerification(db: DbPool): Promise<boolean> {
   return true;
 }
 
+async function migrateProductSellingOptions(db: DbPool): Promise<void> {
+  const colRes = await db.query<{ name: string }>(`PRAGMA table_info(products)`);
+  const existingCols = new Set(colRes.rows.map((r) => r.name));
+  let addedToppingsCol = false;
+  if (!existingCols.has('plain_enabled')) {
+    await db.exec(`ALTER TABLE products ADD COLUMN plain_enabled INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!existingCols.has('toppings_enabled')) {
+    await db.exec(`ALTER TABLE products ADD COLUMN toppings_enabled INTEGER NOT NULL DEFAULT 0`);
+    addedToppingsCol = true;
+  }
+  if (addedToppingsCol) {
+    await db.query(
+      `UPDATE products
+       SET toppings_enabled = 1
+       WHERE toppings_price IS NOT NULL
+         AND toppings_enabled = 0
+         AND EXISTS (
+           SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.has_toppings_option = 1
+         )`
+    );
+  }
+}
+
 export async function runSqliteMigrations(db: DbPool): Promise<void> {
   await db.transaction(async (tx) => {
     for (const ddl of SQLITE_DDL_STATEMENTS) {
@@ -866,5 +895,6 @@ export async function runSqliteMigrations(db: DbPool): Promise<void> {
   });
 
   await migrateProductsRemoveNonNegativeStockCheck(db);
+  await migrateProductSellingOptions(db);
   await migrateShiftsAdminVerification(db);
 }

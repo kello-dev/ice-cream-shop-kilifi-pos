@@ -45,6 +45,8 @@ export interface Product {
   image_url?: string | null;
   base_price: number;
   toppings_price: number | null;
+  plain_enabled?: boolean;
+  toppings_enabled?: boolean;
   has_toppings_option: boolean;
   requires_flavour: boolean;
   has_recipe?: boolean;

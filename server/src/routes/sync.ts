@@ -1485,6 +1485,7 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
       const products = isFirstPage
         ? await tx.query(
             `SELECT id, category_id, flavour_id, name, description, image_url, base_price, toppings_price,
+                    plain_enabled, toppings_enabled,
                     stock_units, low_stock_threshold, is_active, purchase_unit,
                     consumption_unit, scoops_per_packet, last_purchase_cost
              FROM products ORDER BY name`

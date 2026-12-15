@@ -23,6 +23,8 @@ export function CatalogPage() {
   const createFileInputRef = useRef<HTMLInputElement | null>(null);
   const [basePrice, setBasePrice] = useState('');
   const [toppingsPrice, setToppingsPrice] = useState('');
+  const [plainEnabled, setPlainEnabled] = useState(true);
+  const [toppingsEnabled, setToppingsEnabled] = useState(false);
   const [stockUnits, setStockUnits] = useState('');
   const [purchaseUnit, setPurchaseUnit] = useState('Packet');
   const [consumptionUnit, setConsumptionUnit] = useState('Scoop');
@@ -136,6 +138,10 @@ export function CatalogPage() {
     setImageChanged(false);
     setBasePrice(String(p.base_price));
     setToppingsPrice(p.toppings_price !== null ? String(p.toppings_price) : '');
+    setPlainEnabled(p.plain_enabled ?? true);
+    setToppingsEnabled(
+      p.toppings_enabled ?? Boolean(p.has_toppings_option && p.toppings_price !== null)
+    );
     setStockUnits(String(p.stock_units));
     setPurchaseUnit(p.purchase_unit || 'Packet');
     setConsumptionUnit(p.consumption_unit || 'Scoop');
@@ -157,8 +163,20 @@ export function CatalogPage() {
         if (imageChanged) {
           payload.image_url = imageUrl || null;
         }
-        payload.base_price = Number(basePrice);
-        payload.toppings_price = toppingsPrice ? Number(toppingsPrice) : null;
+        if (!plainEnabled && !toppingsEnabled) {
+          setError('At least one selling option (Plain or With Toppings) must be enabled.');
+          setSaving(false);
+          return;
+        }
+        if (toppingsEnabled && (!toppingsPrice || Number(toppingsPrice) < 0)) {
+          setError('Please enter a valid complete price for With Toppings.');
+          setSaving(false);
+          return;
+        }
+        payload.base_price = plainEnabled ? Number(basePrice || 0) : Number(basePrice || toppingsPrice || 0);
+        payload.toppings_price = toppingsPrice !== '' ? Number(toppingsPrice) : null;
+        payload.plain_enabled = plainEnabled;
+        payload.toppings_enabled = toppingsEnabled;
         payload.purchase_unit = purchaseUnit;
         payload.consumption_unit = consumptionUnit;
         payload.scoops_per_packet = Number(scoopsPerPacket || 1);
@@ -180,6 +198,14 @@ export function CatalogPage() {
 
   const handleCreateProduct = async () => {
     setError('');
+    if (!plainEnabled && !toppingsEnabled) {
+      setError('At least one selling option (Plain or With Toppings) must be enabled.');
+      return;
+    }
+    if (toppingsEnabled && (!toppingsPrice || Number(toppingsPrice) < 0)) {
+      setError('Please enter a valid complete price for With Toppings.');
+      return;
+    }
     try {
       await apiRequest('/catalog/products', {
         method: 'POST',
@@ -188,8 +214,10 @@ export function CatalogPage() {
           name,
           description: description || null,
           image_url: imageUrl || null,
-          base_price: Number(basePrice),
-          toppings_price: toppingsPrice ? Number(toppingsPrice) : null,
+          base_price: plainEnabled ? Number(basePrice || 0) : Number(basePrice || toppingsPrice || 0),
+          toppings_price: toppingsPrice !== '' ? Number(toppingsPrice) : null,
+          plain_enabled: plainEnabled,
+          toppings_enabled: toppingsEnabled,
           stock_units: Number(stockUnits || 100),
           is_active: true,
         }),
@@ -200,6 +228,8 @@ export function CatalogPage() {
       setImageUrl('');
       setBasePrice('');
       setToppingsPrice('');
+      setPlainEnabled(true);
+      setToppingsEnabled(false);
       setStockUnits('');
       await refreshCatalog();
     } catch (err: any) {
@@ -227,6 +257,8 @@ export function CatalogPage() {
               setName('');
               setBasePrice('');
               setToppingsPrice('');
+              setPlainEnabled(true);
+              setToppingsEnabled(false);
               setStockUnits('100');
               setShowCreate(true);
             }}
@@ -297,9 +329,18 @@ export function CatalogPage() {
                     </div>
                   </div>
                 </td>
-                <td className="px-4 py-3">KSh {p.base_price.toLocaleString()}</td>
                 <td className="px-4 py-3">
-                  {p.toppings_price !== null ? `KSh ${p.toppings_price.toLocaleString()}` : '—'}
+                  {(p.plain_enabled ?? true) ? `KSh ${p.base_price.toLocaleString()}` : (
+                    <span className="text-kilifi-chocolate-soft">Disabled</span>
+                  )}
+                </td>
+                <td className="px-4 py-3">
+                  {(p.toppings_enabled ?? Boolean(p.has_toppings_option && p.toppings_price !== null)) &&
+                  p.toppings_price !== null ? (
+                    `KSh ${p.toppings_price.toLocaleString()}`
+                  ) : (
+                    <span className="text-kilifi-chocolate-soft">—</span>
+                  )}
                 </td>
                 <td className="px-4 py-3">
                   <span
@@ -429,26 +470,54 @@ export function CatalogPage() {
                       className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold mb-1">Base / Plain (KSh)</label>
-                      <input
-                        type="number"
-                        value={basePrice}
-                        onChange={(e) => setBasePrice(e.target.value)}
-                        className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                      />
+                  <div className="rounded-2xl border border-kilifi-cream-border bg-kilifi-cream/30 p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-kilifi-chocolate">
+                      Selling Options &amp; Complete Prices
                     </div>
-                    <div>
-                      <label className="block text-xs font-semibold mb-1">With Toppings (KSh)</label>
-                      <input
-                        type="number"
-                        value={toppingsPrice}
-                        onChange={(e) => setToppingsPrice(e.target.value)}
-                        placeholder="Optional"
-                        className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                      />
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={plainEnabled}
+                            onChange={(e) => setPlainEnabled(e.target.checked)}
+                            className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
+                          />
+                          Plain (KSh)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={basePrice}
+                          onChange={(e) => setBasePrice(e.target.value)}
+                          disabled={!plainEnabled}
+                          className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 disabled:opacity-50"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={toppingsEnabled}
+                            onChange={(e) => setToppingsEnabled(e.target.checked)}
+                            className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
+                          />
+                          With Toppings (KSh)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={toppingsPrice}
+                          onChange={(e) => setToppingsPrice(e.target.value)}
+                          disabled={!toppingsEnabled}
+                          placeholder="Complete price"
+                          className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 disabled:opacity-50"
+                        />
+                      </div>
                     </div>
+                    <p className="text-[11px] text-kilifi-chocolate-soft">
+                      Enter complete selling prices for each enabled option (not an add-on surcharge).
+                    </p>
                   </div>
                 </>
               )}
@@ -582,25 +651,54 @@ export function CatalogPage() {
                   className="w-full text-xs"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Base Price (KSh)</label>
-                  <input
-                    type="number"
-                    value={basePrice}
-                    onChange={(e) => setBasePrice(e.target.value)}
-                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                  />
+              <div className="rounded-2xl border border-kilifi-cream-border bg-kilifi-cream/30 p-3 space-y-2.5">
+                <div className="text-xs font-semibold text-kilifi-chocolate">
+                  Selling Options &amp; Complete Prices
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Toppings Price (KSh)</label>
-                  <input
-                    type="number"
-                    value={toppingsPrice}
-                    onChange={(e) => setToppingsPrice(e.target.value)}
-                    className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2"
-                  />
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={plainEnabled}
+                        onChange={(e) => setPlainEnabled(e.target.checked)}
+                        className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
+                      />
+                      Plain (KSh)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={basePrice}
+                      onChange={(e) => setBasePrice(e.target.value)}
+                      disabled={!plainEnabled}
+                      className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 disabled:opacity-50"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={toppingsEnabled}
+                        onChange={(e) => setToppingsEnabled(e.target.checked)}
+                        className="rounded border-kilifi-cream-border text-kilifi-pink focus:ring-kilifi-pink"
+                      />
+                      With Toppings (KSh)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={toppingsPrice}
+                      onChange={(e) => setToppingsPrice(e.target.value)}
+                      disabled={!toppingsEnabled}
+                      placeholder="Complete price"
+                      className="w-full rounded-xl border border-kilifi-cream-border px-3 py-2 disabled:opacity-50"
+                    />
+                  </div>
                 </div>
+                <p className="text-[11px] text-kilifi-chocolate-soft">
+                  Enter complete selling prices for each enabled option (not an add-on surcharge).
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-semibold mb-1">Initial Stock</label>

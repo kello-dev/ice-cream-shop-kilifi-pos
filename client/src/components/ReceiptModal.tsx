@@ -26,7 +26,7 @@ function formatWhatsAppReceiptText(receipt: ReceiptData): string {
   for (const item of receipt.items) {
     const flavourPart =
       item.flavourName && item.flavourName !== item.productName ? ` (${item.flavourName})` : '';
-    const toppingsPart = item.hasToppings ? ' [With Toppings]' : '';
+    const toppingsPart = item.hasToppings ? ' [With Toppings]' : ' [Plain]';
     lines.push(
       `${item.quantity}x ${item.productName}${flavourPart}${toppingsPart} @ KSh ${item.unitPrice.toLocaleString()} = KSh ${item.lineTotal.toLocaleString()}`
     );
@@ -228,7 +228,7 @@ export function ReceiptModal({
                 </div>
                 <div className="text-[11px] text-kilifi-chocolate-soft pl-4">
                   @ KSh {item.unitPrice.toLocaleString()}
-                  {item.hasToppings ? ' • With Toppings' : ''}
+                  {item.hasToppings ? ' • With Toppings' : ' • Plain'}
                 </div>
               </div>
             ))}
