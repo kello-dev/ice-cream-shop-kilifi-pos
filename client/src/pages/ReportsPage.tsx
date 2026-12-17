@@ -16,6 +16,7 @@ import {
   exportStockReportWorkbook,
 } from '../utils/excelExport';
 import { prepareStockReportExportData } from '../utils/stockReportSync';
+import { buildOfflineReportData, matchesReportDateRange } from '../utils/offlineReports';
 
 export function ReportsPage() {
   const { user } = useAuth();
@@ -69,49 +70,23 @@ export function ReportsPage() {
       setLoading(false);
     }
 
-    const cached = await loadDataCache<{ data: any; invData: any }>(
-      `reports_${isSupervisor ? 'sup' : 'cash'}`
-    );
-    const pendingCashTotal = pendingSales
-      .filter((s) => s.paymentMethod === 'CASH')
-      .reduce((sum, s) => sum + s.totalAmount, 0);
-    const pendingExpTotal = pendingExpenditures.reduce((sum, e) => sum + e.totalCost, 0);
-
-    if (cached) {
-      const base = cached.data.data || {};
-      setData({
-        ...base,
-        summary: {
-          ...(base.summary || {}),
-          total_sales_count: Number(base.summary?.total_sales_count || 0) + pendingSales.length,
-          cash_collected: Number(base.summary?.cash_collected || 0) + pendingCashTotal,
-          total_revenue: Number(base.summary?.total_revenue || 0) + pendingCashTotal,
-        },
-        offlinePendingSalesCount: pendingSales.length,
-        offlinePendingExpTotal: pendingExpTotal,
-      });
-      setInvData(cached.data.invData || null);
-      setIsOfflineReport(true);
-      setReportCachedAt(cached.updatedAt);
-    } else {
-      setData({
-        summary: {
-          total_sales_count: pendingSales.length,
-          total_revenue: pendingCashTotal,
-          cash_collected: pendingCashTotal,
-          mpesa_collected: 0,
-          in_house_total: 0,
-          approved_expenditures: 0,
-          net_revenue: pendingCashTotal,
-        },
-        paymentBreakdown: [],
-        topProducts: [],
-        offlinePendingSalesCount: pendingSales.length,
-        offlinePendingExpTotal: pendingExpTotal,
-      });
-      setIsOfflineReport(true);
-      setReportCachedAt(lastSyncedAt);
-    }
+    const [cached, cachedExps] = await Promise.all([
+      loadDataCache<{ data: any; invData: any }>(`reports_${isSupervisor ? 'sup' : 'cash'}`),
+      isSupervisor ? loadDataCache<any[]>('expenditures') : Promise.resolve(null),
+    ]);
+    const offlineReport = buildOfflineReportData({
+      cachedReport: cached?.data?.data || null,
+      cachedExpenditures: cachedExps?.data || null,
+      pendingSales,
+      pendingExpenditures,
+      isSupervisor,
+      from: customFrom,
+      to: customTo,
+    });
+    setData(offlineReport);
+    setInvData(cached?.data?.invData || null);
+    setIsOfflineReport(true);
+    setReportCachedAt(cached?.updatedAt || lastSyncedAt);
   };
 
   useEffect(() => {
@@ -162,14 +137,8 @@ export function ReportsPage() {
     URL.revokeObjectURL(url);
   };
 
-  const matchesDateRange = (isoDate: string | undefined | null) => {
-    if (!isoDate) return true;
-    const t = new Date(isoDate).getTime();
-    if (Number.isNaN(t)) return true;
-    if (appliedFrom && t < new Date(`${appliedFrom}T00:00:00`).getTime()) return false;
-    if (appliedTo && t > new Date(`${appliedTo}T23:59:59.999`).getTime()) return false;
-    return true;
-  };
+  const matchesDateRange = (isoDate: string | undefined | null) =>
+    matchesReportDateRange(isoDate, appliedFrom, appliedTo);
 
   const handleExportSalesExcel = async () => {
     let salesRows: any[] = [];
@@ -412,8 +381,15 @@ export function ReportsPage() {
 
       {(!isOnline || isOfflineReport) && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
-          <strong>OFFLINE DATA:</strong> Showing cached report metrics + {pendingSales.length} pending offline sales
-          {pendingPurchases.length > 0 ? ` and ${pendingPurchases.length} pending offline purchases` : ''}.
+          <strong>OFFLINE DATA:</strong>{' '}
+          {data?.hasCachedBase === false
+            ? 'No cached server report is available yet; showing pending offline records only (synchronization pending).'
+            : `Showing locally cached report metrics + ${pendingSales.length} pending offline sale(s)`}
+          {pendingPurchases.length > 0 ? `, ${pendingPurchases.length} pending offline purchase(s)` : ''}
+          {isSupervisor && pendingExpenditures.length > 0
+            ? `, ${pendingExpenditures.length} pending offline expenditure(s) (KSh ${(data?.offlinePendingExpTotal ?? 0).toLocaleString()}, unapproved)`
+            : ''}
+          .
           {reportCachedAt ? ` Last synced: ${new Date(reportCachedAt).toLocaleString()}` : ''}
         </div>
       )}
@@ -555,18 +531,38 @@ export function ReportsPage() {
               </div>
             </div>
 
-            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
-              <div className="text-xs font-semibold text-kilifi-chocolate-soft">
-                Approved Expenditure &amp; Stock VAT
-              </div>
-              <div className="mt-1 text-xl font-bold text-kilifi-chocolate">
-                KSh {(data.summary.approved_expenditure_total ?? 0).toLocaleString()}
-              </div>
-              <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
-                Pending Exp: KSh {(data.summary.pending_expenditure_total ?? 0).toLocaleString()} • Stock VAT: KSh{' '}
-                {(data.summary.stock_purchase_vat ?? 0).toLocaleString()}
-              </div>
-            </div>
+            {isSupervisor && (
+              <>
+                <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
+                  <div className="text-xs font-semibold text-kilifi-chocolate-soft">
+                    Approved Expenditures
+                  </div>
+                  <div className="mt-1 text-xl font-bold text-kilifi-chocolate">
+                    KSh {(data.summary.approved_expenditure_total ?? 0).toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-kilifi-chocolate-soft mt-1">
+                    Pending Exp: KSh {(data.summary.pending_expenditure_total ?? 0).toLocaleString()} • Stock VAT: KSh{' '}
+                    {(data.summary.stock_purchase_vat ?? 0).toLocaleString()}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-sky-200 bg-sky-50/50 p-4 shadow-sm">
+                  <div className="text-xs font-semibold text-sky-900">
+                    Net Cash After Approved Expenditures
+                  </div>
+                  <div className="mt-1 text-xl font-bold text-sky-800">
+                    KSh{' '}
+                    {(
+                      data.summary.net_cash_after_expenditures ??
+                      data.summary.actual_money_collected - (data.summary.approved_expenditure_total ?? 0)
+                    ).toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-sky-800 mt-1">
+                    Collected sales minus approved expenses (not accounting net profit)
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="rounded-2xl border border-kilifi-cream-border bg-white p-4 shadow-sm">
               <div className="text-xs font-semibold text-kilifi-chocolate-soft">Pending / Refunds</div>
@@ -578,6 +574,78 @@ export function ReportsPage() {
               </div>
             </div>
           </div>
+
+          {/* Compact Expenditure Summary (Supervisors Only) */}
+          {isSupervisor && (
+            <div className="rounded-2xl border border-kilifi-cream-border bg-white p-5 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold text-base text-kilifi-chocolate">
+                  Expenditure Summary (Selected Period)
+                </h3>
+                <div className="text-xs text-kilifi-chocolate-soft">
+                  Approved: <strong className="text-emerald-700">KSh {(data.summary.approved_expenditure_total ?? 0).toLocaleString()}</strong>
+                  {' • '}
+                  Pending Approval: <strong className="text-amber-700">KSh {(data.summary.pending_expenditure_total ?? 0).toLocaleString()}</strong>
+                  {(data.summary.rejected_expenditure_total ?? 0) > 0 && (
+                    <>
+                      {' • '}
+                      Rejected: <strong className="text-red-700">KSh {Number(data.summary.rejected_expenditure_total).toLocaleString()}</strong>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div>
+                  <h4 className="font-semibold text-xs text-kilifi-chocolate-soft mb-2">
+                    By Category (Approved vs Pending)
+                  </h4>
+                  {(data.expendituresByCategory || []).length === 0 ? (
+                    <p className="text-xs text-kilifi-chocolate-soft">No expenditures in this period.</p>
+                  ) : (
+                    <div className="space-y-1.5 text-xs">
+                      {(data.expendituresByCategory || []).map((c: any) => (
+                        <div key={c.category} className="flex justify-between border-b border-kilifi-cream-border/60 pb-1">
+                          <span className="font-medium">{c.category}</span>
+                          <span>
+                            Approved: <strong>KSh {Number(c.approved_total || 0).toLocaleString()}</strong>
+                            {Number(c.pending_total || 0) > 0 && (
+                              <span className="text-amber-700">
+                                {' '}• Pending: KSh {Number(c.pending_total).toLocaleString()} ({c.pending_count})
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <h4 className="font-semibold text-xs text-kilifi-chocolate-soft mb-2">
+                    Daily Expenditures (Approved vs Pending)
+                  </h4>
+                  {(data.dailyExpenditures || []).length === 0 ? (
+                    <p className="text-xs text-kilifi-chocolate-soft">No daily expenditure entries in this period.</p>
+                  ) : (
+                    <div className="space-y-1.5 text-xs">
+                      {(data.dailyExpenditures || []).map((d: any) => (
+                        <div key={d.period} className="flex justify-between border-b border-kilifi-cream-border/60 pb-1">
+                          <span className="font-medium">{d.period}</span>
+                          <span>
+                            Approved: <strong>KSh {Number(d.approved_total || 0).toLocaleString()}</strong>
+                            {Number(d.pending_total || 0) > 0 && (
+                              <span className="text-amber-700">
+                                {' '}• Pending: KSh {Number(d.pending_total).toLocaleString()} ({d.pending_count})
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Automated Stock Recommendations */}
           <div className="rounded-2xl border border-kilifi-pink/30 bg-white p-5 shadow-sm space-y-3">

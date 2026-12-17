@@ -36,6 +36,8 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
     paymentTotalsRes,
     inHouseSettleTotalsRes,
     expenditureTotalsRes,
+    expendituresByCategoryRes,
+    dailyExpendituresRes,
     purchaseTotalsRes,
     dailyRes,
     weeklyRes,
@@ -110,6 +112,35 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
              COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'REJECTED'), 0)::float AS rejected_expenditure_total
            FROM daily_expenditures de
            WHERE 1=1 ${expDateFilter}`,
+          params
+        ),
+    cashierOnlyId
+      ? Promise.resolve({ rows: [] as any[] })
+      : db.query(
+          `SELECT de.category,
+                  COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'APPROVED'), 0)::float AS approved_total,
+                  COUNT(*) FILTER (WHERE de.status = 'APPROVED')::int AS approved_count,
+                  COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'PENDING_APPROVAL'), 0)::float AS pending_total,
+                  COUNT(*) FILTER (WHERE de.status = 'PENDING_APPROVAL')::int AS pending_count
+           FROM daily_expenditures de
+           WHERE de.status IN ('APPROVED', 'PENDING_APPROVAL') ${expDateFilter}
+           GROUP BY de.category
+           ORDER BY approved_total DESC, pending_total DESC, de.category ASC`,
+          params
+        ),
+    cashierOnlyId
+      ? Promise.resolve({ rows: [] as any[] })
+      : db.query(
+          `SELECT ${periodExpr('de.submitted_at', 'day', isSqliteDb(db))} AS period,
+                  COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'APPROVED'), 0)::float AS approved_total,
+                  COUNT(*) FILTER (WHERE de.status = 'APPROVED')::int AS approved_count,
+                  COALESCE(SUM(de.total_cost) FILTER (WHERE de.status = 'PENDING_APPROVAL'), 0)::float AS pending_total,
+                  COUNT(*) FILTER (WHERE de.status = 'PENDING_APPROVAL')::int AS pending_count
+           FROM daily_expenditures de
+           WHERE de.status IN ('APPROVED', 'PENDING_APPROVAL') ${expDateFilter}
+           GROUP BY 1
+           ORDER BY 1 DESC
+           LIMIT 30`,
           params
         ),
     cashierOnlyId
@@ -325,6 +356,10 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
   const actualMoneyCollected = Number(
     (actualCashCollected + actualMpesaCollected + payTotals.other_collections).toFixed(2)
   );
+  const approvedExpenditureTotal = Number(expTotals.approved_expenditure_total || 0);
+  const netCashAfterExpenditures = Number(
+    (actualMoneyCollected - approvedExpenditureTotal).toFixed(2)
+  );
   const completedOrders = Number(rawSummary.completed_orders || 0);
   const netSales = Number(rawSummary.gross_revenue || 0);
   const avgTx = completedOrders > 0 ? Number((netSales / completedOrders).toFixed(2)) : 0;
@@ -507,10 +542,13 @@ async function buildSalesReport(from: string | null, to: string | null, cashierO
       approved_expenditure_total: expTotals.approved_expenditure_total,
       pending_expenditure_total: expTotals.pending_expenditure_total,
       rejected_expenditure_total: expTotals.rejected_expenditure_total,
+      net_cash_after_expenditures: cashierOnlyId ? null : netCashAfterExpenditures,
       stock_purchase_subtotal: purTotals.stock_purchase_subtotal,
       stock_purchase_vat: purTotals.stock_purchase_vat,
       stock_purchase_total: purTotals.stock_purchase_total,
     },
+    expendituresByCategory: cashierOnlyId ? [] : expendituresByCategoryRes.rows,
+    dailyExpenditures: cashierOnlyId ? [] : dailyExpendituresRes.rows,
     dailySales: dailyRes.rows,
     weeklySales: weeklyRes.rows,
     monthlySales: monthlyRes.rows,
