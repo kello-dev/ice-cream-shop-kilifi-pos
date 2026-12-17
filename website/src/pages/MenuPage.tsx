@@ -36,6 +36,9 @@ export function MenuPage() {
           <p className="text-sm text-kilifi-chocolate-soft mt-1">
             Current offerings and selling prices from {SHOP_INFO.businessName}.
           </p>
+          <p className="text-sm font-medium text-kilifi-pink mt-1.5">
+            Fresh, creamy, delicious every time. Happiness is just one scoop away!
+          </p>
         </div>
         <button
           type="button"
@@ -146,6 +149,7 @@ export function MenuPage() {
                     }}
                     alt={product.name}
                     loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover"
                   />
                   {!product.in_stock && (

@@ -123,7 +123,7 @@ export function OrderModal({
                         : 'bg-white text-kilifi-chocolate border-kilifi-cream-border hover:bg-kilifi-cream-warm'
                     }`}
                   >
-                    {opt.label} — KSh {opt.price.toLocaleString()}
+                    {opt.label} › KSh {opt.price.toLocaleString()}
                   </button>
                 ))}
               </div>

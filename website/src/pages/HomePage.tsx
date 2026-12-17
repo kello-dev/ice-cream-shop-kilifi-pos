@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { IceCreamCone, MapPin, Clock, MessageCircle, ArrowRight } from 'lucide-react';
+import { IceCreamCone, MapPin, Clock, MessageCircle, ArrowRight, Sparkles, Award, Smile, Users } from 'lucide-react';
 import { SHOP_INFO } from '../config/shopInfo';
 import { PublicProduct } from '../types/menu';
 import { usePublicMenu, resolveProductImageUrl } from '../services/publicMenuApi';
@@ -255,6 +255,7 @@ export function HomePage() {
                         }}
                         alt={product.name}
                         loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
                       />
                     </div>
@@ -301,11 +302,65 @@ export function HomePage() {
         )}
       </section>
 
+      <RevealOnScroll className="rounded-3xl bg-white border border-kilifi-cream-border p-6 sm:p-8 shadow-sm">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          <div className="lg:col-span-6 space-y-4">
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Our Brand Promise</p>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-kilifi-chocolate">
+                Made with Love, Served with a Smile
+              </h2>
+              <p className="text-sm text-kilifi-chocolate-soft leading-relaxed">
+                We don&apos;t just serve ice cream, we create happy moments. Every scoop, sundae, and milkshake is crafted for families, friends, and coastal sunshine.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {[
+                { icon: Sparkles, title: 'Premium Ingredients', desc: 'Rich, creamy flavours crafted for pure taste.' },
+                { icon: Award, title: 'Top Quality Every Time', desc: 'Fresh, consistent treats made with care.' },
+                { icon: Smile, title: 'Happy Moments', desc: 'Scoop, smile, repeat with every visit.' },
+                { icon: Users, title: 'Made for Everyone', desc: 'Classic scoops, exotics, sorbets, and sundaes.' },
+              ].map((pillar) => {
+                const Icon = pillar.icon;
+                return (
+                  <div
+                    key={pillar.title}
+                    className="rounded-2xl bg-kilifi-cream-warm/80 border border-kilifi-cream-border p-3.5 flex items-start gap-3"
+                  >
+                    <div className="w-9 h-9 rounded-xl bg-kilifi-pink-light text-kilifi-pink flex items-center justify-center shrink-0">
+                      <Icon className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-kilifi-chocolate">{pillar.title}</h3>
+                      <p className="text-xs text-kilifi-chocolate-soft mt-0.5 leading-snug">{pillar.desc}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lg:col-span-6">
+            <div className="rounded-2xl overflow-hidden border border-kilifi-cream-border bg-kilifi-cream-warm shadow-sm">
+              <img
+                src="/images/brand/banner-one-scoop-away.jpg"
+                alt="ICE CREAM SHOP KILIFI Happiness is just one scoop away"
+                width={828}
+                height={461}
+                loading="lazy"
+                decoding="async"
+                className="w-full h-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      </RevealOnScroll>
+
       <RevealOnScroll className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="rounded-3xl bg-white border border-kilifi-cream-border p-6 sm:p-8 space-y-3 shadow-sm">
           <h2 className="font-display text-xl font-bold text-kilifi-chocolate">About Our Shop</h2>
           <p className="text-sm text-kilifi-chocolate-soft leading-relaxed">
-            {SHOP_INFO.businessName} is dedicated to bringing bright, memorable flavours to the coast — from classic Vanilla and Chocolate scoops to Mango, Coconut, Pistachio, Kulfi, and loaded Sundaes.
+            {SHOP_INFO.businessName} is dedicated to bringing bright, memorable flavours to the coast from classic Vanilla and Chocolate scoops to Mango, Coconut, Pistachio, Kulfi, and loaded Sundaes.
           </p>
           <Link to="/gallery" className="inline-block text-sm font-semibold text-kilifi-pink hover:underline">
             Explore our photo gallery

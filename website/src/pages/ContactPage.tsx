@@ -39,7 +39,7 @@ export function ContactPage() {
           ) : (
             <div className="space-y-3">
               <span className="inline-block px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-semibold">
-                WhatsApp Number Placeholder — Pending Owner Confirmation
+                WhatsApp Number Placeholder Pending Owner Confirmation
               </span>
               <div>
                 <Link
@@ -111,6 +111,29 @@ export function ContactPage() {
           )}
         </div>
       </div>
+
+      <section className="rounded-3xl bg-white border border-kilifi-cream-border p-5 sm:p-8 space-y-4 shadow-sm">
+        <div className="space-y-1">
+          <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Community & Appreciation</p>
+          <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
+            Thank You for Being Part of Our Sweet Journey
+          </h2>
+          <p className="text-sm text-kilifi-chocolate-soft">
+            Every visit and order brings scoops of happiness to Kilifi. We appreciate your support!
+          </p>
+        </div>
+        <div className="rounded-2xl overflow-hidden border border-kilifi-cream-border bg-kilifi-cream-warm">
+          <img
+            src="/images/brand/banner-thank-you.jpg"
+            alt="Thank You for being a part of our sweet journey at ICE CREAM SHOP KILIFI"
+            width={1024}
+            height={360}
+            loading="lazy"
+            decoding="async"
+            className="w-full h-auto object-contain"
+          />
+        </div>
+      </section>
     </div>
   );
 }

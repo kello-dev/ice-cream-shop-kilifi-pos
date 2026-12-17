@@ -96,8 +96,22 @@ export function WebsiteLayout({ children }: { children: React.ReactNode }) {
       <footer className="bg-kilifi-chocolate text-kilifi-cream border-t border-kilifi-cream-border mt-16">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-1 md:grid-cols-3 gap-8">
           <div>
-            <p className="font-display text-lg font-bold text-white">{SHOP_INFO.businessName}</p>
-            <p className="text-sm italic text-kilifi-pink-light mt-1">{SHOP_INFO.tagline}</p>
+            <NavLink to="/" className="inline-flex flex-col sm:flex-row sm:items-center gap-3 group">
+              <img
+                src="/images/client-logo.jpg"
+                alt="ICE CREAM SHOP KILIFI logo"
+                width={162}
+                height={60}
+                decoding="async"
+                className="h-14 sm:h-16 w-auto max-w-[200px] rounded-xl object-contain bg-white p-1.5 border border-kilifi-cream-border shadow-sm shrink-0 group-hover:scale-[1.03] transition-transform"
+              />
+              <div>
+                <p className="font-display text-lg font-bold text-white group-hover:text-kilifi-pink-light transition-colors">
+                  {SHOP_INFO.businessName}
+                </p>
+                <p className="text-sm italic text-kilifi-pink-light mt-1">{SHOP_INFO.tagline}</p>
+              </div>
+            </NavLink>
           </div>
           <div className="space-y-2 text-sm text-kilifi-cream/90">
             <p className="flex items-start gap-2">

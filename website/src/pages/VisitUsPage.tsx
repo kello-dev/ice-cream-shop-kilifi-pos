@@ -20,7 +20,7 @@ export function VisitUsPage() {
               <p className="text-sm text-kilifi-chocolate-soft mt-1">{SHOP_INFO.address}</p>
               {!SHOP_INFO.addressConfirmed && (
                 <span className="inline-block mt-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-semibold">
-                  Address Placeholder — Pending Owner Confirmation
+                  Address Placeholder Pending Owner Confirmation
                 </span>
               )}
             </div>
@@ -33,7 +33,7 @@ export function VisitUsPage() {
               <p className="text-sm text-kilifi-chocolate-soft mt-1">{SHOP_INFO.openingHours}</p>
               {!SHOP_INFO.hoursConfirmed && (
                 <span className="inline-block mt-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-semibold">
-                  Hours Placeholder — Pending Owner Confirmation
+                  Hours Placeholder Pending Owner Confirmation
                 </span>
               )}
             </div>
@@ -67,15 +67,27 @@ export function VisitUsPage() {
           </a>
         </div>
 
-        <div className="rounded-3xl bg-kilifi-cream-warm border border-kilifi-cream-border p-6 sm:p-8 flex flex-col justify-between gap-4">
-          <img
-            src="/images/client-logo.jpg"
-            onError={(e) => {
-              e.currentTarget.src = '/logo.svg';
-            }}
-            alt={SHOP_INFO.businessName}
-            className="w-full rounded-2xl border border-kilifi-cream-border object-cover bg-white"
-          />
+        <div className="rounded-3xl bg-kilifi-cream-warm border border-kilifi-cream-border p-6 sm:p-8 flex flex-col justify-between gap-5">
+          <div className="flex flex-col sm:flex-row items-center gap-5 bg-white rounded-2xl border border-kilifi-cream-border p-4 shadow-sm">
+            <img
+              src="/images/brand/crest-kilifi-coastal.jpg"
+              alt="ICE CREAM SHOP KILIFI coastal palm tree and dhow crest"
+              width={540}
+              height={549}
+              loading="lazy"
+              decoding="async"
+              className="w-36 sm:w-40 h-auto rounded-xl object-contain shrink-0"
+            />
+            <div className="space-y-2 text-center sm:text-left">
+              <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Kilifi Coast</p>
+              <p className="font-display text-lg font-bold text-kilifi-chocolate leading-snug">
+                Scoops of happiness await you. Thank you for supporting local in Kilifi!
+              </p>
+              <p className="text-xs text-kilifi-chocolate-soft">
+                {SHOP_INFO.tagline}
+              </p>
+            </div>
+          </div>
           <p className="text-xs text-kilifi-chocolate-soft">
             {SHOP_INFO.mapsConfirmed
               ? 'Pinpoint directions verified by shop management.'
