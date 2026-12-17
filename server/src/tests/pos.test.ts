@@ -273,9 +273,26 @@ describe('Ice Cream Shop Kilifi POS API', () => {
       ],
     };
 
+    // SEC-01: Un-enrolled Bearer CASHIER cannot lower unitPrice without discountAuthToken
+    const unauthSync = await request(app)
+      .post('/api/sync/transactions')
+      .set('Authorization', `Bearer ${cashierToken}`)
+      .send(syncPayload);
+    expect(unauthSync.status).toBe(200);
+    expect(unauthSync.body.results[0].status).toBe('ERROR');
+
+    // Enrolled trusted terminal preserves legitimate offline catalog price drift as CONFLICT
+    const enrollRes = await request(app)
+      .post('/api/sync/devices/enroll')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ deviceName: 'POS-TEST-TERM-9', terminalCode: 'TERM-9' });
+    expect(enrollRes.status).toBe(201);
+
     const firstSync = await request(app)
       .post('/api/sync/transactions')
       .set('Authorization', `Bearer ${cashierToken}`)
+      .set('x-device-id', enrollRes.body.deviceId)
+      .set('x-device-token', enrollRes.body.deviceToken)
       .send(syncPayload);
     expect(firstSync.status).toBe(200);
     expect(firstSync.body.results[0].status).toBe('CONFLICT');
@@ -284,6 +301,8 @@ describe('Ice Cream Shop Kilifi POS API', () => {
     const secondSync = await request(app)
       .post('/api/sync/transactions')
       .set('Authorization', `Bearer ${cashierToken}`)
+      .set('x-device-id', enrollRes.body.deviceId)
+      .set('x-device-token', enrollRes.body.deviceToken)
       .send(syncPayload);
     expect(secondSync.status).toBe(200);
     expect(secondSync.body.results[0].status).toBe('DEDUPLICATED');

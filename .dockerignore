@@ -1,0 +1,36 @@
+# Git & CI
+.git
+.gitignore
+.github
+
+# Dependencies & build outputs
+node_modules
+**/node_modules
+client/dist
+server/dist
+desktop/dist*
+coverage
+*.tsbuildinfo
+
+# Desktop app & Windows release/audit artifacts
+desktop
+Ice-Cream-Shop-Kilifi-*
+SECURITY_AUDIT_HANDOVER_*
+Security-Audit-*
+review.txt
+*.exe
+*.blockmap
+*.zip
+
+# Local databases, backups, logs & secrets
+*.sqlite
+*.sqlite-*
+*.db
+pgdata
+backups
+Backups
+logs
+*.log
+.env
+.env.*
+!.env.example

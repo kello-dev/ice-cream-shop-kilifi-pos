@@ -657,14 +657,36 @@ shiftsRouter.post('/:id/reconcile', requireRole('ADMIN', 'MANAGER'), async (req,
       if (shift.status === 'RECONCILED') {
         return { status: 409 as const, error: 'Shift is already reconciled' };
       }
+      if (shift.status === 'REJECTED' || shift.approval_status === 'REJECTED') {
+        return { status: 409 as const, error: 'Rejected shifts cannot be reconciled' };
+      }
       if (shift.status !== 'CLOSED' && shift.status !== 'PENDING_ADMIN_APPROVAL') {
         return { status: 400 as const, error: 'Only CLOSED or PENDING_ADMIN_APPROVAL shifts can be reconciled' };
+      }
+
+      const requiresAdminApproval =
+        shift.status === 'PENDING_ADMIN_APPROVAL' || shift.approval_status === 'PENDING_ADMIN_APPROVAL';
+      if (requiresAdminApproval) {
+        if (req.user!.role !== 'ADMIN') {
+          return {
+            status: 403 as const,
+            error: 'Only an Admin can approve or reconcile shifts pending Admin approval',
+          };
+        }
+        const variance = Number(shift.cash_variance ?? 0);
+        if (Math.abs(variance) > 0.009 && (!notes || notes.length < 3)) {
+          return {
+            status: 400 as const,
+            error:
+              'An explanation (at least 3 characters) is required when approving a shift with a cash shortage or overage',
+          };
+        }
       }
 
       await tx.query(
         `UPDATE shifts SET
           status = 'RECONCILED',
-          approval_status = 'APPROVED',
+          approval_status = COALESCE(NULLIF(approval_status, 'PENDING_ADMIN_APPROVAL'), 'APPROVED'),
           approved_by = COALESCE(approved_by, $1),
           approved_at = COALESCE(approved_at, NOW()),
           approval_notes = COALESCE(approval_notes, $2),

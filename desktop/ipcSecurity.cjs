@@ -99,8 +99,28 @@ function assertTrustedIpcSender(event, options = {}) {
   throw new Error(`Unauthorized IPC sender frame: ${frameUrl}`);
 }
 
+/**
+ * Installs a fail-closed permission policy on the Electron session so unneeded
+ * renderer permission requests (camera, microphone, geolocation, notifications, etc.)
+ * are denied by default.
+ */
+function installSessionPermissionPolicy(targetSession) {
+  if (!targetSession) return;
+  if (typeof targetSession.setPermissionRequestHandler === 'function') {
+    targetSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+      if (typeof callback === 'function') {
+        callback(false);
+      }
+    });
+  }
+  if (typeof targetSession.setPermissionCheckHandler === 'function') {
+    targetSession.setPermissionCheckHandler(() => false);
+  }
+}
+
 module.exports = {
   validateServerUrl,
   isTrustedLocalFileUrl,
   assertTrustedIpcSender,
+  installSessionPermissionPolicy,
 };

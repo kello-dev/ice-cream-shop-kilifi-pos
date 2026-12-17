@@ -92,6 +92,7 @@ function formatFriendlyUpdateError(err) {
 function createDesktopUpdater({
   currentVersion,
   isPackaged = false,
+  allowTestFeedOverride = false,
   autoUpdater: injectedUpdater = null,
   getBackendSafety,
   onStatusChange = () => {},
@@ -149,7 +150,12 @@ function createDesktopUpdater({
     updater.allowPrerelease = false;
 
     const trimmedTestFeed = String(testFeedUrl || '').trim();
-    if (trimmedTestFeed) {
+    const canOverrideFeed = Boolean(trimmedTestFeed) && (!isPackaged || allowTestFeedOverride === true);
+    if (trimmedTestFeed && !canOverrideFeed) {
+      logger.warn('[desktop-updater] Ignoring KILIFI_TEST_UPDATE_FEED_URL in packaged production mode.');
+    }
+
+    if (canOverrideFeed) {
       const safeLoopback = validateLoopbackOnlyUrl(trimmedTestFeed);
       updater.forceDevUpdateConfig = true;
       updater.setFeedURL({

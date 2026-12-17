@@ -391,9 +391,16 @@ describe('Kilifi POS Enhancement: Recipes, Inventory, Costing, Shifts & Split Pa
     expect(closeRes.body.shift.expected_closing_cash).toBe(1600);
     expect(closeRes.body.shift.cash_variance).toBe(-20);
 
-    const recShift = await request(app)
+    // SEC-02: Manager cannot bypass PENDING_ADMIN_APPROVAL via /reconcile
+    const mgrRecShift = await request(app)
       .post(`/api/shifts/${shiftId}/reconcile`)
       .set('Authorization', `Bearer ${managerToken}`)
+      .send({ notes: 'Verified variance' });
+    expect(mgrRecShift.status).toBe(403);
+
+    const recShift = await request(app)
+      .post(`/api/shifts/${shiftId}/reconcile`)
+      .set('Authorization', `Bearer ${adminToken}`)
       .send({ notes: 'Verified variance' });
     expect(recShift.status).toBe(200);
 

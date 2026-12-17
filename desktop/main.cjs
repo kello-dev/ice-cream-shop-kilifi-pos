@@ -2,7 +2,12 @@ const { app, BrowserWindow, Menu, ipcMain, safeStorage, shell, utilityProcess, s
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
-const { validateServerUrl, isTrustedLocalFileUrl, assertTrustedIpcSender } = require('./ipcSecurity.cjs');
+const {
+  validateServerUrl,
+  isTrustedLocalFileUrl,
+  assertTrustedIpcSender,
+  installSessionPermissionPolicy,
+} = require('./ipcSecurity.cjs');
 const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
 const { createDesktopUpdater } = require('./updater.cjs');
 const { resolveDesktopUserDataDir } = require('./profileResolver.cjs');
@@ -614,6 +619,7 @@ ipcMain.handle('retry-startup', async (event) => {
 const desktopUpdater = createDesktopUpdater({
   currentVersion: app.getVersion(),
   isPackaged: app.isPackaged,
+  allowTestFeedOverride: !app.isPackaged || isProductionRemoteBlocked(),
   getBackendSafety: async () => {
     if (!localOrigin) {
       return { unreachable: true };
@@ -682,6 +688,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   if (!gotSingleInstanceLock) return;
+  installSessionPermissionPolicy(session.defaultSession);
   if (isProductionRemoteBlocked()) {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
       const url = String(details.url || '');

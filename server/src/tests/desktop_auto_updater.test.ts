@@ -21,6 +21,9 @@ const {
 const {
   resolveDesktopUserDataDir,
 } = require(path.join(ROOT_DIR, 'desktop', 'profileResolver.cjs'));
+const {
+  installSessionPermissionPolicy,
+} = require(path.join(ROOT_DIR, 'desktop', 'ipcSecurity.cjs'));
 
 class MockAutoUpdater extends EventEmitter {
   autoDownload = true;
@@ -419,5 +422,86 @@ describe('Local Backend /api/hybrid/update-safety & Preload Security', () => {
     expect(nsh).toContain('!macro customInit');
     expect(nsh).toContain('!macro customInstall');
     expect(nsh).toContain('--user-data-dir');
+  });
+
+  it('SEC-04: ignores KILIFI_TEST_UPDATE_FEED_URL in packaged production mode and preserves isolated test-feed mode', () => {
+    const prevEnv = process.env.KILIFI_TEST_UPDATE_FEED_URL;
+    process.env.KILIFI_TEST_UPDATE_FEED_URL = 'http://127.0.0.1:49999/updates';
+    try {
+      const prodMock = new MockAutoUpdater();
+      const warnings: string[] = [];
+      const prodUpdater = createDesktopUpdater({
+        currentVersion: '1.0.2',
+        isPackaged: true,
+        autoUpdater: prodMock,
+        getBackendSafety: async () => ({ activeShiftCount: 0, pendingOutboxCount: 0, failedOutboxCount: 0, syncInProgress: false }),
+        logger: { warn: (msg: string) => warnings.push(msg), error: () => {} },
+      });
+
+      expect(prodUpdater.getState().channel).toBe('github-releases');
+      expect((prodMock as any).forceDevUpdateConfig).toBeUndefined();
+      expect(prodMock.feedConfig).toEqual({
+        provider: 'github',
+        owner: 'kello-dev',
+        repo: 'ice-cream-shop-kilifi-pos',
+      });
+      expect(warnings.some((w) => w.includes('Ignoring KILIFI_TEST_UPDATE_FEED_URL'))).toBe(true);
+
+      // Unpackaged dev mode retains isolated loopback test feed
+      const devMock = new MockAutoUpdater();
+      const devUpdater = createDesktopUpdater({
+        currentVersion: '1.0.2',
+        isPackaged: false,
+        autoUpdater: devMock,
+        getBackendSafety: async () => ({ activeShiftCount: 0, pendingOutboxCount: 0, failedOutboxCount: 0, syncInProgress: false }),
+      });
+      expect(devUpdater.getState().channel).toBe('isolated-loopback-test');
+      expect((devMock as any).forceDevUpdateConfig).toBe(true);
+      expect(devMock.feedConfig).toEqual({
+        provider: 'generic',
+        url: 'http://127.0.0.1:49999/updates',
+      });
+
+      // Packaged isolated acceptance mode (explicit allowTestFeedOverride: true) retains loopback feed
+      const accMock = new MockAutoUpdater();
+      const accUpdater = createDesktopUpdater({
+        currentVersion: '1.0.2',
+        isPackaged: true,
+        allowTestFeedOverride: true,
+        autoUpdater: accMock,
+        getBackendSafety: async () => ({ activeShiftCount: 0, pendingOutboxCount: 0, failedOutboxCount: 0, syncInProgress: false }),
+      });
+      expect(accUpdater.getState().channel).toBe('isolated-loopback-test');
+      expect((accMock as any).forceDevUpdateConfig).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.KILIFI_TEST_UPDATE_FEED_URL;
+      else process.env.KILIFI_TEST_UPDATE_FEED_URL = prevEnv;
+    }
+  });
+
+  it('installs fail-closed Electron session permission policy before createWindow in main.cjs', async () => {
+    let requestHandler: ((wc: any, perm: string, cb: (allowed: boolean) => void) => void) | null = null;
+    let checkHandler: ((wc: any, perm: string) => boolean) | null = null;
+    const mockSession = {
+      setPermissionRequestHandler: (fn: any) => { requestHandler = fn; },
+      setPermissionCheckHandler: (fn: any) => { checkHandler = fn; },
+    };
+
+    installSessionPermissionPolicy(mockSession);
+    expect(requestHandler).toBeTypeOf('function');
+    expect(checkHandler).toBeTypeOf('function');
+
+    for (const perm of ['media', 'camera', 'microphone', 'geolocation', 'notifications', 'clipboard-read', 'unknown-perm']) {
+      let granted: boolean | null = null;
+      requestHandler!({}, perm, (allowed) => { granted = allowed; });
+      expect(granted).toBe(false);
+      expect(checkHandler!({}, perm)).toBe(false);
+    }
+
+    const mainCjs = await fs.readFile(path.join(ROOT_DIR, 'desktop', 'main.cjs'), 'utf8');
+    const permPos = mainCjs.indexOf('installSessionPermissionPolicy(session.defaultSession)');
+    const createWinPos = mainCjs.indexOf('createWindow();');
+    expect(permPos).toBeGreaterThan(-1);
+    expect(createWinPos).toBeGreaterThan(permPos);
   });
 });

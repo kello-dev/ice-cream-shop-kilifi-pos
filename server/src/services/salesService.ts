@@ -536,9 +536,10 @@ export async function processSale(
         flavour_name: string | null;
         stock_units: number;
         is_active: boolean;
+        updated_at: string | Date | null;
       }>(
         `SELECT p.id, p.name, p.base_price, p.toppings_price, p.plain_enabled, p.toppings_enabled,
-                p.flavour_id, p.stock_units, p.is_active,
+                p.flavour_id, p.stock_units, p.is_active, p.updated_at,
                 c.name AS category_name, c.has_toppings_option, c.requires_flavour,
                 f.name AS flavour_name
          FROM products p
@@ -583,27 +584,37 @@ export async function processSale(
           throw new ServiceError(400, `Invalid unit price for ${prod.name}`);
         }
         const isPrivilegedActor = actor.role === 'ADMIN' || actor.can_authorize_discounts;
-        if (!input.isTrustedDeviceOfflineSync) {
-          if (suppliedPrice === 0 && catalogUnitPrice > 0 && !isPrivilegedActor) {
+        const priceReductionPerUnit = Number((catalogUnitPrice - suppliedPrice).toFixed(2));
+        if (priceReductionPerUnit > 0 && !isPrivilegedActor) {
+          if (!input.isTrustedDeviceOfflineSync) {
             if (!input.discountAuthToken) {
-              throw new ServiceError(403, `Unauthorized zero-price override for ${prod.name}`);
+              throw new ServiceError(403, `Unauthorized price reduction for ${prod.name}`);
             }
             requiresPriceReductionAuthAmount = Number(
-              (requiresPriceReductionAuthAmount + catalogUnitPrice * item.quantity).toFixed(2)
+              (requiresPriceReductionAuthAmount + priceReductionPerUnit * item.quantity).toFixed(2)
             );
-          }
-        } else {
-          if (suppliedPrice === 0 && catalogUnitPrice > 0 && !isPrivilegedActor) {
-            if (!input.discountAuthToken) {
+          } else {
+            const soldAtMs = input.soldAt ? Date.parse(String(input.soldAt)) : NaN;
+            const prodUpdatedMs = prod.updated_at ? new Date(prod.updated_at).getTime() : NaN;
+            const catalogUpdatedAfterSale =
+              Number.isFinite(soldAtMs) && Number.isFinite(prodUpdatedMs) && prodUpdatedMs > soldAtMs;
+            const isNominalOrSevereOverride =
+              suppliedPrice === 0 ||
+              (catalogUnitPrice >= 5 && suppliedPrice < 1) ||
+              (!catalogUpdatedAfterSale && suppliedPrice < catalogUnitPrice * 0.5);
+
+            if (isNominalOrSevereOverride && !input.discountAuthToken) {
               throw new ServiceError(
                 403,
-                `Zero-price item (${prod.name}) requires discount authorization`,
+                `Price reduction (${prod.name}) requires discount authorization`,
                 'NEEDS_DISCOUNT_APPROVAL'
               );
             }
-            requiresPriceReductionAuthAmount = Number(
-              (requiresPriceReductionAuthAmount + catalogUnitPrice * item.quantity).toFixed(2)
-            );
+            if (input.discountAuthToken) {
+              requiresPriceReductionAuthAmount = Number(
+                (requiresPriceReductionAuthAmount + priceReductionPerUnit * item.quantity).toFixed(2)
+              );
+            }
           }
         }
         unitPrice = suppliedPrice;

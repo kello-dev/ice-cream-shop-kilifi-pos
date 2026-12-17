@@ -1719,6 +1719,12 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
           const { last_purchase_cost: _omit, ...rest } = p;
           return rest;
         });
+    const sanitizedIngredients = canSeeWholesaleCost
+      ? snapshotResult.ingredients
+      : snapshotResult.ingredients.map((ing: Record<string, any>) => {
+          const { purchase_cost: _omit, ...rest } = ing;
+          return rest;
+        });
 
     const hasMore = txLimit !== null && snapshotResult.sales.length === txLimit;
 
@@ -1730,7 +1736,7 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
       flavours: snapshotResult.flavours,
       products: sanitizedProducts,
       suppliers: snapshotResult.suppliers,
-      ingredients: snapshotResult.ingredients,
+      ingredients: sanitizedIngredients,
       settings: snapshotResult.settings,
       enrolledUsers: snapshotResult.enrollments,
       deactivatedUserIds: snapshotResult.deactivatedUsers.map((r: { id: string }) => r.id),
@@ -1960,13 +1966,19 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
           );
           if (dupAudit.rows.length > 0) return { status: 'DEDUPLICATED' as const };
 
+          const canManageActorShifts =
+            effectiveActor.role === 'ADMIN' ||
+            (effectiveActor.role === 'MANAGER' && Boolean(effectiveActor.can_manage_shifts));
+
           if (ev.action === 'OPEN') {
             const exists = await tx.query('SELECT id FROM shifts WHERE id = $1', [ev.shiftId]);
             if (exists.rows.length > 0) return { status: 'DEDUPLICATED' as const };
-            const targetCashierId =
-              effectiveActor.role === 'ADMIN' || effectiveActor.role === 'MANAGER'
-                ? ev.cashierId || effectiveActor.id
-                : effectiveActor.id;
+            if (ev.cashierId && ev.cashierId !== effectiveActor.id && !canManageActorShifts) {
+              throw new ServiceError(403, 'Not authorized to open a shift for another cashier');
+            }
+            const targetCashierId = canManageActorShifts
+              ? ev.cashierId || effectiveActor.id
+              : effectiveActor.id;
             await tx.query(
               `INSERT INTO shifts (id, cashier_id, terminal_id, status, opening_float, opened_at)
                VALUES ($1, $2, $3, 'OPEN', $4, $5)
@@ -1986,6 +1998,17 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
             const movId = ev.movementId || ev.clientEventId;
             const exists = await tx.query('SELECT id FROM shift_cash_movements WHERE id = $1', [movId]);
             if (exists.rows.length > 0) return { status: 'DEDUPLICATED' as const };
+            const shiftRes = await tx.query<{ id: string; cashier_id: string; status: string }>(
+              'SELECT id, cashier_id, status FROM shifts WHERE id = $1 FOR UPDATE',
+              [ev.shiftId]
+            );
+            const targetShift = shiftRes.rows[0];
+            if (!targetShift) {
+              throw new ServiceError(404, 'Shift not found');
+            }
+            if (targetShift.cashier_id !== effectiveActor.id && !canManageActorShifts) {
+              throw new ServiceError(403, 'Not authorized to record cash movement on another cashier\'s shift');
+            }
             await tx.query(
               `INSERT INTO shift_cash_movements (id, shift_id, type, amount, reason, actor_id)
                VALUES ($1, $2, $3, $4, $5, $6)
@@ -1993,15 +2016,20 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
               [movId, ev.shiftId, ev.type || 'PAYOUT', ev.amount, ev.reason || 'Offline movement', effectiveActor.id]
             );
           } else if (ev.action === 'CLOSE') {
-            const shiftRes = await tx.query<{ opening_float: string; status: string }>(
-              `SELECT opening_float, status FROM shifts WHERE id = $1 FOR UPDATE`,
+            const shiftRes = await tx.query<{ opening_float: string; status: string; cashier_id: string }>(
+              `SELECT opening_float, status, cashier_id FROM shifts WHERE id = $1 FOR UPDATE`,
               [ev.shiftId]
             );
             const targetShift = shiftRes.rows[0];
-            if (targetShift && targetShift.status !== 'OPEN') {
+            if (!targetShift) {
+              throw new ServiceError(404, 'Shift not found');
+            }
+            if (targetShift.cashier_id !== effectiveActor.id && !canManageActorShifts) {
+              throw new ServiceError(403, 'Not authorized to close another cashier\'s shift');
+            }
+            if (targetShift.status !== 'OPEN') {
               return { status: 'DEDUPLICATED' as const };
             }
-            if (targetShift) {
               const payRes = await tx.query<{
                 payment_status: string;
                 sale_status: string;
@@ -2063,7 +2091,6 @@ syncRouter.post('/shifts', syncRateLimiter, async (req, res, next) => {
                   ev.closedAt ? new Date(ev.closedAt) : new Date(),
                 ]
               );
-            }
           }
 
           await recordAudit(

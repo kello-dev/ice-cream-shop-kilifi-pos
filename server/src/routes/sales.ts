@@ -5,7 +5,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js';
 import { processSale, ServiceError } from '../services/salesService.js';
 import { reverseRecipeIngredientsForSale } from '../services/inventoryService.js';
 import { recordAudit } from '../utils/audit.js';
-import { parseDateQueryParam } from '../utils/validation.js';
+import { parseDateQueryParam, parseUuid } from '../utils/validation.js';
 
 export const salesRouter = Router();
 
@@ -101,8 +101,13 @@ salesRouter.get('/', async (req, res, next) => {
     if (isCashier) {
       params.push(req.user!.id);
       conditions.push(`s.cashier_id = $${params.length}`);
-    } else if (typeof req.query.cashierId === 'string' && req.query.cashierId) {
-      params.push(req.query.cashierId);
+    } else if (typeof req.query.cashierId === 'string' && req.query.cashierId.trim()) {
+      const cashierId = parseUuid(req.query.cashierId.trim());
+      if (!cashierId) {
+        res.status(400).json({ error: 'Invalid cashierId parameter' });
+        return;
+      }
+      params.push(cashierId);
       conditions.push(`s.cashier_id = $${params.length}`);
     }
 
@@ -115,6 +120,10 @@ salesRouter.get('/', async (req, res, next) => {
     const toCheck = parseDateQueryParam(req.query.to, 'to');
     if (!fromCheck.ok || !toCheck.ok) {
       res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    if (fromCheck.value && toCheck.value && Date.parse(fromCheck.value) > Date.parse(toCheck.value)) {
+      res.status(400).json({ error: 'Invalid date range: from must be before or equal to to' });
       return;
     }
     if (fromCheck.value) {

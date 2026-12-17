@@ -6,6 +6,7 @@ import { recordAudit } from '../utils/audit.js';
 import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
 import crypto from 'node:crypto';
 import { validateImageUrlValue } from '../utils/imageValidation.js';
+import { parseUuid } from '../utils/validation.js';
 
 export const catalogRouter = Router();
 
@@ -222,8 +223,14 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
       return;
     }
 
+    const productId = parseUuid(req.params.id);
+    if (!productId) {
+      res.status(400).json({ error: 'Invalid product ID' });
+      return;
+    }
+
     const updated = await getDb().transaction(async (tx) => {
-      const existingRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [req.params.id]);
+      const existingRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [productId]);
       const existing = existingRes.rows[0];
       if (!existing) {
         return null;
@@ -518,8 +525,14 @@ catalogRouter.patch('/flavours/:id', async (req, res, next) => {
       return;
     }
 
+    const flavourId = parseUuid(req.params.id);
+    if (!flavourId) {
+      res.status(400).json({ error: 'Invalid flavour ID' });
+      return;
+    }
+
     const updated = await getDb().transaction(async (tx) => {
-      const existingRes = await tx.query('SELECT * FROM flavours WHERE id = $1 FOR UPDATE', [req.params.id]);
+      const existingRes = await tx.query('SELECT * FROM flavours WHERE id = $1 FOR UPDATE', [flavourId]);
       const existing = existingRes.rows[0];
       if (!existing) {
         return null;

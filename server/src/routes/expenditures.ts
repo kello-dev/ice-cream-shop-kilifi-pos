@@ -36,6 +36,10 @@ expendituresRouter.get('/', async (req, res, next) => {
       res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
       return;
     }
+    if (fromCheck.value && toCheck.value && Date.parse(fromCheck.value) > Date.parse(toCheck.value)) {
+      res.status(400).json({ error: 'Invalid date range: from must be before or equal to to' });
+      return;
+    }
     const fromParam = fromCheck.value;
     const toParam = toCheck.value;
 
@@ -316,8 +320,18 @@ expendituresRouter.post('/:id/reject', requireRole('ADMIN'), async (req, res, ne
 
 expendituresRouter.get('/reports', requireRole('ADMIN', 'MANAGER'), async (req, res, next) => {
   try {
-    const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : null;
-    const to = typeof req.query.to === 'string' && req.query.to ? req.query.to : null;
+    const fromCheck = parseDateQueryParam(req.query.from, 'from');
+    const toCheck = parseDateQueryParam(req.query.to, 'to');
+    if (!fromCheck.ok || !toCheck.ok) {
+      res.status(400).json({ error: !fromCheck.ok ? fromCheck.error : (!toCheck.ok ? toCheck.error : 'Invalid date') });
+      return;
+    }
+    if (fromCheck.value && toCheck.value && Date.parse(fromCheck.value) > Date.parse(toCheck.value)) {
+      res.status(400).json({ error: 'Invalid date range: from must be before or equal to to' });
+      return;
+    }
+    const from = fromCheck.value;
+    const to = toCheck.value;
     const params: any[] = [];
     const dateConds: string[] = [];
     if (from) {
