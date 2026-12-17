@@ -21,6 +21,7 @@ import { ordersRouter } from './routes/orders.js';
 import { expendituresRouter } from './routes/expenditures.js';
 import { dataManagementRouter } from './routes/dataManagement.js';
 import { hybridRouter } from './routes/hybrid.js';
+import { publicRouter } from './routes/public.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -103,6 +104,7 @@ export function createApp() {
   app.use('/api/expenditures', expendituresRouter);
   app.use('/api/data-management', dataManagementRouter);
   app.use('/api/hybrid', hybridRouter);
+  app.use('/api/public', publicRouter);
 
   // Serve built frontend in single-container or desktop production if available
   const customClientDist = process.env.CLIENT_DIST_DIR?.trim() || env.clientDistDir;
@@ -123,6 +125,7 @@ export function createApp() {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           } else if (filePath.includes(`${path.sep}images${path.sep}`) || filePath.includes(`${path.sep}icons${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=604800');
+            res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
           }
         },
       })

@@ -1,0 +1,93 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #FFFDF7;
+    color: #3E2723;
+  }
+}
+
+@keyframes kilifiFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes kilifiLogoEntrance {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes kilifiFloatSlow {
+  0%, 100% {
+    transform: translateY(0px) rotate(-2deg);
+  }
+  50% {
+    transform: translateY(-8px) rotate(2deg);
+  }
+}
+
+@keyframes kilifiFloatAlt {
+  0%, 100% {
+    transform: translateY(0px) rotate(2deg);
+  }
+  50% {
+    transform: translateY(-10px) rotate(-2deg);
+  }
+}
+
+.kilifi-fade-up {
+  animation: kilifiFadeUp 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.kilifi-delay-1 {
+  animation-delay: 90ms;
+}
+
+.kilifi-delay-2 {
+  animation-delay: 180ms;
+}
+
+.kilifi-delay-3 {
+  animation-delay: 270ms;
+}
+
+.kilifi-logo-entrance {
+  animation: kilifiLogoEntrance 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.kilifi-float-slow {
+  animation: kilifiFloatSlow 5.5s ease-in-out infinite;
+}
+
+.kilifi-float-alt {
+  animation: kilifiFloatAlt 6.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .kilifi-fade-up,
+  .kilifi-logo-entrance,
+  .kilifi-float-slow,
+  .kilifi-float-alt {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}
