@@ -158,3 +158,76 @@ export async function apiRequest<T = any>(
   }
   return res.text() as unknown as Promise<T>;
 }
+
+export async function apiRequestWithEtag<T = any>(
+  path: string,
+  etag: string | null,
+  options: ApiRequestOptions = {}
+): Promise<{ notModified: true; etag: string | null } | { notModified: false; etag: string | null; data: T }> {
+  const { timeoutMs: customTimeoutMs, ...fetchOptions } = options;
+  const token = getAuthToken();
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && !(fetchOptions.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  headers.set('X-Terminal-Id', getTerminalId());
+  if (etag) {
+    headers.set('If-None-Match', etag);
+  }
+
+  const controller = new AbortController();
+  const timeoutMs =
+    typeof customTimeoutMs === 'number' && customTimeoutMs > 0
+      ? customTimeoutMs
+      : DEFAULT_API_TIMEOUT_MS;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...fetchOptions,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        0,
+        'The POS server took too long to respond. Please check your connection and try again.',
+        'REQUEST_TIMEOUT'
+      );
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new ApiError(
+        0,
+        'You appear to be offline. Please reconnect to the network and try again.',
+        'NETWORK_OFFLINE'
+      );
+    }
+    throw new ApiError(
+      0,
+      'Unable to reach the POS server. Check that the backend is running and network/CORS settings allow access.',
+      'NETWORK_ERROR'
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const responseEtag = res.headers.get('etag');
+  if (res.status === 304) {
+    return { notModified: true, etag: responseEtag || etag };
+  }
+
+  if (!res.ok) {
+    if (res.status === 401 && path !== '/auth/login' && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    throw new ApiError(res.status, `Request failed (${res.status})`);
+  }
+
+  const data = (await res.json()) as T;
+  return { notModified: false, etag: responseEtag, data };
+}

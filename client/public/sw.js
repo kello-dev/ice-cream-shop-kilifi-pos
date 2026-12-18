@@ -80,8 +80,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache API calls in the Service Worker; IndexedDB handles offline data
-  if (url.pathname.startsWith('/api/')) {
+  // Cache versioned immutable product images in SW; all other /api/ calls bypass SW
+  const isVersionedPublicProductImage =
+    request.method === 'GET' &&
+    /^\/api\/public\/products\/[^/]+\/image$/i.test(url.pathname) &&
+    url.searchParams.has('v');
+
+  if (url.pathname.startsWith('/api/') && !isVersionedPublicProductImage) {
     return;
   }
 
@@ -120,6 +125,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   const isStaticAssetPath =
+    isVersionedPublicProductImage ||
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/images/') ||
     url.pathname.startsWith('/icons/') ||

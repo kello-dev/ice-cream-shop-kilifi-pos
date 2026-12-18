@@ -16,6 +16,7 @@ import {
   normalizeActivationCode,
 } from '../utils/activationCodes.js';
 import { isMpesaRefUsed, lockMpesaRef, normalizeAndValidateMpesaRef } from '../utils/mpesaRef.js';
+import { toVersionedProductImageUrl } from '../utils/imageValidation.js';
 import { signOfflineStaffAuthToken, verifyOfflineStaffAuthToken } from '../utils/offlineStaffAuth.js';
 import { round4, round6 } from '../utils/units.js';
 
@@ -1469,6 +1470,10 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
     const rawTxOffset = typeof req.query.txOffset === 'string' ? Number(req.query.txOffset) : 0;
     const txOffset = Number.isFinite(rawTxOffset) && rawTxOffset > 0 ? Math.floor(rawTxOffset) : 0;
     const isFirstPage = txOffset === 0;
+    const imageModeUrl =
+      req.query.imageMode === 'url' || req.headers['x-snapshot-image-mode'] === 'url';
+    const clientCatalogHash =
+      typeof req.query.catalogHash === 'string' ? req.query.catalogHash.trim() : '';
 
     const db = getDb();
     const snapshotResult = await db.transaction(async (tx) => {
@@ -1713,12 +1718,19 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
       };
     });
 
-    const sanitizedProducts = canSeeWholesaleCost
-      ? snapshotResult.products
-      : snapshotResult.products.map((p: Record<string, any>) => {
-          const { last_purchase_cost: _omit, ...rest } = p;
-          return rest;
-        });
+    const mappedProducts = snapshotResult.products.map((p: Record<string, any>) => {
+      const base = canSeeWholesaleCost
+        ? p
+        : (() => {
+            const { last_purchase_cost: _omit, ...rest } = p;
+            return rest;
+          })();
+      if (!imageModeUrl) return base;
+      return {
+        ...base,
+        image_url: toVersionedProductImageUrl(base.id, base.image_url, base.is_active !== false),
+      };
+    });
     const sanitizedIngredients = canSeeWholesaleCost
       ? snapshotResult.ingredients
       : snapshotResult.ingredients.map((ing: Record<string, any>) => {
@@ -1726,18 +1738,39 @@ syncRouter.get('/snapshot', syncRateLimiter, async (req, res, next) => {
           return rest;
         });
 
+    const catalogHash = isFirstPage
+      ? crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              categories: snapshotResult.categories,
+              flavours: snapshotResult.flavours,
+              products: mappedProducts,
+              suppliers: snapshotResult.suppliers,
+              settings: snapshotResult.settings,
+            })
+          )
+          .digest('hex')
+          .slice(0, 16)
+      : null;
+    const catalogUnchanged = Boolean(
+      isFirstPage && catalogHash && clientCatalogHash && clientCatalogHash === catalogHash
+    );
+
     const hasMore = txLimit !== null && snapshotResult.sales.length === txLimit;
 
     res.json({
       snapshotAt: new Date().toISOString(),
       hasMore,
       nextOffset: hasMore ? txOffset + snapshotResult.sales.length : null,
-      categories: snapshotResult.categories,
-      flavours: snapshotResult.flavours,
-      products: sanitizedProducts,
-      suppliers: snapshotResult.suppliers,
+      catalogHash,
+      catalogUnchanged,
+      categories: catalogUnchanged ? [] : snapshotResult.categories,
+      flavours: catalogUnchanged ? [] : snapshotResult.flavours,
+      products: catalogUnchanged ? [] : mappedProducts,
+      suppliers: catalogUnchanged ? [] : snapshotResult.suppliers,
       ingredients: sanitizedIngredients,
-      settings: snapshotResult.settings,
+      settings: catalogUnchanged ? [] : snapshotResult.settings,
       enrolledUsers: snapshotResult.enrollments,
       deactivatedUserIds: snapshotResult.deactivatedUsers.map((r: { id: string }) => r.id),
       userProfiles: snapshotResult.userProfiles,

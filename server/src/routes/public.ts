@@ -1,13 +1,15 @@
-import { createHash } from 'node:crypto';
 import { Router } from 'express';
 import { getDb } from '../db/pool.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
-import { validateImageUrlValue } from '../utils/imageValidation.js';
+import {
+  computeImageVersionHash,
+  parseSafeDataImage,
+  validateImageUrlValue,
+} from '../utils/imageValidation.js';
 
 export const publicRouter = Router();
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/i;
 
 const publicMenuRateLimiter = createRateLimiter({
   windowMs: 60_000,
@@ -20,26 +22,6 @@ const publicImageRateLimiter = createRateLimiter({
   maxAttempts: 600,
   message: 'Too many image requests. Please try again in a moment.',
 });
-
-function computeImageVersionHash(dataUri: string): string {
-  return createHash('sha256').update(dataUri).digest('hex').slice(0, 12);
-}
-
-function parseSafeDataImage(raw: string): { contentType: string; buffer: Buffer; version: string } | null {
-  const trimmed = raw.trim();
-  if (!validateImageUrlValue(trimmed).valid) return null;
-  const match = DATA_IMAGE_REGEX.exec(trimmed);
-  if (!match) return null;
-  const subtype = match[1].toLowerCase();
-  const contentType = subtype === 'jpg' ? 'image/jpeg' : `image/${subtype}`;
-  const buffer = Buffer.from(match[2], 'base64');
-  if (buffer.length === 0) return null;
-  return {
-    contentType,
-    buffer,
-    version: computeImageVersionHash(trimmed),
-  };
-}
 
 publicRouter.get('/menu', publicMenuRateLimiter, async (_req, res, next) => {
   try {

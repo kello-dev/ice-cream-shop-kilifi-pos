@@ -5,7 +5,11 @@ import { requireAuth, requirePermission, requireRole } from '../middleware/auth.
 import { recordAudit } from '../utils/audit.js';
 import { enqueueSyncOutbox, isHybridLocalEnabled } from '../services/hybridSyncService.js';
 import crypto from 'node:crypto';
-import { validateImageUrlValue } from '../utils/imageValidation.js';
+import {
+  parseVersionedProductImageUrl,
+  toVersionedProductImageUrl,
+  validateImageUrlValue,
+} from '../utils/imageValidation.js';
 import { parseUuid } from '../utils/validation.js';
 
 export const catalogRouter = Router();
@@ -38,11 +42,11 @@ catalogRouter.get('/', async (req, res, next) => {
       settings[row.key] = row.value;
     }
 
-    res.json({
-      categories: categoriesRes.rows,
-      flavours: flavoursRes.rows,
-      products: productsRes.rows.map((p) => ({
+    const products = productsRes.rows.map((p) => {
+      const isActive = p.is_active !== false;
+      return {
         ...p,
+        image_url: toVersionedProductImageUrl(p.id, p.image_url, isActive),
         base_price: Number(p.base_price),
         toppings_price: p.toppings_price !== null ? Number(p.toppings_price) : null,
         plain_enabled: p.plain_enabled !== undefined ? Boolean(p.plain_enabled) : true,
@@ -60,8 +64,30 @@ catalogRouter.get('/', async (req, res, next) => {
             : p.recipe_cost_per_serving !== null && p.recipe_cost_per_serving !== undefined
             ? Number(p.recipe_cost_per_serving)
             : null,
-      })),
+      };
+    });
+
+    const catalogBody = {
+      categories: categoriesRes.rows,
+      flavours: flavoursRes.rows,
+      products,
       settings,
+    };
+    const etag = `"cat-${crypto
+      .createHash('sha256')
+      .update(JSON.stringify(catalogBody))
+      .digest('hex')
+      .slice(0, 16)}"`;
+
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'private, no-cache');
+    if (req.headers['if-none-match'] === etag) {
+      res.status(304).end();
+      return;
+    }
+
+    res.json({
+      ...catalogBody,
       syncedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -169,10 +195,27 @@ catalogRouter.post('/products', requirePermission('can_manage_products'), async 
   }
 });
 
+const updateImageUrlSchema = z
+  .string()
+  .trim()
+  .max(2100000)
+  .superRefine((val, ctx) => {
+    if (parseVersionedProductImageUrl(val)) return;
+    const check = validateImageUrlValue(val);
+    if (!check.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.error || 'Image must be a valid PNG, JPG, WEBP, or SVG image file',
+      });
+    }
+  })
+  .nullable()
+  .optional();
+
 const updateProductSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(1000).nullable().optional(),
-  image_url: imageUrlSchema,
+  image_url: updateImageUrlSchema,
   base_price: z.number().min(0).optional(),
   toppings_price: z.number().min(0).nullable().optional(),
   plain_enabled: z.boolean().optional(),
@@ -273,7 +316,9 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
         [
           d.name ?? existing.name,
           d.description === undefined ? existing.description : d.description,
-          d.image_url === undefined ? existing.image_url : d.image_url,
+          d.image_url === undefined || parseVersionedProductImageUrl(d.image_url)?.productId === productId.toLowerCase()
+            ? existing.image_url
+            : d.image_url,
           d.base_price ?? existing.base_price,
           nextToppingsPrice,
           nextPlainEnabled,
@@ -343,6 +388,7 @@ catalogRouter.patch('/products/:id', async (req, res, next) => {
     res.json({
       product: {
         ...updated,
+        image_url: toVersionedProductImageUrl(updated.id, updated.image_url, updated.is_active !== false),
         base_price: Number(updated.base_price),
         toppings_price: updated.toppings_price !== null ? Number(updated.toppings_price) : null,
         plain_enabled: Boolean(updated.plain_enabled ?? true),

@@ -7,6 +7,11 @@ import {
   createAcceptanceGuardedFetch,
 } from '../security/acceptanceNetworkPolicy.js';
 import { createSsrfGuardedFetch } from '../security/remoteUrlPolicy.js';
+import {
+  computeImageVersionHash,
+  parseVersionedProductImageUrl,
+  validateImageUrlValue,
+} from '../utils/imageValidation.js';
 
 export interface HybridDeviceConfig {
   deviceId: string;
@@ -124,6 +129,70 @@ export async function recoverInterruptedOutbox(): Promise<number> {
   return res.rowCount ?? 0;
 }
 
+export async function resolveProductImagesForSnapshot(
+  snapshot: any,
+  baseUrl: string,
+  fetchFn: (url: string, init?: RequestInit) => Promise<Response>
+): Promise<{ fetchedCount: number; reusedCount: number }> {
+  if (!snapshot || snapshot.catalogUnchanged === true || !Array.isArray(snapshot.products) || snapshot.products.length === 0) {
+    return { fetchedCount: 0, reusedCount: 0 };
+  }
+
+  const db = getDb();
+  const existingRes = await db.query<{ id: string; image_url: string | null }>(
+    'SELECT id, image_url FROM products'
+  );
+  const localById = new Map<string, string | null>();
+  for (const row of existingRes.rows) {
+    localById.set(row.id, row.image_url ?? null);
+  }
+
+  let fetchedCount = 0;
+  let reusedCount = 0;
+
+  for (const p of snapshot.products) {
+    const parsed = parseVersionedProductImageUrl(p.image_url);
+    if (!parsed) continue;
+
+    const existing = localById.get(p.id) ?? null;
+    if (
+      existing &&
+      existing.trim().toLowerCase().startsWith('data:image/') &&
+      parsed.version &&
+      computeImageVersionHash(existing) === parsed.version
+    ) {
+      p.image_url = existing;
+      reusedCount += 1;
+      continue;
+    }
+
+    try {
+      const imgRes = await fetchFn(`${baseUrl}${p.image_url}`, { method: 'GET' });
+      if (imgRes.ok) {
+        const contentType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        if (buf.length > 0) {
+          const dataUri = `data:${contentType};base64,${buf.toString('base64')}`;
+          if (validateImageUrlValue(dataUri).valid) {
+            p.image_url = dataUri;
+            fetchedCount += 1;
+            continue;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: preserve existing local data URI if available so offline sync never fails
+    }
+
+    if (existing && existing.trim().toLowerCase().startsWith('data:image/')) {
+      p.image_url = existing;
+      reusedCount += 1;
+    }
+  }
+
+  return { fetchedCount, reusedCount };
+}
+
 export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
   const db = getDb();
   const cfg = await getHybridDeviceConfig();
@@ -133,7 +202,8 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
     );
     const hasPendingOutbox = Number(outboxDirtyRes.rows[0]?.count ?? 0) > 0;
 
-    for (const c of snapshot.categories || []) {
+    if (snapshot.catalogUnchanged !== true) {
+      for (const c of snapshot.categories || []) {
       const existingByName = await tx.query<{ id: string }>(
         'SELECT id FROM categories WHERE name = $1 AND id <> $2',
         [c.name, c.id]
@@ -253,6 +323,7 @@ export async function applySnapshotToLocalDb(snapshot: any): Promise<void> {
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
         [st.key, JSON.stringify(st.value ?? null)]
       );
+    }
     }
 
     if (cfg && Array.isArray(snapshot.enrolledUsers)) {
@@ -1240,18 +1311,36 @@ async function runHybridSyncInternal(
         lastTxSnapshotAt = rawCursor.trim();
       }
     }
+    const catalogHashRes = await db.query<{ value: any }>(
+      `SELECT value FROM sync_state WHERE key = 'catalog_hash'`
+    );
+    const rawCatalogHash = catalogHashRes.rows[0]?.value;
+    let cachedCatalogHash = '';
+    if (typeof rawCatalogHash === 'string') {
+      try {
+        const parsed = JSON.parse(rawCatalogHash);
+        cachedCatalogHash = typeof parsed === 'string' ? parsed.trim() : rawCatalogHash.trim();
+      } catch {
+        cachedCatalogHash = rawCatalogHash.trim();
+      }
+    }
     let txOffset = 0;
     const txLimit = 500;
     let firstSnapshotAt: string | null = null;
+    let latestCatalogHash: string | null = null;
     let pulled = false;
 
     while (true) {
       const qs = new URLSearchParams({
         txLimit: String(txLimit),
         txOffset: String(txOffset),
+        imageMode: 'url',
       });
       if (lastTxSnapshotAt) {
         qs.set('since', lastTxSnapshotAt);
+      }
+      if (txOffset === 0 && cachedCatalogHash) {
+        qs.set('catalogHash', cachedCatalogHash);
       }
 
       const snapRes = await safeFetch(`${baseUrl}/api/sync/snapshot?${qs.toString()}`, {
@@ -1277,6 +1366,10 @@ async function runHybridSyncInternal(
       if (!firstSnapshotAt && typeof snapshot.snapshotAt === 'string') {
         firstSnapshotAt = snapshot.snapshotAt;
       }
+      if (!latestCatalogHash && typeof snapshot.catalogHash === 'string' && snapshot.catalogHash) {
+        latestCatalogHash = snapshot.catalogHash;
+      }
+      await resolveProductImagesForSnapshot(snapshot, baseUrl, safeFetch);
       await applySnapshotToLocalDb(snapshot);
       pulled = true;
 
@@ -1290,6 +1383,14 @@ async function runHybridSyncInternal(
          VALUES ('last_tx_snapshot_at', $1, NOW())
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
         [JSON.stringify(firstSnapshotAt)]
+      );
+    }
+    if (latestCatalogHash && latestCatalogHash !== cachedCatalogHash) {
+      await db.query(
+        `INSERT INTO sync_state (key, value, updated_at)
+         VALUES ('catalog_hash', $1, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [JSON.stringify(latestCatalogHash)]
       );
     }
 

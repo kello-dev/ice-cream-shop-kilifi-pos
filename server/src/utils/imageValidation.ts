@@ -1,4 +1,9 @@
+import { createHash } from 'node:crypto';
+
 const MAX_DECODED_IMAGE_BYTES = 1_500_000; // ~1.5 MB decoded
+const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/i;
+const VERSIONED_IMAGE_URL_REGEX =
+  /^\/api\/public\/products\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/image(?:\?v=([0-9a-f]{12}))?$/i;
 
 const UNSAFE_SVG_PATTERNS = [
   /<script\b/i,
@@ -86,4 +91,49 @@ export function validateImageUrlValue(raw: string): { valid: boolean; error?: st
   }
 
   return { valid: false, error: 'Unsupported image format' };
+}
+
+export function computeImageVersionHash(dataUri: string): string {
+  return createHash('sha256').update(dataUri.trim()).digest('hex').slice(0, 12);
+}
+
+export function parseSafeDataImage(raw: string): { contentType: string; buffer: Buffer; version: string } | null {
+  const trimmed = raw.trim();
+  if (!validateImageUrlValue(trimmed).valid) return null;
+  const match = DATA_IMAGE_REGEX.exec(trimmed);
+  if (!match) return null;
+  const subtype = match[1].toLowerCase();
+  const contentType = subtype === 'jpg' ? 'image/jpeg' : `image/${subtype}`;
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0) return null;
+  return {
+    contentType,
+    buffer,
+    version: computeImageVersionHash(trimmed),
+  };
+}
+
+export function toVersionedProductImageUrl(
+  productId: string,
+  rawImageUrl: unknown,
+  isActive = true
+): string | null {
+  if (typeof rawImageUrl !== 'string') return null;
+  const trimmed = rawImageUrl.trim();
+  if (!trimmed) return null;
+  if (!validateImageUrlValue(trimmed).valid) return null;
+  if (trimmed.toLowerCase().startsWith('data:image/')) {
+    if (!isActive) return trimmed;
+    return `/api/public/products/${productId}/image?v=${computeImageVersionHash(trimmed)}`;
+  }
+  return trimmed;
+}
+
+export function parseVersionedProductImageUrl(
+  raw: unknown
+): { productId: string; version: string | null } | null {
+  if (typeof raw !== 'string') return null;
+  const match = VERSIONED_IMAGE_URL_REGEX.exec(raw.trim());
+  if (!match) return null;
+  return { productId: match[1].toLowerCase(), version: match[2] ?? null };
 }

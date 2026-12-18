@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest } from '../api/client';
+import { apiRequest, apiRequestWithEtag } from '../api/client';
 import { LAST_SYNC_OK_KEY } from '../utils/offlineAuth';
 import {
   addSyncLog,
@@ -121,6 +121,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     localStorage.getItem(LAST_SYNC_OK_KEY)
   );
   const [hybridStatus, setHybridStatus] = useState<HybridStatusInfo | null>(null);
+  const catalogEtagRef = useRef<string | null>(null);
 
   const refreshHybridStatus = useCallback(async () => {
     try {
@@ -150,13 +151,20 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     if (!user) return;
     try {
       if (navigator.onLine) {
-        const res = await apiRequest<{
+        const result = await apiRequestWithEtag<{
           categories: Category[];
           flavours: Flavour[];
           products: Product[];
           settings: Partial<ShopSettings>;
           syncedAt: string;
-        }>('/catalog');
+        }>('/catalog', catalogEtagRef.current);
+        if (result.notModified) {
+          catalogEtagRef.current = result.etag;
+          setLastSyncedAt(new Date().toISOString());
+          return;
+        }
+        const res = result.data;
+        catalogEtagRef.current = result.etag;
         let cachedSuppliers: any[] = [];
         if (user.role === 'ADMIN' || (user.role === 'MANAGER' && user.can_manage_suppliers_purchases)) {
           try {

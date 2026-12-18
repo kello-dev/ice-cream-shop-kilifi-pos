@@ -269,17 +269,21 @@ export function PosPage() {
 
   useEffect(() => {
     if (!isOnline) return;
+    let lastFocusRefreshAt = 0;
     const onFocus = () => {
-      if (document.visibilityState === 'visible') {
+      const now = Date.now();
+      if (document.visibilityState === 'visible' && now - lastFocusRefreshAt >= 120_000) {
+        lastFocusRefreshAt = now;
         refreshCatalog();
       }
     };
     window.addEventListener('focus', onFocus);
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
+        lastFocusRefreshAt = Date.now();
         refreshCatalog();
       }
-    }, 60000);
+    }, 300_000);
     return () => {
       window.removeEventListener('focus', onFocus);
       window.clearInterval(interval);
