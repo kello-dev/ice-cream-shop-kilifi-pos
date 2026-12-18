@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Router } from 'express';
 import { getDb } from '../db/pool.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
@@ -5,11 +6,40 @@ import { validateImageUrlValue } from '../utils/imageValidation.js';
 
 export const publicRouter = Router();
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/i;
+
 const publicMenuRateLimiter = createRateLimiter({
   windowMs: 60_000,
   maxAttempts: 120,
   message: 'Too many menu requests. Please try again in a moment.',
 });
+
+const publicImageRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxAttempts: 600,
+  message: 'Too many image requests. Please try again in a moment.',
+});
+
+function computeImageVersionHash(dataUri: string): string {
+  return createHash('sha256').update(dataUri).digest('hex').slice(0, 12);
+}
+
+function parseSafeDataImage(raw: string): { contentType: string; buffer: Buffer; version: string } | null {
+  const trimmed = raw.trim();
+  if (!validateImageUrlValue(trimmed).valid) return null;
+  const match = DATA_IMAGE_REGEX.exec(trimmed);
+  if (!match) return null;
+  const subtype = match[1].toLowerCase();
+  const contentType = subtype === 'jpg' ? 'image/jpeg' : `image/${subtype}`;
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0) return null;
+  return {
+    contentType,
+    buffer,
+    version: computeImageVersionHash(trimmed),
+  };
+}
 
 publicRouter.get('/menu', publicMenuRateLimiter, async (_req, res, next) => {
   try {
@@ -79,8 +109,16 @@ publicRouter.get('/menu', publicMenuRateLimiter, async (_req, res, next) => {
 
     const products = productsRes.rows.map((p) => {
       const rawImage = typeof p.image_url === 'string' && p.image_url.trim() ? p.image_url.trim() : null;
-      const safeImageUrl =
-        rawImage && validateImageUrlValue(rawImage).valid ? rawImage : null;
+      const isValidImage = Boolean(rawImage && validateImageUrlValue(rawImage).valid);
+      let safeImageUrl: string | null = null;
+      if (isValidImage && rawImage) {
+        if (rawImage.toLowerCase().startsWith('data:image/')) {
+          const version = computeImageVersionHash(rawImage);
+          safeImageUrl = `/api/public/products/${p.id}/image?v=${version}`;
+        } else {
+          safeImageUrl = rawImage;
+        }
+      }
 
       return {
         id: p.id,
@@ -111,6 +149,55 @@ publicRouter.get('/menu', publicMenuRateLimiter, async (_req, res, next) => {
       products,
       generatedAt: new Date().toISOString(),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+publicRouter.get('/products/:id/image', publicImageRateLimiter, async (req, res, next) => {
+  try {
+    const productId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!UUID_REGEX.test(productId)) {
+      res.status(404).json({ error: 'Product image not found' });
+      return;
+    }
+
+    const db = getDb();
+    const result = await db.query<{ image_url: string | null }>(
+      `SELECT image_url
+       FROM products
+       WHERE id = $1 AND is_active = TRUE
+       LIMIT 1`,
+      [productId]
+    );
+
+    const rawImage = result.rows[0]?.image_url;
+    if (!rawImage || typeof rawImage !== 'string') {
+      res.status(404).json({ error: 'Product image not found' });
+      return;
+    }
+
+    const parsed = parseSafeDataImage(rawImage);
+    if (!parsed) {
+      res.status(404).json({ error: 'Product image not found' });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', parsed.contentType);
+    if (parsed.contentType === 'image/svg+xml') {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
+    res.setHeader('ETag', `"img-${parsed.version}"`);
+
+    const requestedVersion = typeof req.query.v === 'string' ? req.query.v.trim() : '';
+    if (requestedVersion && requestedVersion === parsed.version) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+    }
+
+    res.send(parsed.buffer);
   } catch (err) {
     next(err);
   }

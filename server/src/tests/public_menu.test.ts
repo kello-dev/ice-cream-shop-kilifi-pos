@@ -154,7 +154,39 @@ describe('Public Website Menu API (/api/public/menu)', () => {
     expect(svgProd.image_url).toBeNull();
 
     expect(pngProd).toBeDefined();
-    expect(pngProd.image_url).toBe(validPng);
+    expect(pngProd.image_url).toMatch(
+      new RegExp(`^/api/public/products/${validPngId}/image\\?v=[a-f0-9]{12}$`)
+    );
+    expect(JSON.stringify(res.body)).not.toContain('data:image/');
+
+    // Fetch the versioned binary image endpoint
+    const imgRes = await request(app).get(pngProd.image_url);
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers['content-type']).toMatch(/^image\/png/);
+    expect(imgRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(imgRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+    expect(imgRes.headers['etag']).toBeDefined();
+    expect(Buffer.isBuffer(imgRes.body)).toBe(true);
+    expect(imgRes.body.equals(Buffer.from(validPng.split(',')[1], 'base64'))).toBe(true);
+
+    // Unversioned or mismatched version query uses short cache TTL instead of immutable
+    const unversionedRes = await request(app).get(`/api/public/products/${validPngId}/image`);
+    expect(unversionedRes.status).toBe(200);
+    expect(unversionedRes.headers['cache-control']).toBe('public, max-age=300');
+
+    const mismatchedRes = await request(app).get(`/api/public/products/${validPngId}/image?v=stalehash000`);
+    expect(mismatchedRes.status).toBe(200);
+    expect(mismatchedRes.headers['cache-control']).toBe('public, max-age=300');
+
+    // Invalid UUID, unknown product ID, and product with no valid embedded image return 404
+    const badIdRes = await request(app).get('/api/public/products/not-a-uuid/image');
+    expect(badIdRes.status).toBe(404);
+
+    const missingIdRes = await request(app).get(`/api/public/products/${crypto.randomUUID()}/image`);
+    expect(missingIdRes.status).toBe(404);
+
+    const noImgRes = await request(app).get(`/api/public/products/${jsUrlId}/image`);
+    expect(noImgRes.status).toBe(404);
   });
 
   it('enforces 120 req/60s rate limit and returns HTTP 429 on the 121st request from the same IP', async () => {

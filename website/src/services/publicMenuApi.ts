@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { PublicCategory, PublicFlavour, PublicMenuPayload, PublicProduct } from '../types/menu';
 
 const CACHE_KEY = 'kilifi_public_menu_cache_v1';
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 5 * 60_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 let memoryCache: { payload: PublicMenuPayload; cachedAt: number } | null = null;
+let inflightMenuPromise: Promise<PublicMenuPayload> | null = null;
 
 export function getApiBaseUrl(): string {
   const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '';
@@ -16,10 +18,13 @@ export function resolveProductImageUrl(imageUrl: string | null | undefined): str
   const trimmed = imageUrl.trim();
   if (!trimmed) return '/logo.svg';
   if (trimmed.startsWith('data:image/')) return trimmed;
-  if (trimmed.startsWith('/')) {
-    // Static /images/products/* assets exist locally in website/public and also on POS origin
+  if (trimmed.startsWith('/api/public/')) {
     const base = getApiBaseUrl();
     return base ? `${base}${trimmed}` : trimmed;
+  }
+  if (trimmed.startsWith('/')) {
+    // Static /images/* assets are served directly from Cloudflare Pages CDN
+    return trimmed;
   }
   return '/logo.svg';
 }
@@ -67,29 +72,94 @@ export function parsePublicMenuPayload(raw: unknown): PublicMenuPayload | null {
   };
 }
 
-function readCachedPayload(): { payload: PublicMenuPayload; cachedAt: number } | null {
-  if (memoryCache) return memoryCache;
+function parseCacheEntry(raw: string | null): { payload: PublicMenuPayload; cachedAt: number } | null {
+  if (!raw) return null;
   try {
-    const raw = sessionStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as { payload?: unknown; cachedAt?: number };
     const validated = parsePublicMenuPayload(parsed?.payload);
     if (!validated || typeof parsed?.cachedAt !== 'number') return null;
-    memoryCache = { payload: validated, cachedAt: parsed.cachedAt };
-    return memoryCache;
+    return { payload: validated, cachedAt: parsed.cachedAt };
   } catch {
     return null;
   }
 }
 
+function readCachedPayload(): { payload: PublicMenuPayload; cachedAt: number } | null {
+  if (memoryCache) return memoryCache;
+
+  const storages: Storage[] = [];
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) storages.push(window.localStorage);
+  } catch {
+    // ignore storage access errors
+  }
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) storages.push(window.sessionStorage);
+  } catch {
+    // ignore storage access errors
+  }
+
+  for (const storage of storages) {
+    try {
+      const entry = parseCacheEntry(storage.getItem(CACHE_KEY));
+      if (entry) {
+        memoryCache = entry;
+        return entry;
+      }
+    } catch {
+      // ignore storage read errors
+    }
+  }
+  return null;
+}
+
 function writeCachedPayload(payload: PublicMenuPayload): void {
   const entry = { payload, cachedAt: Date.now() };
   memoryCache = entry;
+  const serialized = JSON.stringify(entry);
+
   try {
-    sessionStorage.setItem(CACHE_KEY, JSON.stringify(entry));
+    window.localStorage?.setItem(CACHE_KEY, serialized);
+  } catch {
+    // fallback to sessionStorage and in-memory cache
+  }
+  try {
+    window.sessionStorage?.setItem(CACHE_KEY, serialized);
   } catch {
     // ignore storage quota failures
   }
+}
+
+async function fetchLiveMenuOnce(): Promise<PublicMenuPayload> {
+  if (inflightMenuPromise) return inflightMenuPromise;
+
+  inflightMenuPromise = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/public/menu`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        throw new Error(`Menu service returned HTTP ${res.status}`);
+      }
+      const json: unknown = await res.json();
+      const parsed = parsePublicMenuPayload(json);
+      if (!parsed) {
+        throw new Error('Menu service returned an unexpected response format');
+      }
+      writeCachedPayload(parsed);
+      return parsed;
+    } finally {
+      clearTimeout(timer);
+      inflightMenuPromise = null;
+    }
+  })();
+
+  return inflightMenuPromise;
 }
 
 export function usePublicMenu() {
@@ -109,28 +179,12 @@ export function usePublicMenu() {
       return;
     }
 
-    setLoading(true);
+    if (!cached) {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
-      const res = await fetch(`${getApiBaseUrl()}/api/public/menu`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (!res.ok) {
-        throw new Error(`Menu service returned HTTP ${res.status}`);
-      }
-      const json: unknown = await res.json();
-      const parsed = parsePublicMenuPayload(json);
-      if (!parsed) {
-        throw new Error('Menu service returned an unexpected response format');
-      }
-
-      writeCachedPayload(parsed);
+      const parsed = await fetchLiveMenuOnce();
       setData(parsed);
       setIsStaleFallback(false);
     } catch (err: any) {
