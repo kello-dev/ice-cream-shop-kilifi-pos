@@ -14,7 +14,9 @@ export interface ShopInfoConfig {
   googleMapsUrl: string;
   mapsConfirmed: boolean;
   instagramUrl: string | null;
+  tiktokUrl: string | null;
   facebookUrl: string | null;
+  socialHandle: string;
   staffLoginUrl: string;
   canonicalBaseUrl: string | null;
 }
@@ -33,8 +35,10 @@ export const SHOP_INFO: ShopInfoConfig = {
   googleMapsUrl:
     'https://www.google.com/maps/search/?api=1&query=Naivas%20Bofa%20Road%20Kaloleni%20Probox%20Stage%20Alliance%20Tower%20Kilifi%20Kenya',
   mapsConfirmed: false,
-  instagramUrl: null,
+  instagramUrl: 'https://www.instagram.com/icecream_kilifi/',
+  tiktokUrl: 'https://www.tiktok.com/@icecream_kilifi',
   facebookUrl: null,
+  socialHandle: '@icecream_kilifi',
   staffLoginUrl: 'https://ice-cream-shop-kilifi-pos.onrender.com/login',
   canonicalBaseUrl: null,
 };

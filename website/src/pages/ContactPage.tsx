@@ -2,6 +2,7 @@ import { MessageCircle, Phone, ArrowRight, MapPin, Clock } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { SHOP_INFO } from '../config/shopInfo';
 import { buildWhatsAppOrderUrl } from '../utils/whatsapp';
+import { SocialProfileButtons } from '../components/SocialLinks';
 
 export function ContactPage() {
   const generalWaUrl = buildWhatsAppOrderUrl(
@@ -111,6 +112,19 @@ export function ContactPage() {
           )}
         </div>
       </div>
+
+      <section className="rounded-[1.75rem_0.75rem_1.75rem_0.75rem] bg-kilifi-cream-warm border border-kilifi-cream-border p-5 sm:p-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-5 shadow-sm">
+        <div className="space-y-1">
+          <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Follow Us</p>
+          <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
+            Connect with {SHOP_INFO.businessName}
+          </h2>
+          <p className="text-sm text-kilifi-chocolate-soft">
+            Follow {SHOP_INFO.socialHandle} on Instagram and TikTok for fresh scoops and updates.
+          </p>
+        </div>
+        <SocialProfileButtons />
+      </section>
 
       <section className="rounded-3xl bg-white border border-kilifi-cream-border p-5 sm:p-8 space-y-4 shadow-sm">
         <div className="space-y-1">

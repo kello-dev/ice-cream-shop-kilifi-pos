@@ -10,10 +10,13 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
         src={src}
         onError={() => setSrc('/logo.svg')}
         alt={`${SHOP_INFO.businessName} Logo`}
+        width={130}
+        height={48}
+        decoding="async"
         className={
           compact
-            ? 'h-10 w-10 rounded-full object-cover border border-kilifi-cream-border shadow-sm bg-kilifi-cream'
-            : 'h-12 w-12 sm:h-14 sm:w-14 rounded-full object-cover border border-kilifi-cream-border shadow-sm bg-kilifi-cream'
+            ? 'h-9 w-auto max-w-[105px] rounded-lg object-contain bg-white p-0.5 border border-kilifi-cream-border shadow-sm shrink-0'
+            : 'h-10 sm:h-12 w-auto max-w-[118px] sm:max-w-[140px] rounded-xl object-contain bg-white p-1 border border-kilifi-cream-border shadow-sm shrink-0'
         }
       />
       <div>

@@ -8,6 +8,8 @@ import { getProductSellingOptions } from '../utils/sellingOptions';
 import { buildWhatsAppOrderUrl } from '../utils/whatsapp';
 import { StaleMenuBanner } from '../components/StaleMenuBanner';
 import { OrderModal } from '../components/OrderModal';
+import { SocialProfileButtons } from '../components/SocialLinks';
+import { HeroCarousel } from '../components/HeroCarousel';
 
 function RevealOnScroll({
   children,
@@ -86,8 +88,6 @@ export function HomePage() {
   const [orderProduct, setOrderProduct] = useState<PublicProduct | null>(null);
   const featured = data?.products.slice(0, 6) ?? [];
 
-  const floatingProducts = (data?.products.filter((p) => p.image_url) ?? []).slice(0, 2);
-
   const generalWaUrl = buildWhatsAppOrderUrl(
     `Hello ${SHOP_INFO.businessName}. I would like to inquire about your ice cream menu.`
   );
@@ -155,56 +155,7 @@ export function HomePage() {
         </div>
 
         <div className="relative z-10 w-full max-w-md py-2">
-          <img
-            src="/images/client-logo.jpg"
-            onError={(e) => {
-              e.currentTarget.src = '/logo.svg';
-            }}
-            alt={`${SHOP_INFO.businessName} Official Logo`}
-            className="kilifi-logo-entrance w-full rounded-2xl border border-kilifi-cream-border shadow-md object-cover bg-white"
-          />
-
-          {floatingProducts[0] && (
-            <div className="kilifi-float-slow hidden sm:flex items-center gap-2 bg-white/95 backdrop-blur border border-kilifi-cream-border rounded-2xl p-1.5 pr-3 shadow-lg absolute -bottom-3 -left-4">
-              <img
-                src={resolveProductImageUrl(floatingProducts[0].image_url)}
-                onError={(e) => {
-                  e.currentTarget.src = '/logo.svg';
-                }}
-                alt={floatingProducts[0].name}
-                className="w-11 h-11 rounded-xl object-cover"
-              />
-              <div>
-                <p className="text-[11px] font-bold text-kilifi-chocolate leading-tight">
-                  {floatingProducts[0].name}
-                </p>
-                <p className="text-[10px] font-semibold text-kilifi-pink">
-                  KSh {floatingProducts[0].base_price.toLocaleString()}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {floatingProducts[1] && (
-            <div className="kilifi-float-alt hidden sm:flex items-center gap-2 bg-white/95 backdrop-blur border border-kilifi-cream-border rounded-2xl p-1.5 pr-3 shadow-lg absolute -top-3 -right-3">
-              <img
-                src={resolveProductImageUrl(floatingProducts[1].image_url)}
-                onError={(e) => {
-                  e.currentTarget.src = '/logo.svg';
-                }}
-                alt={floatingProducts[1].name}
-                className="w-11 h-11 rounded-xl object-cover"
-              />
-              <div>
-                <p className="text-[11px] font-bold text-kilifi-chocolate leading-tight">
-                  {floatingProducts[1].name}
-                </p>
-                <p className="text-[10px] font-semibold text-kilifi-pink">
-                  KSh {floatingProducts[1].base_price.toLocaleString()}
-                </p>
-              </div>
-            </div>
-          )}
+          <HeroCarousel />
         </div>
       </section>
 
@@ -356,18 +307,34 @@ export function HomePage() {
         </div>
       </RevealOnScroll>
 
-      <RevealOnScroll className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div className="rounded-3xl bg-white border border-kilifi-cream-border p-6 sm:p-8 space-y-3 shadow-sm">
-          <h2 className="font-display text-xl font-bold text-kilifi-chocolate">About Our Shop</h2>
-          <p className="text-sm text-kilifi-chocolate-soft leading-relaxed">
-            {SHOP_INFO.businessName} is dedicated to bringing bright, memorable flavours to the coast from classic Vanilla and Chocolate scoops to Mango, Coconut, Pistachio, Kulfi, and loaded Sundaes.
-          </p>
-          <Link to="/gallery" className="inline-block text-sm font-semibold text-kilifi-pink hover:underline">
-            Explore our photo gallery
-          </Link>
+      <RevealOnScroll className="grid grid-cols-1 md:grid-cols-12 gap-6">
+        <div className="md:col-span-7 rounded-[1.75rem_0.75rem_1.75rem_0.75rem] bg-white border border-kilifi-cream-border p-6 sm:p-8 shadow-sm grid grid-cols-1 sm:grid-cols-12 gap-5 items-center">
+          <div className="sm:col-span-5">
+            <div className="rounded-2xl overflow-hidden border border-kilifi-cream-border bg-kilifi-cream-warm aspect-[3/4]">
+              <img
+                src="/images/shop/shop-interior-scoops.jpg"
+                alt="Handcrafted ice cream scoops inside ICE CREAM SHOP KILIFI"
+                width={720}
+                height={960}
+                loading="lazy"
+                decoding="async"
+                className="w-full h-full object-cover"
+              />
+            </div>
+          </div>
+          <div className="sm:col-span-7 space-y-3">
+            <h2 className="font-display text-xl font-bold text-kilifi-chocolate">About Our Shop</h2>
+            <p className="text-sm text-kilifi-chocolate-soft leading-relaxed">
+              {SHOP_INFO.businessName} is dedicated to bringing bright, memorable flavours to the coast from classic Vanilla and Chocolate scoops to Mango, Coconut, Pistachio, Kulfi, and loaded Sundaes.
+            </p>
+            <Link to="/gallery" className="inline-flex items-center gap-1.5 text-sm font-semibold text-kilifi-pink hover:underline">
+              Explore our photo gallery
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          </div>
         </div>
 
-        <div className="rounded-3xl bg-kilifi-cream-warm border border-kilifi-cream-border p-6 sm:p-8 space-y-3 shadow-sm">
+        <div className="md:col-span-5 rounded-[1.75rem_0.75rem_1.75rem_0.75rem] bg-kilifi-cream-warm border border-kilifi-cream-border p-6 sm:p-8 space-y-3 shadow-sm flex flex-col justify-center">
           <h2 className="font-display text-xl font-bold text-kilifi-chocolate">Visit & Hours</h2>
           <p className="text-sm text-kilifi-chocolate-soft flex items-start gap-2">
             <MapPin className="h-4 w-4 text-kilifi-pink shrink-0 mt-0.5" />
@@ -386,6 +353,19 @@ export function HomePage() {
             </Link>
           </div>
         </div>
+      </RevealOnScroll>
+
+      <RevealOnScroll className="rounded-[1.75rem_0.75rem_1.75rem_0.75rem] bg-white border border-kilifi-cream-border p-6 sm:p-8 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
+        <div className="space-y-1">
+          <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Follow Us</p>
+          <h2 className="font-display text-2xl font-bold text-kilifi-chocolate">
+            Sweet Updates on Instagram &amp; TikTok
+          </h2>
+          <p className="text-sm text-kilifi-chocolate-soft">
+            Follow {SHOP_INFO.socialHandle} for fresh scoops, sundae specials, and daily moments in Kilifi.
+          </p>
+        </div>
+        <SocialProfileButtons />
       </RevealOnScroll>
 
       <OrderModal

@@ -139,7 +139,7 @@ export function MenuPage() {
             return (
               <article
                 key={product.id}
-                className="rounded-2xl bg-white border border-kilifi-cream-border overflow-hidden shadow-sm hover:shadow-md transition-shadow flex flex-col"
+                className="group rounded-[1.5rem_0.5rem_1.5rem_0.5rem] bg-white border border-kilifi-cream-border overflow-hidden shadow-sm hover:shadow-lg hover:-translate-y-1 hover:border-kilifi-pink/40 transition-all duration-300 flex flex-col"
               >
                 <div className="aspect-[4/3] bg-kilifi-cream-warm overflow-hidden relative">
                   <img
@@ -150,7 +150,7 @@ export function MenuPage() {
                     alt={product.name}
                     loading="lazy"
                     decoding="async"
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
                   />
                   {!product.in_stock && (
                     <span className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-kilifi-chocolate/85 text-white text-[11px] font-semibold">
@@ -173,7 +173,7 @@ export function MenuPage() {
                     </div>
                     <h2 className="font-display text-xl font-bold text-kilifi-chocolate">{product.name}</h2>
                     {product.description && (
-                      <p className="text-xs text-kilifi-chocolate-soft leading-relaxed">
+                      <p className="text-xs text-kilifi-chocolate-soft leading-relaxed border-l-2 border-kilifi-pink/60 pl-2.5 bg-kilifi-cream-warm/50 py-1 rounded-r-lg">
                         {product.description}
                       </p>
                     )}
@@ -184,7 +184,7 @@ export function MenuPage() {
                     )}
                   </div>
 
-                  <div className="space-y-3">
+                  <div className="mt-auto space-y-3 pt-2">
                     <div className="flex flex-wrap gap-1.5">
                       {options.map((opt) => (
                         <span

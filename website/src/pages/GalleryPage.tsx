@@ -119,6 +119,106 @@ const TRIBUTE_POSTER = {
   alt: 'ICE CREAM SHOP KILIFI tribute poster: In Honour of our Beloved Daughter',
 };
 
+const REAL_SHOP_PHOTOS: Array<{
+  src: string;
+  title: string;
+  caption: string;
+  alt: string;
+  aspect: string;
+}> = [
+  {
+    src: '/images/shop/signature-feast-tray.jpg',
+    title: 'Signature Feast Tray',
+    caption: 'Banana Split, loaded wafer sundae bowl, and tall sundae glass served fresh.',
+    alt: 'Banana Split, loaded sundae bowl, and tall sundae glass on an orange serving tray at ICE CREAM SHOP KILIFI',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/shop-interior-scoops.jpg',
+    title: 'Freshly Scooped in Our Shop',
+    caption: 'Strawberry ripple and chocolate chip scoops inside our Kilifi parlour.',
+    alt: 'Hand-held twin plates of ice cream scoops inside ICE CREAM SHOP KILIFI',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/banana-split-special.jpg',
+    title: 'Classic Banana Split',
+    caption: 'Fresh banana, pink and vanilla scoops, wafers, sprinkles, and caramel drizzle.',
+    alt: 'Banana Split topped with biscuits, sprinkles, and caramel drizzle',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/marble-table-frangipani-bowls.jpg',
+    title: 'Coastal Marble Table Scoops',
+    caption: 'Blueberry swirl and mango-vanilla scoop bowls served at our marble tables.',
+    alt: 'Two glass bowls of ice cream scoops with a white frangipani flower on a marble table',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/chocolate-bowl-and-milkshake.jpg',
+    title: 'Chocolate Scoops & Milkshake',
+    caption: 'Rich dark chocolate scoops paired with a tall creamy milkshake.',
+    alt: 'Dark chocolate double-scoop bowl and tall creamy milkshake with sprinkles',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/twin-parfait-glasses.jpg',
+    title: 'Twin Layered Parfaits',
+    caption: 'Layered blueberry and mango sundae parfaits in tall glass cones.',
+    alt: 'Two tall glass parfait cups layered with blueberry and mango ice cream',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/chocolate-milkshake-glass.jpg',
+    title: 'Chocolate Fountain Milkshake',
+    caption: 'Thick blended chocolate milkshake with chocolate syrup swirl.',
+    alt: 'Tall glass chocolate milkshake with chocolate drizzle and straw',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/vanilla-and-wafer-sundae-bowls.jpg',
+    title: 'Vanilla & Wafer Sundae Duo',
+    caption: 'Loaded wafer-and-sprinkle sundae alongside classic vanilla scoops.',
+    alt: 'Two glass sundae bowls featuring vanilla scoops, wafers, and sprinkles',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/strawberry-sundae-bowls.jpg',
+    title: 'Strawberry Sundae Bowls',
+    caption: 'Pink strawberry scoops garnished with wafers, biscuits, and sprinkles.',
+    alt: 'Two strawberry ice cream sundae bowls with wafers and sprinkles',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/pistachio-and-mango-bowls.jpg',
+    title: 'Pistachio & Mango Sundaes',
+    caption: 'Pistachio and mango scoops topped with crisp wafers and caramel.',
+    alt: 'Pistachio and mango ice cream sundae bowls with wafer biscuits',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/mango-parfait-glass.jpg',
+    title: 'Golden Mango Parfait',
+    caption: 'Tall mango parfait topped with a generous scoop in-shop.',
+    alt: 'Tall glass golden mango ice cream parfait on a marble table',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/tri-flavour-sundae-bowl.jpg',
+    title: 'Tri-Flavour Sundae Bowl',
+    caption: 'Mango, strawberry, and berry scoops with wafers and white chocolate pearls.',
+    alt: 'Three-flavour ice cream sundae bowl with wafers and white chocolate pearls',
+    aspect: 'aspect-[3/4]',
+  },
+  {
+    src: '/images/shop/berry-wafer-sundae-bowl.jpg',
+    title: 'Berry & Wafer Sundae',
+    caption: 'Three scoops drizzled with strawberry syrup, wafers, and biscuit.',
+    alt: 'Berry and wafer sundae bowl on marble table',
+    aspect: 'aspect-[3/4]',
+  },
+];
+
 const ALL_ARTWORK_VIEWER_ITEMS = [
   { ...TRIBUTE_POSTER, aspect: 'aspect-[4/5]' },
   ...BRAND_ARTWORK,
@@ -127,13 +227,13 @@ const ALL_ARTWORK_VIEWER_ITEMS = [
 export function GalleryPage() {
   const { data, loading, error, isStaleFallback, refresh } = usePublicMenu();
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  const [artworkIndex, setArtworkIndex] = useState<number | null>(null);
+  const [viewer, setViewer] = useState<{ items: typeof ALL_ARTWORK_VIEWER_ITEMS; index: number } | null>(null);
   const artworkCloseRef = useRef<HTMLButtonElement | null>(null);
   const artworkTriggerRef = useRef<HTMLElement | null>(null);
   const products = data?.products ?? [];
 
   useEffect(() => {
-    if (artworkIndex === null) {
+    if (!viewer) {
       if (artworkTriggerRef.current) {
         artworkTriggerRef.current.focus();
         artworkTriggerRef.current = null;
@@ -149,16 +249,16 @@ export function GalleryPage() {
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setArtworkIndex(null);
+      if (e.key === 'Escape') setViewer(null);
       else if (e.key === 'ArrowLeft') {
-        setArtworkIndex((i) => (i === null ? null : (i - 1 + ALL_ARTWORK_VIEWER_ITEMS.length) % ALL_ARTWORK_VIEWER_ITEMS.length));
+        setViewer((v) => (v ? { ...v, index: (v.index - 1 + v.items.length) % v.items.length } : null));
       } else if (e.key === 'ArrowRight') {
-        setArtworkIndex((i) => (i === null ? null : (i + 1) % ALL_ARTWORK_VIEWER_ITEMS.length));
+        setViewer((v) => (v ? { ...v, index: (v.index + 1) % v.items.length } : null));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [artworkIndex]);
+  }, [viewer]);
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-8">
@@ -240,6 +340,48 @@ export function GalleryPage() {
         onNavigate={(next) => setLightboxIndex(next)}
       />
 
+      <section className="pt-8 border-t border-kilifi-cream-border space-y-6" aria-labelledby="in-shop-photos-heading">
+        <div className="space-y-1.5">
+          <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Authentic Parlour Photography</p>
+          <h2 id="in-shop-photos-heading" className="font-display text-2xl sm:text-3xl font-bold text-kilifi-chocolate">
+            Real In-Shop Moments
+          </h2>
+          <p className="text-sm text-kilifi-chocolate-soft">
+            Freshly scooped sundaes, banana splits, parfaits, and milkshakes served inside {SHOP_INFO.businessName}.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
+          {REAL_SHOP_PHOTOS.map((photo, idx) => (
+            <button
+              key={photo.src}
+              type="button"
+              onClick={() => setViewer({ items: REAL_SHOP_PHOTOS, index: idx })}
+              className="group text-left rounded-[1.5rem_0.5rem_1.5rem_0.5rem] bg-white border border-kilifi-cream-border overflow-hidden shadow-sm hover:shadow-md transition-all focus:outline-none focus:ring-2 focus:ring-kilifi-pink flex flex-col"
+            >
+              <div className="aspect-[3/4] w-full bg-kilifi-cream-warm overflow-hidden relative">
+                <img
+                  src={photo.src}
+                  alt={photo.alt}
+                  width={720}
+                  height={960}
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                />
+                <span className="absolute bottom-2.5 right-2.5 p-1.5 rounded-full bg-white/90 text-kilifi-chocolate opacity-0 group-hover:opacity-100 transition-opacity shadow-sm">
+                  <Expand className="h-3.5 w-3.5" />
+                </span>
+              </div>
+              <div className="p-3 space-y-0.5">
+                <p className="font-display text-sm font-bold text-kilifi-chocolate truncate">{photo.title}</p>
+                <p className="text-xs text-kilifi-chocolate-soft line-clamp-2">{photo.caption}</p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
       <section className="pt-8 border-t border-kilifi-cream-border space-y-8" aria-labelledby="brand-artwork-heading">
         <div className="space-y-1.5">
           <p className="text-xs font-bold uppercase tracking-wider text-kilifi-pink">Promotional &amp; Brand Collection</p>
@@ -256,7 +398,7 @@ export function GalleryPage() {
             <div className="md:col-span-5">
               <button
                 type="button"
-                onClick={() => setArtworkIndex(0)}
+                onClick={() => setViewer({ items: ALL_ARTWORK_VIEWER_ITEMS, index: 0 })}
                 className="group relative w-full rounded-2xl overflow-hidden border border-kilifi-cream-border bg-kilifi-cream-warm focus:outline-none focus:ring-2 focus:ring-kilifi-pink"
               >
                 <img
@@ -283,7 +425,7 @@ export function GalleryPage() {
               </p>
               <button
                 type="button"
-                onClick={() => setArtworkIndex(0)}
+                onClick={() => setViewer({ items: ALL_ARTWORK_VIEWER_ITEMS, index: 0 })}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-kilifi-cream-border bg-kilifi-cream-warm hover:bg-kilifi-pink-light text-xs font-semibold text-kilifi-chocolate transition-colors"
               >
                 <Expand className="h-3.5 w-3.5 text-kilifi-pink" />
@@ -298,7 +440,7 @@ export function GalleryPage() {
             <button
               key={item.src}
               type="button"
-              onClick={() => setArtworkIndex(idx + 1)}
+              onClick={() => setViewer({ items: ALL_ARTWORK_VIEWER_ITEMS, index: idx + 1 })}
               className="group text-left rounded-2xl bg-white border border-kilifi-cream-border overflow-hidden shadow-sm hover:shadow-md transition-all focus:outline-none focus:ring-2 focus:ring-kilifi-pink flex flex-col"
             >
               <div className={`${item.aspect} w-full bg-kilifi-cream-warm overflow-hidden relative`}>
@@ -322,13 +464,13 @@ export function GalleryPage() {
         </div>
       </section>
 
-      {artworkIndex !== null && ALL_ARTWORK_VIEWER_ITEMS[artworkIndex] && (
+      {viewer && viewer.items[viewer.index] && (
         <div
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-label={ALL_ARTWORK_VIEWER_ITEMS[artworkIndex].title}
-          onClick={() => setArtworkIndex(null)}
+          aria-label={viewer.items[viewer.index].title}
+          onClick={() => setViewer(null)}
         >
           <div
             className="relative max-w-4xl w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-kilifi-cream-border"
@@ -337,7 +479,7 @@ export function GalleryPage() {
             <button
               ref={artworkCloseRef}
               type="button"
-              onClick={() => setArtworkIndex(null)}
+              onClick={() => setViewer(null)}
               aria-label="Close artwork preview"
               className="absolute top-3 right-3 z-10 p-2 rounded-full bg-white/95 text-kilifi-chocolate hover:bg-kilifi-pink hover:text-white shadow transition-colors"
             >
@@ -345,18 +487,18 @@ export function GalleryPage() {
             </button>
             <div className="bg-kilifi-cream-warm flex items-center justify-center max-h-[75vh] p-3 sm:p-5">
               <img
-                src={ALL_ARTWORK_VIEWER_ITEMS[artworkIndex].src}
-                alt={ALL_ARTWORK_VIEWER_ITEMS[artworkIndex].alt}
+                src={viewer.items[viewer.index].src}
+                alt={viewer.items[viewer.index].alt}
                 className="max-h-[68vh] w-auto max-w-full object-contain rounded-xl"
               />
             </div>
             <div className="p-4 sm:p-5 flex items-center justify-between gap-4 bg-white">
               <div>
                 <h3 className="font-display text-lg font-bold text-kilifi-chocolate">
-                  {ALL_ARTWORK_VIEWER_ITEMS[artworkIndex].title}
+                  {viewer.items[viewer.index].title}
                 </h3>
                 <p className="text-xs text-kilifi-chocolate-soft">
-                  {ALL_ARTWORK_VIEWER_ITEMS[artworkIndex].caption}
+                  {viewer.items[viewer.index].caption}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -364,8 +506,8 @@ export function GalleryPage() {
                   type="button"
                   aria-label="Previous artwork"
                   onClick={() =>
-                    setArtworkIndex(
-                      (artworkIndex - 1 + ALL_ARTWORK_VIEWER_ITEMS.length) % ALL_ARTWORK_VIEWER_ITEMS.length
+                    setViewer((v) =>
+                      v ? { ...v, index: (v.index - 1 + v.items.length) % v.items.length } : null
                     )
                   }
                   className="p-2 rounded-full border border-kilifi-cream-border hover:bg-kilifi-cream-warm text-kilifi-chocolate"
@@ -375,7 +517,9 @@ export function GalleryPage() {
                 <button
                   type="button"
                   aria-label="Next artwork"
-                  onClick={() => setArtworkIndex((artworkIndex + 1) % ALL_ARTWORK_VIEWER_ITEMS.length)}
+                  onClick={() =>
+                    setViewer((v) => (v ? { ...v, index: (v.index + 1) % v.items.length } : null))
+                  }
                   className="p-2 rounded-full border border-kilifi-cream-border hover:bg-kilifi-cream-warm text-kilifi-chocolate"
                 >
                   <ChevronRight className="h-4 w-4" />

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { Menu, X, MapPin, Clock, Phone, Lock } from 'lucide-react';
 import { BrandMark } from './BrandMark';
+import { SocialProfileButtons } from './SocialLinks';
 import { SHOP_INFO } from '../config/shopInfo';
 
 const NAV_ITEMS = [
@@ -145,19 +146,27 @@ export function WebsiteLayout({ children }: { children: React.ReactNode }) {
                 </NavLink>
               ))}
             </div>
-            <div className="pt-3 border-t border-white/15">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-kilifi-pink-light mb-1.5">
-                Staff Access
-              </p>
-              <a
-                href={SHOP_INFO.staffLoginUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-kilifi-cream/90 hover:text-white underline-offset-4 hover:underline"
-              >
-                <Lock className="h-3.5 w-3.5 text-kilifi-pink-light" />
-                Staff Login
-              </a>
+            <div className="pt-3 border-t border-white/15 flex flex-col sm:flex-row sm:items-center md:flex-col md:items-end gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-kilifi-pink-light mb-1.5">
+                  Follow Us
+                </p>
+                <SocialProfileButtons compact />
+              </div>
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-kilifi-pink-light mb-1">
+                  Staff Access
+                </p>
+                <a
+                  href={SHOP_INFO.staffLoginUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-kilifi-cream/90 hover:text-white underline-offset-4 hover:underline"
+                >
+                  <Lock className="h-3.5 w-3.5 text-kilifi-pink-light" />
+                  Staff Login
+                </a>
+              </div>
             </div>
           </div>
         </div>
