@@ -22,6 +22,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const MAX_OFFLINE_SESSION_MS = 24 * 60 * 60 * 1000;
+export const LOGIN_TIMEOUT_MS = 65000;
 
 function clearClientSessionStorage(): void {
   clearStorageKeys(clearNonEssentialSessionCaches);
@@ -180,6 +181,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       res = await apiRequest<{ token: string; user: User }>('/auth/login', {
         method: 'POST',
+        timeoutMs: LOGIN_TIMEOUT_MS,
         body: JSON.stringify({
           username,
           password,

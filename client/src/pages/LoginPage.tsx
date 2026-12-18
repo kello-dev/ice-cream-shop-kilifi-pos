@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Mail, User as UserIcon } from 'lucide-react';
-import { apiRequest } from '../api/client';
+import { ApiError, apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useSync } from '../context/SyncContext';
 import { BrandLogo } from '../components/BrandLogo';
@@ -23,6 +23,19 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [slowConnectNotice, setSlowConnectNotice] = useState(false);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    if (!submitting) {
+      setSlowConnectNotice(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSlowConnectNotice(true);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [submitting]);
 
   const [verificationRequired, setVerificationRequired] = useState(false);
   const [resendEmail, setResendEmail] = useState('');
@@ -32,6 +45,10 @@ export function LoginPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || submitting) {
+      return;
+    }
+    submittingRef.current = true;
     setError('');
     setVerificationRequired(false);
     setResendNotice('');
@@ -51,8 +68,16 @@ export function LoginPage() {
       if (err?.code === 'EMAIL_VERIFICATION_REQUIRED') {
         setVerificationRequired(true);
       }
-      setError(err?.message || 'Sign in failed');
+      if (err instanceof ApiError && err.status === 0) {
+        setError(
+          err.message ||
+            'Unable to reach the POS server. Please check your internet connection and try again.'
+        );
+      } else {
+        setError(err?.message || 'Sign in failed');
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -100,6 +125,12 @@ export function LoginPage() {
         {error && (
           <div className="mb-4 rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-sm text-red-700">
             {error}
+          </div>
+        )}
+
+        {submitting && slowConnectNotice && (
+          <div className="mb-4 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs text-amber-800">
+            Connecting to the POS server... If the server was idle, waking it up can take up to 60 seconds.
           </div>
         )}
 

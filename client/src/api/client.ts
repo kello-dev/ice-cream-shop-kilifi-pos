@@ -37,13 +37,20 @@ export class ApiError extends Error {
   }
 }
 
+export interface ApiRequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+const DEFAULT_API_TIMEOUT_MS = 15000;
+
 export async function apiRequest<T = any>(
   path: string,
-  options: RequestInit = {}
+  options: ApiRequestOptions = {}
 ): Promise<T> {
+  const { timeoutMs: customTimeoutMs, ...fetchOptions } = options;
   const token = getAuthToken();
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && !(fetchOptions.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
   if (token) {
@@ -52,20 +59,23 @@ export async function apiRequest<T = any>(
   headers.set('X-Terminal-Id', getTerminalId());
 
   const controller = new AbortController();
-  const timeoutMs = 15000;
+  const timeoutMs =
+    typeof customTimeoutMs === 'number' && customTimeoutMs > 0
+      ? customTimeoutMs
+      : DEFAULT_API_TIMEOUT_MS;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  if (options.signal) {
-    if (options.signal.aborted) {
+  if (fetchOptions.signal) {
+    if (fetchOptions.signal.aborted) {
       controller.abort();
     } else {
-      options.signal.addEventListener('abort', () => controller.abort(), { once: true });
+      fetchOptions.signal.addEventListener('abort', () => controller.abort(), { once: true });
     }
   }
 
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers,
       signal: controller.signal,
     });
@@ -73,18 +83,21 @@ export async function apiRequest<T = any>(
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new ApiError(
         0,
-        'The POS server took too long to respond. Please check your connection and try again.'
+        'The POS server took too long to respond. Please check your connection and try again.',
+        'REQUEST_TIMEOUT'
       );
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new ApiError(
         0,
-        'You appear to be offline. Please reconnect to the network and try again.'
+        'You appear to be offline. Please reconnect to the network and try again.',
+        'NETWORK_OFFLINE'
       );
     }
     throw new ApiError(
       0,
-      'Unable to reach the POS server. Check that the backend is running and network/CORS settings allow access.'
+      'Unable to reach the POS server. Check that the backend is running and network/CORS settings allow access.',
+      'NETWORK_ERROR'
     );
   } finally {
     clearTimeout(timeoutId);
