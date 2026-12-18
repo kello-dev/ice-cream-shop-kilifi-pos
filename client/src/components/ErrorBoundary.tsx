@@ -34,6 +34,24 @@ export class ErrorBoundary extends React.Component<
     window.location.reload();
   };
 
+  handleResetCacheAndReload = async (): Promise<void> => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.allSettled(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.allSettled(
+          keys.filter((k) => k.startsWith('kilifi-pos-')).map((k) => caches.delete(k))
+        );
+      }
+    } catch {
+      // ignore cleanup errors and still reload
+    }
+    window.location.reload();
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -48,7 +66,7 @@ export class ErrorBoundary extends React.Component<
             <p className="text-sm text-kilifi-chocolate-soft">
               {this.state.errorMessage}
             </p>
-            <div className="flex items-center justify-center gap-3 pt-2">
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
                 type="button"
                 onClick={this.handleRetry}
@@ -63,6 +81,13 @@ export class ErrorBoundary extends React.Component<
               >
                 <RefreshCw className="h-4 w-4" />
                 Reload App
+              </button>
+              <button
+                type="button"
+                onClick={this.handleResetCacheAndReload}
+                className="inline-flex items-center gap-2 rounded-xl border border-kilifi-cream-border bg-white px-4 py-2 text-xs font-semibold text-kilifi-chocolate-soft hover:bg-kilifi-cream-warm transition"
+              >
+                Reset App Cache &amp; Reload
               </button>
             </div>
           </div>

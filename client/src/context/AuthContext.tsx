@@ -74,7 +74,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return null;
     }
   });
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => {
+    try {
+      const token = getAuthToken();
+      if (!token) return false;
+      const check = isOfflineSessionValid();
+      if (check.valid && readVerifiedCachedUser(token)) return false;
+      return true;
+    } catch {
+      return true;
+    }
+  });
   const [authMode, setAuthMode] = useState<'ONLINE' | 'OFFLINE_CACHED'>(
     navigator.onLine ? 'ONLINE' : 'OFFLINE_CACHED'
   );

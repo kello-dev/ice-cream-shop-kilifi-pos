@@ -43,13 +43,13 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(APP_SHELL);
+      await Promise.allSettled(APP_SHELL.map((url) => cache.add(url)));
       try {
         const res = await fetch('/sw-precache-manifest.json', { cache: 'no-store' });
         if (res.ok) {
           const assetUrls = await res.json();
           if (Array.isArray(assetUrls) && assetUrls.length > 0) {
-            await cache.addAll(assetUrls);
+            await Promise.allSettled(assetUrls.map((url) => cache.add(url)));
           }
         }
       } catch {
