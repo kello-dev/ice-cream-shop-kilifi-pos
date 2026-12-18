@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { clearPosShellCachesAndUnregisterSw, isChunkLoadError } from '../utils/lazyWithRetry';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -30,30 +31,21 @@ export class ErrorBoundary extends React.Component<
     this.setState({ hasError: false, errorMessage: '' });
   };
 
-  handleReload = (): void => {
+  handleReload = async (): Promise<void> => {
+    if (isChunkLoadError(this.state.errorMessage)) {
+      await clearPosShellCachesAndUnregisterSw();
+    }
     window.location.reload();
   };
 
   handleResetCacheAndReload = async (): Promise<void> => {
-    try {
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.allSettled(regs.map((r) => r.unregister()));
-      }
-      if ('caches' in window) {
-        const keys = await caches.keys();
-        await Promise.allSettled(
-          keys.filter((k) => k.startsWith('kilifi-pos-')).map((k) => caches.delete(k))
-        );
-      }
-    } catch {
-      // ignore cleanup errors and still reload
-    }
+    await clearPosShellCachesAndUnregisterSw();
     window.location.reload();
   };
 
   render() {
     if (this.state.hasError) {
+      const chunkError = isChunkLoadError(this.state.errorMessage);
       return (
         <div className="min-h-screen flex items-center justify-center bg-kilifi-cream p-6">
           <div className="max-w-md w-full rounded-3xl border border-kilifi-cream-border bg-white p-6 shadow-md text-center space-y-4">
@@ -61,11 +53,18 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="h-6 w-6" />
             </div>
             <h1 className="text-lg font-bold text-kilifi-chocolate">
-              Something went wrong
+              {chunkError ? 'App Update Available' : 'Something went wrong'}
             </h1>
             <p className="text-sm text-kilifi-chocolate-soft">
-              {this.state.errorMessage}
+              {chunkError
+                ? 'A newer version of Ice Cream Shop Kilifi POS was deployed, or the page module could not be reached. Click Reload App to refresh.'
+                : this.state.errorMessage}
             </p>
+            {chunkError && (
+              <p className="text-[11px] text-kilifi-chocolate-soft/75 break-all">
+                {this.state.errorMessage}
+              </p>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               <button
                 type="button"

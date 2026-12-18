@@ -43,7 +43,13 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      await Promise.allSettled(APP_SHELL.map((url) => cache.add(url)));
+      await Promise.allSettled(
+        APP_SHELL.map((url) =>
+          url === '/index.html' || url === '/'
+            ? cache.add(new Request(url, { cache: 'reload' }))
+            : cache.add(url)
+        )
+      );
       try {
         const res = await fetch('/sw-precache-manifest.json', { cache: 'no-store' });
         if (res.ok) {
@@ -64,7 +70,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        keys
+          .filter((key) => key.startsWith('kilifi-pos-') && key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
       )
     )
   );
@@ -99,7 +107,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       (async () => {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6500);
+        const timeoutId = setTimeout(() => controller.abort(), 15000);
         try {
           const response = await fetch(request, { cache: 'no-cache', signal: controller.signal });
           clearTimeout(timeoutId);
