@@ -94,7 +94,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       (async () => {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
+        const timeoutId = setTimeout(() => controller.abort(), 6500);
         try {
           const response = await fetch(request, { cache: 'no-cache', signal: controller.signal });
           clearTimeout(timeoutId);

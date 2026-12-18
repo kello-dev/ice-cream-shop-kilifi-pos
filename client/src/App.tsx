@@ -1,29 +1,58 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './pages/LoginPage';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { UserRole } from './types';
 
-const TerminalActivationPage = lazy(() =>
+const TerminalActivationPage = lazyWithRetry('TerminalActivationPage', () =>
   import('./pages/TerminalActivationPage').then((m) => ({ default: m.TerminalActivationPage }))
 );
-const PosPage = lazy(() => import('./pages/PosPage').then((m) => ({ default: m.PosPage })));
-const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage })));
-const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })));
-const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })));
-const TransactionsPage = lazy(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })));
-const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
-const CatalogPage = lazy(() => import('./pages/CatalogPage').then((m) => ({ default: m.CatalogPage })));
-const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
-const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
-const IngredientsPage = lazy(() => import('./pages/IngredientsPage').then((m) => ({ default: m.IngredientsPage })));
-const RecipesPage = lazy(() => import('./pages/RecipesPage').then((m) => ({ default: m.RecipesPage })));
-const PurchasesPage = lazy(() => import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage })));
-const ShiftsPage = lazy(() => import('./pages/ShiftsPage').then((m) => ({ default: m.ShiftsPage })));
-const ExpendituresPage = lazy(() => import('./pages/ExpendituresPage').then((m) => ({ default: m.ExpendituresPage })));
+const PosPage = lazyWithRetry('PosPage', () =>
+  import('./pages/PosPage').then((m) => ({ default: m.PosPage }))
+);
+const VerifyEmailPage = lazyWithRetry('VerifyEmailPage', () =>
+  import('./pages/VerifyEmailPage').then((m) => ({ default: m.VerifyEmailPage }))
+);
+const ForgotPasswordPage = lazyWithRetry('ForgotPasswordPage', () =>
+  import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage }))
+);
+const ResetPasswordPage = lazyWithRetry('ResetPasswordPage', () =>
+  import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage }))
+);
+const TransactionsPage = lazyWithRetry('TransactionsPage', () =>
+  import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage }))
+);
+const ReportsPage = lazyWithRetry('ReportsPage', () =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
+const CatalogPage = lazyWithRetry('CatalogPage', () =>
+  import('./pages/CatalogPage').then((m) => ({ default: m.CatalogPage }))
+);
+const UsersPage = lazyWithRetry('UsersPage', () =>
+  import('./pages/UsersPage').then((m) => ({ default: m.UsersPage }))
+);
+const SettingsPage = lazyWithRetry('SettingsPage', () =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const IngredientsPage = lazyWithRetry('IngredientsPage', () =>
+  import('./pages/IngredientsPage').then((m) => ({ default: m.IngredientsPage }))
+);
+const RecipesPage = lazyWithRetry('RecipesPage', () =>
+  import('./pages/RecipesPage').then((m) => ({ default: m.RecipesPage }))
+);
+const PurchasesPage = lazyWithRetry('PurchasesPage', () =>
+  import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage }))
+);
+const ShiftsPage = lazyWithRetry('ShiftsPage', () =>
+  import('./pages/ShiftsPage').then((m) => ({ default: m.ShiftsPage }))
+);
+const ExpendituresPage = lazyWithRetry('ExpendituresPage', () =>
+  import('./pages/ExpendituresPage').then((m) => ({ default: m.ExpendituresPage }))
+);
 
 function ProtectedRoute({
   children,

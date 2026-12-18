@@ -1,9 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
-/** Generates dist/sw-precache-manifest.json with all built JS/CSS chunks so sw.js caches every route offline. */
+/** Generates dist/sw-precache-manifest.json and stamps a build-specific cache version into dist/sw.js. */
 function swPrecacheManifestPlugin(): Plugin {
   return {
     name: 'sw-precache-manifest',
@@ -13,11 +14,22 @@ function swPrecacheManifestPlugin(): Plugin {
       const files = fs
         .readdirSync(distAssetsDir)
         .filter((f) => f.endsWith('.js') || f.endsWith('.css'))
+        .sort()
         .map((f) => `/assets/${f}`);
+      const manifestJson = JSON.stringify(files, null, 2);
       fs.writeFileSync(
         path.resolve(__dirname, 'dist/sw-precache-manifest.json'),
-        JSON.stringify(files, null, 2)
+        manifestJson
       );
+      const swPath = path.resolve(__dirname, 'dist/sw.js');
+      if (fs.existsSync(swPath)) {
+        const buildHash = crypto.createHash('sha256').update(manifestJson).digest('hex').slice(0, 12);
+        const swContent = fs.readFileSync(swPath, 'utf8').replace(
+          /const CACHE_NAME = 'kilifi-pos-[^']+';/,
+          `const CACHE_NAME = 'kilifi-pos-${buildHash}';`
+        );
+        fs.writeFileSync(swPath, swContent);
+      }
     },
   };
 }
