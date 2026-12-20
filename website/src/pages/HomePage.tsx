@@ -122,7 +122,7 @@ export function HomePage() {
             {SHOP_INFO.tagline}
           </h1>
           <p className="kilifi-fade-up kilifi-delay-2 text-base sm:text-lg text-kilifi-chocolate-soft max-w-xl leading-relaxed">
-            Welcome to {SHOP_INFO.businessName}. Enjoy handcrafted scoops, creamy sundaes, refreshing milkshakes, and tropical flavours made fresh for Kilifi.
+            Welcome to {SHOP_INFO.businessName}, your local ice cream shop on Naivas – Bofa Road in Kilifi, Kenya. Enjoy handcrafted scoops, creamy sundaes, refreshing sorbets, and milkshakes made fresh every day.
           </p>
           <div className="kilifi-fade-up kilifi-delay-3 flex flex-wrap gap-3 pt-1">
             <Link

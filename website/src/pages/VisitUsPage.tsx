@@ -34,8 +34,8 @@ export function VisitUsPage() {
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-8">
       <div>
         <h1 className="font-display text-3xl sm:text-4xl font-bold text-kilifi-chocolate">Visit Us</h1>
-        <p className="text-sm text-kilifi-chocolate-soft mt-1">
-          Find {SHOP_INFO.businessName} in Kilifi.
+        <p className="text-sm sm:text-base text-kilifi-chocolate-soft mt-1">
+          Find {SHOP_INFO.businessName} on Naivas – Bofa Road, opposite Kaloleni Probox Stage in Kilifi, Kenya.
         </p>
       </div>
 

@@ -27,7 +27,7 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
         >
           ICE CREAM SHOP <span className="text-kilifi-pink">KILIFI</span>
         </span>
-        <span className="block text-[11px] lg:text-xs font-medium italic text-kilifi-chocolate-soft truncate">
+        <span className="block md:hidden lg:block text-[11px] lg:text-xs font-medium italic text-kilifi-chocolate-soft truncate">
           {SHOP_INFO.tagline}
         </span>
       </div>

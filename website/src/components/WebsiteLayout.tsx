@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { to: '/', label: 'Home' },
   { to: '/menu', label: 'Menu' },
   { to: '/gallery', label: 'Gallery' },
+  { to: '/team', label: 'Meet Our Team' },
   { to: '/visit-us', label: 'Visit Us' },
   { to: '/contact', label: 'Contact' },
 ];
@@ -31,7 +32,7 @@ export function WebsiteLayout({ children }: { children: React.ReactNode }) {
                 to={item.to}
                 end={item.to === '/'}
                 className={({ isActive }) =>
-                  `whitespace-nowrap px-2.5 lg:px-3.5 py-2 rounded-full text-sm font-semibold transition-colors ${
+                  `whitespace-nowrap px-2 lg:px-3.5 py-1.5 lg:py-2 rounded-full text-xs lg:text-sm font-semibold transition-colors ${
                     isActive
                       ? 'bg-kilifi-pink text-white'
                       : 'text-kilifi-chocolate hover:bg-kilifi-pink-light hover:text-kilifi-pink-dark'
