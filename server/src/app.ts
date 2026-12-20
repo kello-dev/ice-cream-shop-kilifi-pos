@@ -117,7 +117,11 @@ export function createApp() {
       express.static(clientDist, {
         etag: true,
         setHeaders(res, filePath) {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('sw-precache-manifest.json')) {
+          if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('sw-precache-manifest.json') ||
+            filePath.endsWith('version.json')
+          ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.endsWith('index.html') || filePath.endsWith('manifest.webmanifest')) {
             res.setHeader('Cache-Control', 'no-cache, must-revalidate');

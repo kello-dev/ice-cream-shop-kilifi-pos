@@ -1,4 +1,5 @@
 import { type ComponentType, lazy } from 'react';
+import { isPosTransactionBusy, setPendingAppUpdate } from './desktopUpdater';
 
 export const CHUNK_RELOAD_AT_KEY = 'kilifi_chunk_reload_at';
 export const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
@@ -80,6 +81,10 @@ export function lazyWithRetry<T extends ComponentType<any>>(
         isChunkLoadError(err);
 
       if (canReload) {
+        if (isPosTransactionBusy()) {
+          setPendingAppUpdate(true);
+          throw err;
+        }
         let shouldReload = false;
         try {
           const lastReloadAt = Number(window.sessionStorage?.getItem(CHUNK_RELOAD_AT_KEY) || '0');

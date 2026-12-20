@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { isPosTransactionBusy, setPendingAppUpdate } from '../utils/desktopUpdater';
 import { clearPosShellCachesAndUnregisterSw, isChunkLoadError } from '../utils/lazyWithRetry';
 
 interface ErrorBoundaryState {
@@ -32,6 +33,11 @@ export class ErrorBoundary extends React.Component<
   };
 
   handleReload = async (): Promise<void> => {
+    if (isPosTransactionBusy()) {
+      setPendingAppUpdate(true);
+      this.setState({ hasError: false, errorMessage: '' });
+      return;
+    }
     if (isChunkLoadError(this.state.errorMessage)) {
       await clearPosShellCachesAndUnregisterSw();
     }
@@ -39,6 +45,11 @@ export class ErrorBoundary extends React.Component<
   };
 
   handleResetCacheAndReload = async (): Promise<void> => {
+    if (isPosTransactionBusy()) {
+      setPendingAppUpdate(true);
+      this.setState({ hasError: false, errorMessage: '' });
+      return;
+    }
     await clearPosShellCachesAndUnregisterSw();
     window.location.reload();
   };
@@ -46,6 +57,7 @@ export class ErrorBoundary extends React.Component<
   render() {
     if (this.state.hasError) {
       const chunkError = isChunkLoadError(this.state.errorMessage);
+      const txBusy = isPosTransactionBusy();
       return (
         <div className="min-h-screen flex items-center justify-center bg-kilifi-cream p-6">
           <div className="max-w-md w-full rounded-3xl border border-kilifi-cream-border bg-white p-6 shadow-md text-center space-y-4">
@@ -55,9 +67,16 @@ export class ErrorBoundary extends React.Component<
             <h1 className="text-lg font-bold text-kilifi-chocolate">
               {chunkError ? 'App Update Available' : 'Something went wrong'}
             </h1>
+            {txBusy && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 text-left">
+                <strong>Active Transaction Protected:</strong> Refresh is deferred until your current cart or payment finishes. Your cart and offline queue remain safe.
+              </div>
+            )}
             <p className="text-sm text-kilifi-chocolate-soft">
               {chunkError
-                ? 'A newer version of Ice Cream Shop Kilifi POS was deployed, or the page module could not be reached. Click Reload App to refresh.'
+                ? txBusy
+                  ? 'A newer version of Ice Cream Shop Kilifi POS was deployed. Return to your transaction to finish it first, then refresh.'
+                  : 'A newer version of Ice Cream Shop Kilifi POS was deployed, or the page module could not be reached. Click Reload App to refresh.'
                 : this.state.errorMessage}
             </p>
             {chunkError && (

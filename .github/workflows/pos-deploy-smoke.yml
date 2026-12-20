@@ -1,0 +1,36 @@
+name: POS Post-Deploy Smoke Check
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'client/**'
+      - 'server/**'
+      - 'Dockerfile'
+      - 'scripts/verify-pos-deploy.mjs'
+      - '.github/workflows/pos-deploy-smoke.yml'
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Base URL of the deployed POS'
+        required: false
+        default: 'https://ice-cream-shop-kilifi-pos.onrender.com'
+
+jobs:
+  smoke-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify live POS HTML, version.json, SW, and JS/CSS assets
+        run: |
+          BASE_URL="${{ inputs.base_url || 'https://ice-cream-shop-kilifi-pos.onrender.com' }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            PUSH_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            node scripts/verify-pos-deploy.mjs "$BASE_URL" "--min-built-at=$PUSH_TS" --wait-ms=360000
+          else
+            node scripts/verify-pos-deploy.mjs "$BASE_URL"
+          fi

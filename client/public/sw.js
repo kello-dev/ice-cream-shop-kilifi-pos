@@ -68,15 +68,29 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((key) => key.startsWith('kilifi-pos-') && key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
-      )
-    )
+    (async () => {
+      try {
+        const windowClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        // Never delete previous kilifi-pos-* caches while any client tab is open
+        // (even a single open tab may still rely on older hashed chunks).
+        // When no clients are open, keep at least the most recent prior cache.
+        if (windowClients.length === 0) {
+          const keys = await caches.keys();
+          const oldPosKeys = keys.filter(
+            (key) => key.startsWith('kilifi-pos-') && key !== CACHE_NAME
+          );
+          const keysToDelete = oldPosKeys.length > 1 ? oldPosKeys.slice(0, -1) : [];
+          await Promise.all(keysToDelete.map((key) => caches.delete(key)));
+        }
+      } catch {
+        // Ignore cleanup errors during activation
+      }
+      await self.clients.claim();
+    })()
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
@@ -120,7 +134,8 @@ self.addEventListener('fetch', (event) => {
           return response;
         } catch {
           clearTimeout(timeoutId);
-          const cached = await caches.match('/index.html');
+          const currentCache = await caches.open(CACHE_NAME);
+          const cached = await currentCache.match('/index.html');
           if (cached) return cached;
           return new Response('Offline — please reconnect to load Ice Cream Shop Kilifi POS.', {
             status: 503,

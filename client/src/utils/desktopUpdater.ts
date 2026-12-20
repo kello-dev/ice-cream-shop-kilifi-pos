@@ -55,6 +55,8 @@ export interface DesktopUpdaterBridge {
 }
 
 const ACTIVE_CART_COUNT_KEY = 'kilifi_active_cart_count';
+const ACTIVE_TX_BUSY_KEY = 'kilifi_active_tx_busy';
+const PENDING_APP_UPDATE_KEY = 'kilifi_pending_app_update';
 
 export function setActiveCartItemCount(count: number): void {
   try {
@@ -71,6 +73,47 @@ export function getActiveCartItemCount(): number {
     return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
   } catch {
     return 0;
+  }
+}
+
+export function setActiveTransactionBusy(busy: boolean): void {
+  try {
+    if (busy) {
+      sessionStorage.setItem(ACTIVE_TX_BUSY_KEY, '1');
+    } else {
+      sessionStorage.removeItem(ACTIVE_TX_BUSY_KEY);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function isPosTransactionBusy(): boolean {
+  if (getActiveCartItemCount() > 0) return true;
+  try {
+    return sessionStorage.getItem(ACTIVE_TX_BUSY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setPendingAppUpdate(pending: boolean): void {
+  try {
+    if (pending) {
+      sessionStorage.setItem(PENDING_APP_UPDATE_KEY, '1');
+    } else {
+      sessionStorage.removeItem(PENDING_APP_UPDATE_KEY);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function hasPendingAppUpdate(): boolean {
+  try {
+    return sessionStorage.getItem(PENDING_APP_UPDATE_KEY) === '1';
+  } catch {
+    return false;
   }
 }
 

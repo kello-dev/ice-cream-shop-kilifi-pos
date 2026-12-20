@@ -1,11 +1,12 @@
-import React, { Suspense } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { Suspense, useEffect } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SyncProvider } from './context/SyncContext';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './pages/LoginPage';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { checkForNewVersionAndReloadIfSafe } from './utils/versionCheck';
 import { UserRole } from './types';
 
 const TerminalActivationPage = lazyWithRetry('TerminalActivationPage', () =>
@@ -77,11 +78,20 @@ function ProtectedRoute({
   return <Layout>{children}</Layout>;
 }
 
+function RouteVersionWatcher() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    void checkForNewVersionAndReloadIfSafe(false);
+  }, [pathname]);
+  return null;
+}
+
 export function App() {
   return (
     <AuthProvider>
       <SyncProvider>
         <BrowserRouter>
+          <RouteVersionWatcher />
           <ErrorBoundary>
             <Suspense
               fallback={

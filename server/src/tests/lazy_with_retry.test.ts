@@ -9,6 +9,16 @@ import {
   isChunkLoadError,
   lazyWithRetry,
 } from '../../../client/src/utils/lazyWithRetry.js';
+import {
+  hasPendingAppUpdate,
+  setActiveCartItemCount,
+  setActiveTransactionBusy,
+  setPendingAppUpdate,
+} from '../../../client/src/utils/desktopUpdater.js';
+import {
+  checkForNewVersionAndReloadIfSafe,
+  resetVersionCheckThrottleForTests,
+} from '../../../client/src/utils/versionCheck.js';
 
 function setupBrowserEnv(opts: { onLine?: boolean; existingReloadAt?: string | null } = {}) {
   const sessionStore = new Map<string, string>();
@@ -216,7 +226,7 @@ describe('Stale-chunk recovery & Service Worker cache hardening', () => {
           },
           put: async () => {},
         }),
-        keys: async () => [currentCacheName, 'kilifi-pos-old', 'other-app-cache'],
+        keys: async () => ['kilifi-pos-oldest', 'kilifi-pos-prev', currentCacheName, 'other-app-cache'],
         delete: async (k: string) => {
           deletedCaches.push(k);
           return true;
@@ -236,7 +246,8 @@ describe('Stale-chunk recovery & Service Worker cache hardening', () => {
           skipWaitingCalled = true;
         },
         clients: {
-          claim: () => {
+          matchAll: async () => [],
+          claim: async () => {
             clientsClaimCalled = true;
           },
         },
@@ -271,8 +282,154 @@ describe('Stale-chunk recovery & Service Worker cache hardening', () => {
     });
     await activatePromise;
 
-    expect(deletedCaches).toEqual(['kilifi-pos-old']);
+    expect(deletedCaches).toEqual(['kilifi-pos-oldest']);
     expect(clientsClaimCalled).toBe(true);
     expect(typeof clearPosShellCachesAndUnregisterSw).toBe('function');
   });
+
+  it('6. Service Worker activate preserves previous kilifi-pos-* caches even when a single client tab is open', async () => {
+    const swPath = path.resolve(process.cwd(), '../client/public/sw.js');
+    const swCode = fs.readFileSync(swPath, 'utf8');
+    const currentCacheName = swCode.match(/const CACHE_NAME = '([^']+)';/)?.[1] || 'kilifi-pos-v1';
+
+    const listeners = new Map<string, (e: any) => void>();
+    const deletedCaches: string[] = [];
+
+    const sandbox = {
+      URL,
+      Request: class MockRequest {
+        url: string;
+        constructor(url: string) {
+          this.url = url;
+        }
+      },
+      Response: class MockResponse {},
+      caches: {
+        open: async () => ({ add: async () => {}, put: async () => {} }),
+        keys: async () => [currentCacheName, 'kilifi-pos-old'],
+        delete: async (k: string) => {
+          deletedCaches.push(k);
+          return true;
+        },
+        match: async () => null,
+      },
+      fetch: async () => ({ ok: false }),
+      self: {
+        location: { origin: 'https://ice-cream-shop-kilifi-pos.onrender.com' },
+        addEventListener: (type: string, fn: (e: any) => void) => listeners.set(type, fn),
+        skipWaiting: () => {},
+        clients: {
+          matchAll: async () => [{ id: 'single-open-tab' }],
+          claim: async () => {},
+        },
+      },
+      Promise,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+    };
+
+    vm.runInNewContext(swCode, sandbox);
+    let activatePromise: Promise<void> = Promise.resolve();
+    listeners.get('activate')!({
+      waitUntil: (p: Promise<void>) => {
+        activatePromise = p;
+      },
+    });
+    await activatePromise;
+
+    expect(deletedCaches).toEqual([]);
+  });
+
+  it('7. versionCheck never reloads during active cart or pending payment, and reloads safely when idle', async () => {
+    const env = setupBrowserEnv({ onLine: true });
+    (globalThis as any).sessionStorage = (globalThis as any).window.sessionStorage;
+    (globalThis as any).document = {
+      querySelectorAll: () => [
+        { getAttribute: () => '/assets/index-OLD12345.js' },
+      ],
+    };
+    const origFetch = globalThis.fetch;
+    (globalThis as any).fetch = async () =>
+      new Response(
+        JSON.stringify({ version: 'newhash123', entryScript: '/assets/index-NEW67890.js' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+
+    try {
+      setActiveCartItemCount(2);
+      expect(await checkForNewVersionAndReloadIfSafe(true)).toBe(false);
+      expect(env.getReloadCalls()).toBe(0);
+
+      setActiveCartItemCount(0);
+      setActiveTransactionBusy(true);
+      expect(await checkForNewVersionAndReloadIfSafe(true)).toBe(false);
+      expect(env.getReloadCalls()).toBe(0);
+
+      setActiveTransactionBusy(false);
+      expect(await checkForNewVersionAndReloadIfSafe(true)).toBe(true);
+      expect(env.getReloadCalls()).toBe(1);
+      expect(env.cacheStore.has('kilifi-pos-old123')).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+      delete (globalThis as any).document;
+      delete (globalThis as any).sessionStorage;
+    }
+  });
+
+  it('8. lazyWithRetry defers refresh and preserves caches when an active cart or payment is in progress', async () => {
+    const env = setupBrowserEnv({ onLine: true });
+    (globalThis as any).sessionStorage = (globalThis as any).window.sessionStorage;
+    try {
+      setActiveCartItemCount(1);
+      setPendingAppUpdate(false);
+
+      const ShiftsBusy = lazyWithRetry('ShiftsPage', async () => {
+        throw new Error('Failed to fetch dynamically imported module: /assets/ShiftsPage-CF_Lgyfr.js');
+      });
+
+      await assertRejectsLike(triggerSuspenseInit(ShiftsBusy));
+      expect(env.getReloadCalls()).toBe(0);
+      expect(env.cacheStore.has('kilifi-pos-old123')).toBe(true);
+      expect(hasPendingAppUpdate()).toBe(true);
+    } finally {
+      setActiveCartItemCount(0);
+      setPendingAppUpdate(false);
+      delete (globalThis as any).sessionStorage;
+    }
+  });
+
+  it('9. versionCheck throttles route-transition checks to avoid unnecessary network requests', async () => {
+    setupBrowserEnv({ onLine: true });
+    (globalThis as any).sessionStorage = (globalThis as any).window.sessionStorage;
+    (globalThis as any).document = {
+      querySelectorAll: () => [{ getAttribute: () => '/assets/index-SAME.js' }],
+    };
+    resetVersionCheckThrottleForTests();
+
+    let fetchCount = 0;
+    const origFetch = globalThis.fetch;
+    (globalThis as any).fetch = async () => {
+      fetchCount += 1;
+      return new Response(
+        JSON.stringify({ version: 'same', entryScript: '/assets/index-SAME.js' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    try {
+      await checkForNewVersionAndReloadIfSafe(false);
+      await checkForNewVersionAndReloadIfSafe(false);
+      await checkForNewVersionAndReloadIfSafe(false);
+      expect(fetchCount).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+      delete (globalThis as any).document;
+      delete (globalThis as any).sessionStorage;
+    }
+  });
 });
+
+async function assertRejectsLike(p: Promise<unknown>) {
+  await expect(p).rejects.toThrow(/Failed to fetch dynamically imported module/);
+}

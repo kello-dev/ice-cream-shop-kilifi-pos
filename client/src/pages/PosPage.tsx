@@ -19,7 +19,13 @@ import {
 } from 'lucide-react';
 import { apiRequest, getAuthToken, getTerminalId } from '../api/client';
 import { useAuth } from '../context/AuthContext';
-import { setActiveCartItemCount } from '../utils/desktopUpdater';
+import {
+  hasPendingAppUpdate,
+  isPosTransactionBusy,
+  setActiveCartItemCount,
+  setActiveTransactionBusy,
+} from '../utils/desktopUpdater';
+import { checkForNewVersionAndReloadIfSafe } from '../utils/versionCheck';
 import {
   formatSellingOptionButtonLabel,
   getSellingOptionLabel,
@@ -293,6 +299,17 @@ export function PosPage() {
   useEffect(() => {
     setActiveCartItemCount(cart.length);
   }, [cart.length]);
+
+  useEffect(() => {
+    const busy = Boolean(processing || pendingMpesaSale?.status === 'PENDING');
+    setActiveTransactionBusy(busy);
+    if (!busy && cart.length === 0 && hasPendingAppUpdate() && !isPosTransactionBusy()) {
+      void checkForNewVersionAndReloadIfSafe(true);
+    }
+    return () => {
+      setActiveTransactionBusy(false);
+    };
+  }, [cart.length, processing, pendingMpesaSale?.status]);
 
   const addToCart = (product: Product, hasToppings: boolean) => {
     const available = Number(product.stock_units ?? 0);

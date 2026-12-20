@@ -22,8 +22,21 @@ function swPrecacheManifestPlugin(): Plugin {
         manifestJson
       );
       const swPath = path.resolve(__dirname, 'dist/sw.js');
+      const buildHash = crypto.createHash('sha256').update(manifestJson).digest('hex').slice(0, 12);
+      const entryScript = files.find((f) => /^\/assets\/index-[^/]+\.js$/.test(f)) || null;
+      fs.writeFileSync(
+        path.resolve(__dirname, 'dist/version.json'),
+        JSON.stringify(
+          {
+            version: buildHash,
+            entryScript,
+            builtAt: new Date().toISOString(),
+          },
+          null,
+          2
+        )
+      );
       if (fs.existsSync(swPath)) {
-        const buildHash = crypto.createHash('sha256').update(manifestJson).digest('hex').slice(0, 12);
         const swContent = fs.readFileSync(swPath, 'utf8').replace(
           /const CACHE_NAME = 'kilifi-pos-[^']+';/,
           `const CACHE_NAME = 'kilifi-pos-${buildHash}';`
