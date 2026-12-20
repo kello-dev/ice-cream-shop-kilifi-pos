@@ -132,8 +132,47 @@ function resolveDesktopUserDataDir({
   };
 }
 
+function discoverExistingSqliteProfiles({ appDataDir = '', localAppDataDir = '' } = {}) {
+  const candidates = [];
+  const seen = new Set();
+
+  function addIfExists(dirPath, kind) {
+    if (!dirPath) return;
+    const resolvedDir = path.resolve(dirPath);
+    const key = resolvedDir.toLowerCase();
+    if (seen.has(key)) return;
+    const dbPath = path.join(resolvedDir, 'kilifi-pos.sqlite');
+    if (fs.existsSync(dbPath)) {
+      seen.add(key);
+      candidates.push({ profileDir: resolvedDir, dbPath, kind });
+    }
+  }
+
+  if (appDataDir) {
+    addIfExists(path.join(appDataDir, 'kilifi-pos-desktop'), 'default');
+    addIfExists(path.join(appDataDir, 'Ice Cream Shop Kilifi POS'), 'legacy-product-dir');
+  }
+
+  if (localAppDataDir && fs.existsSync(localAppDataDir)) {
+    try {
+      const entries = fs.readdirSync(localAppDataDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (/^KilifiPOS-/i.test(entry.name)) {
+          addIfExists(path.join(localAppDataDir, entry.name), 'local-appdata-profile');
+        }
+      }
+    } catch {
+      // Ignore unreadable localAppDataDir enumeration errors
+    }
+  }
+
+  return candidates;
+}
+
 module.exports = {
   POINTER_FILENAME,
+  discoverExistingSqliteProfiles,
   extractCliUserDataDir,
   persistProfilePointerIfExisting,
   readExistingProfilePointer,

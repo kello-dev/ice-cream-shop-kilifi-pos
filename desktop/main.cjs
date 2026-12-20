@@ -10,6 +10,7 @@ const {
 } = require('./ipcSecurity.cjs');
 const { validateLoopbackOnlyUrl, verifyLoopbackDestination } = require('./networkPolicy.cjs');
 const { createDesktopUpdater } = require('./updater.cjs');
+const { createVerifiedSqliteBackup } = require('./backupManager.cjs');
 const { resolveDesktopUserDataDir } = require('./profileResolver.cjs');
 
 const DESKTOP_CAPABILITY_SECRET = crypto.randomBytes(32).toString('hex');
@@ -640,8 +641,30 @@ const desktopUpdater = createDesktopUpdater({
     }
   },
   onBeforeInstall: async () => {
-    isQuitting = true;
+    const sqliteDbPath = path.join(userDataDir, 'kilifi-pos.sqlite');
+    const backupDir = path.join(userDataDir, 'backups');
     await stopLocalBackend();
+    try {
+      if (fs.existsSync(sqliteDbPath)) {
+        const backupResult = createVerifiedSqliteBackup({
+          dbPath: sqliteDbPath,
+          backupDir,
+          label: `pre-upgrade-v${app.getVersion()}`,
+        });
+        console.log(
+          `[desktop-updater] Pre-upgrade SQLite backup verified: ${backupResult.backupPath} (${backupResult.sizeBytes} bytes)`
+        );
+      }
+      isQuitting = true;
+    } catch (err) {
+      isQuitting = false;
+      try {
+        await startLocalBackend();
+      } catch (restartErr) {
+        console.error('[desktop-updater] Failed to restart local backend after backup failure:', restartErr);
+      }
+      throw err;
+    }
   },
 });
 

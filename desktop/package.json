@@ -1,6 +1,6 @@
 {
   "name": "kilifi-pos-desktop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Ice Cream Shop Kilifi POS – Windows Desktop Client",
   "main": "main.cjs",
   "private": true,
@@ -21,6 +21,8 @@
     "files": [
       "main.cjs",
       "updater.cjs",
+      "backupManager.cjs",
+      "nsisBackupRunner.cjs",
       "profileResolver.cjs",
       "ipcSecurity.cjs",
       "networkPolicy.cjs",

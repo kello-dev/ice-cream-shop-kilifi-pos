@@ -345,7 +345,21 @@ function createDesktopUpdater({
       };
     }
 
-    await onBeforeInstall();
+    try {
+      await onBeforeInstall();
+    } catch (err) {
+      const msg = err?.message || 'Pre-install backup or preparation failed. Update aborted.';
+      logger.error('[desktop-updater] onBeforeInstall failed:', msg);
+      state.safetyBlockers = [msg];
+      state.errorMessage = msg;
+      emit();
+      return {
+        installed: false,
+        blocked: true,
+        blockers: [msg],
+        state: snapshot(),
+      };
+    }
     updater.quitAndInstall(false, true);
     return {
       installed: true,
