@@ -47,15 +47,23 @@ describe('Menu Image Editing & Bottled Water Products', () => {
       .send({ image_url: 'data:text/plain;base64,SGVsbG8=' });
     expect(badRes.status).toBe(400);
 
-    // Replace image with valid PNG base64
+    // Replace image with valid PNG base64 -> catalog returns versioned image URL serving the exact PNG bytes
     const replacementDataUrl =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const expectedPngBytes = Buffer.from(replacementDataUrl.split(',')[1], 'base64');
     const okRes = await request(app)
       .patch(`/api/catalog/products/${target.id}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ image_url: replacementDataUrl });
     expect(okRes.status).toBe(200);
-    expect(okRes.body.product.image_url).toBe(replacementDataUrl);
+    expect(okRes.body.product.image_url).toMatch(
+      new RegExp(`^/api/public/products/${target.id}/image\\?v=[a-f0-9]+$`)
+    );
+
+    const imgRes = await request(app).get(okRes.body.product.image_url);
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers['content-type']).toContain('image/png');
+    expect(Buffer.compare(imgRes.body, expectedPngBytes)).toBe(0);
 
     // Edit another product without passing image_url -> original image preserved
     const metaOnly = await request(app)
@@ -69,7 +77,7 @@ describe('Menu Image Editing & Bottled Water Products', () => {
       .get('/api/catalog')
       .set('Authorization', `Bearer ${adminToken}`);
     const reloadedTarget = catAfter.body.products.find((p: any) => p.id === target.id);
-    expect(reloadedTarget.image_url).toBe(replacementDataUrl);
+    expect(reloadedTarget.image_url).toBe(okRes.body.product.image_url);
   });
 
   it('provides non-flavoured Water 500ml (KSh 50) and Water 1.5L (KSh 100) with bottle-based stock and sales', async () => {

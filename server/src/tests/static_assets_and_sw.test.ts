@@ -82,6 +82,9 @@ describe('Static Assets, SPA Fallback, Cache Headers & Service Worker', () => {
       },
     };
 
+    let cacheKeys = ['kilifi-pos-v8', 'kilifi-pos-v9'];
+    let openClients: Array<{ id: string }> = [{ id: 'tab-1' }];
+
     const sandbox: any = {
       URL,
       AbortController,
@@ -98,7 +101,7 @@ describe('Static Assets, SPA Fallback, Cache Headers & Service Worker', () => {
       setTimeout,
       clearTimeout,
       caches: {
-        keys: async () => ['kilifi-pos-v8', 'kilifi-pos-v9'],
+        keys: async () => cacheKeys,
         delete: async (k: string) => {
           deletedCaches.push(k);
           return true;
@@ -121,21 +124,38 @@ describe('Static Assets, SPA Fallback, Cache Headers & Service Worker', () => {
           listeners[type] = fn;
         },
         skipWaiting: () => {},
-        clients: { claim: () => {} },
+        clients: {
+          matchAll: async () => openClients,
+          claim: async () => {},
+        },
       },
     };
 
     vm.runInNewContext(swSource, sandbox);
 
-    // 1. Activate deletes kilifi-pos-v8 and keeps kilifi-pos-v9
-    let activatePromise: Promise<any> = Promise.resolve();
-    listeners.activate({
-      waitUntil: (p: Promise<any>) => {
-        activatePromise = p;
-      },
-    });
-    await activatePromise;
-    expect(deletedCaches).toEqual(['kilifi-pos-v8']);
+    const runActivate = async () => {
+      let p: Promise<any> = Promise.resolve();
+      listeners.activate({
+        waitUntil: (promise: Promise<any>) => {
+          p = promise;
+        },
+      });
+      await p;
+    };
+
+    // 1a. Active tab open -> never delete any kilifi-pos-* cache
+    await runActivate();
+    expect(deletedCaches).toEqual([]);
+
+    // 1b. No open tabs with only 1 prior cache -> keep kilifi-pos-v8 and kilifi-pos-v9
+    openClients = [];
+    await runActivate();
+    expect(deletedCaches).toEqual([]);
+
+    // 1c. No open tabs with multiple prior caches -> delete only older ones, keep most recent prior + current
+    cacheKeys = ['kilifi-pos-v6', 'kilifi-pos-v7', 'kilifi-pos-v8', 'kilifi-pos-v9'];
+    await runActivate();
+    expect(deletedCaches).toEqual(['kilifi-pos-v6', 'kilifi-pos-v7']);
 
     // 2. Fetch for /assets/stale.css returning text/html must NOT be cached
     let fetchPromise: Promise<any> = Promise.resolve();

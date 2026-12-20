@@ -7,6 +7,7 @@ on:
     paths:
       - 'client/**'
       - 'server/**'
+      - '!server/src/tests/**'
       - 'Dockerfile'
       - 'scripts/verify-pos-deploy.mjs'
       - '.github/workflows/pos-deploy-smoke.yml'
@@ -22,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -29,8 +32,20 @@ jobs:
         run: |
           BASE_URL="${{ inputs.base_url || 'https://ice-cream-shop-kilifi-pos.onrender.com' }}"
           if [ "${{ github.event_name }}" = "push" ]; then
-            PUSH_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            node scripts/verify-pos-deploy.mjs "$BASE_URL" "--min-built-at=$PUSH_TS" --wait-ms=360000
+            BEFORE="${{ github.event.before }}"
+            AFTER="${{ github.sha }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              FRONTEND_CHANGED="client/"
+            else
+              FRONTEND_CHANGED="$(git diff --name-only "$BEFORE" "$AFTER" -- client/ Dockerfile)"
+            fi
+            if [ -n "$FRONTEND_CHANGED" ]; then
+              PUSH_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              node scripts/verify-pos-deploy.mjs "$BASE_URL" "--min-built-at=$PUSH_TS" --wait-ms=360000
+            else
+              echo "No client/ or Dockerfile changes in push range; verifying live deployment without requiring a new frontend builtAt timestamp."
+              node scripts/verify-pos-deploy.mjs "$BASE_URL"
+            fi
           else
             node scripts/verify-pos-deploy.mjs "$BASE_URL"
           fi
