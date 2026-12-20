@@ -8,10 +8,15 @@ const REQUEST_TIMEOUT_MS = 15_000;
 let memoryCache: { payload: PublicMenuPayload; cachedAt: number } | null = null;
 let inflightMenuPromise: Promise<PublicMenuPayload> | null = null;
 
+const SAME_ORIGIN_PROXY_HOSTS = new Set(['kilifiicecream.com', 'www.kilifiicecream.com']);
+
 export function getApiBaseUrl(): string {
-  // On Cloudflare Pages (*.pages.dev), use same-origin /api/public/* Pages Function proxy
-  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.pages.dev')) {
-    return '';
+  // On Cloudflare Pages (*.pages.dev or custom domains), use same-origin /api/public/* Pages Function proxy
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    if (SAME_ORIGIN_PROXY_HOSTS.has(host) || host.endsWith('.pages.dev')) {
+      return '';
+    }
   }
   const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '';
   return configured.replace(/\/+$/, '');

@@ -40,5 +40,5 @@ export const SHOP_INFO: ShopInfoConfig = {
   facebookUrl: null,
   socialHandle: '@icecream_kilifi',
   staffLoginUrl: 'https://ice-cream-shop-kilifi-pos.onrender.com/login',
-  canonicalBaseUrl: null,
+  canonicalBaseUrl: 'https://kilifiicecream.com',
 };

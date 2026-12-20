@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Replace relative paths with your confirmed https:// domain when deploying -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>/</loc></url>
-  <url><loc>/menu</loc></url>
-  <url><loc>/gallery</loc></url>
-  <url><loc>/visit-us</loc></url>
-  <url><loc>/contact</loc></url>
+  <url><loc>https://kilifiicecream.com/</loc></url>
+  <url><loc>https://kilifiicecream.com/menu</loc></url>
+  <url><loc>https://kilifiicecream.com/gallery</loc></url>
+  <url><loc>https://kilifiicecream.com/visit-us</loc></url>
+  <url><loc>https://kilifiicecream.com/contact</loc></url>
 </urlset>

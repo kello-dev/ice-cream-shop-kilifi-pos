@@ -27,6 +27,16 @@ function CanonicalSync() {
       link.setAttribute('href', href);
       document.head.appendChild(link);
     }
+
+    const ogUrl = document.querySelector('meta[property="og:url"]');
+    if (ogUrl) {
+      ogUrl.setAttribute('content', href);
+    } else {
+      const meta = document.createElement('meta');
+      meta.setAttribute('property', 'og:url');
+      meta.setAttribute('content', href);
+      document.head.appendChild(meta);
+    }
   }, [pathname]);
 
   return null;
